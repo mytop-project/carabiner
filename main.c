@@ -383,6 +383,7 @@ static void arrange_lock_surfaces(struct server *server) {
 
 static void cancel_touches(struct server *server);
 static void cancel_window_touches(struct window *window);
+static void release_layer_focus(struct layer *layer);
 
 static void layout_changed(struct wl_listener *listener, void *data) {
     (void)data;
@@ -472,6 +473,10 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         cancel_touches(output->server);
         arrange_layers(output->server);
         recover_floating_windows(output->server);
+        struct layer *focused = output->server->focused_layer;
+        if (!output->handle->enabled && focused && focused->output == output) {
+            release_layer_focus(focused);
+        }
     }
     arrange_lock_surfaces(output->server);
     if (output->handle->enabled && output->server->locked && !output->lock_frame_presented) {
@@ -605,7 +610,7 @@ static struct layer *exclusive_layer(struct server *server) {
     for (int z = OVERLAY; z >= TOP; z--) {
         struct layer *layer;
         wl_list_for_each(layer, &server->layer_surfaces, link) {
-            if (layer->handle->surface->mapped && (int)layer_of(layer) == z
+            if (layer->output->handle->enabled && layer->handle->surface->mapped && (int)layer_of(layer) == z
                     && layer->handle->current.keyboard_interactive
                         == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
                 return layer;
