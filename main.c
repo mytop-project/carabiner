@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
+#include <wlr/backend/wayland.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
@@ -2152,10 +2153,32 @@ static void touch_surface_unmapped(struct wl_listener *listener, void *data) {
 
 static bool touch_layout_coordinates(struct device *device, double x, double y,
         double *lx, double *ly) {
-    if (!isfinite(x) || !isfinite(y)) {
+    if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) {
         return false;
     }
-    wlr_cursor_absolute_to_layout_coords(device->server->cursor, device->handle, x, y, lx, ly);
+    struct server *server = device->server;
+    if (wlr_input_device_is_wl(device->handle)) {
+        // wlroots 0.19's nested Wayland backend discards which host output was touched.
+        if (wl_list_length(&server->outputs) > 1) {
+            return false;
+        }
+    } else {
+        const char *name = wlr_touch_from_input_device(device->handle)->output_name;
+        if (name && *name) {
+            struct output *output;
+            wl_list_for_each(output, &server->outputs, link) {
+                if (output->handle->enabled && strcmp(output->handle->name, name) == 0) {
+                    struct wlr_box box;
+                    wlr_output_layout_get_box(server->layout, output->handle, &box);
+                    *lx = box.x + (x == 1 ? box.width - 0.5 : x * box.width);
+                    *ly = box.y + (y == 1 ? box.height - 0.5 : y * box.height);
+                    return box.width > 0 && box.height > 0;
+                }
+            }
+            return false;
+        }
+    }
+    wlr_cursor_absolute_to_layout_coords(server->cursor, device->handle, x, y, lx, ly);
     return isfinite(*lx) && isfinite(*ly);
 }
 
