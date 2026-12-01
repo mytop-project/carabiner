@@ -50,7 +50,7 @@ struct focus_target {
 };
 
 enum scene_layer {
-    BACKGROUND, BOTTOM, WINDOWS, TOP, FULLSCREEN, OVERLAY, LOCK, SCENE_LAYER_COUNT,
+    BACKGROUND, BOTTOM, WINDOWS, TOP, FULLSCREEN, OVERLAY, DRAG_ICON, LOCK, SCENE_LAYER_COUNT,
 };
 
 enum shortcut_key {
@@ -119,6 +119,8 @@ struct server {
     struct wl_listener motion, absolute_motion, button, axis, frame, set_cursor, set_selection;
     struct wl_listener set_primary_selection;
     struct wl_listener request_start_drag;
+    struct wl_listener start_drag, drag_icon_destroy;
+    struct wlr_scene_tree *drag_icon;
 };
 
 struct output {
@@ -1647,8 +1649,14 @@ static void new_input(struct wl_listener *listener, void *data) {
 
 static struct focus_target *pointer_target(struct server *server, struct wlr_surface **surface,
         double *sx, double *sy) {
-    struct wlr_scene_node *node = wlr_scene_node_at(&server->scene->tree.node,
-        server->cursor->x, server->cursor->y, sx, sy);
+    // The drag preview is display-only. Hit-test the regular layers beneath it.
+    struct wlr_scene_node *node = NULL;
+    int top = server->locked ? LOCK : OVERLAY;
+    int bottom = server->locked ? LOCK : BACKGROUND;
+    for (int layer = top; layer >= bottom && !node; layer--) {
+        node = wlr_scene_node_at(&server->layers[layer]->node,
+            server->cursor->x, server->cursor->y, sx, sy);
+    }
     if (!node || node->type != WLR_SCENE_NODE_BUFFER) {
         return NULL;
     }
@@ -1705,6 +1713,10 @@ static void resize_window(struct server *server) {
 }
 
 static void pointer_motion(struct server *server, uint32_t time) {
+    if (server->drag_icon) {
+        wlr_scene_node_set_position(&server->drag_icon->node,
+            layout_coordinate(server->cursor->x), layout_coordinate(server->cursor->y));
+    }
     if (server->grabbed_window) {
         if (server->resize_edges) {
             resize_window(server);
@@ -1819,6 +1831,27 @@ static void request_start_drag(struct wl_listener *listener, void *data) {
         wlr_seat_start_pointer_drag(server->seat, event->drag, event->serial);
     } else {
         wlr_data_source_destroy(event->drag->source);
+    }
+}
+
+static void drag_icon_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, drag_icon_destroy);
+    server->drag_icon = NULL;
+    wl_list_remove(&server->drag_icon_destroy.link);
+}
+
+static void start_drag(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, start_drag);
+    const struct wlr_drag *drag = data;
+    if (!drag->icon || server->drag_icon) {
+        return;
+    }
+    server->drag_icon = wlr_scene_drag_icon_create(server->layers[DRAG_ICON], drag->icon);
+    if (server->drag_icon) {
+        listen(&server->drag_icon->node.events.destroy, &server->drag_icon_destroy, drag_icon_destroy);
+        wlr_scene_node_set_position(&server->drag_icon->node,
+            layout_coordinate(server->cursor->x), layout_coordinate(server->cursor->y));
     }
 }
 
@@ -2033,6 +2066,7 @@ int main(int argc, char *argv[]) {
     listen(&server.seat->events.request_set_selection, &server.set_selection, set_selection);
     listen(&server.seat->events.request_set_primary_selection, &server.set_primary_selection, set_primary_selection);
     listen(&server.seat->events.request_start_drag, &server.request_start_drag, request_start_drag);
+    listen(&server.seat->events.start_drag, &server.start_drag, start_drag);
     listening = true;
     if (!wl_event_loop_add_signal(loop, SIGINT, stop, server.display)
             || !wl_event_loop_add_signal(loop, SIGTERM, stop, server.display)
@@ -2089,6 +2123,7 @@ cleanup:
         wl_list_remove(&server.set_selection.link);
         wl_list_remove(&server.set_primary_selection.link);
         wl_list_remove(&server.request_start_drag.link);
+        wl_list_remove(&server.start_drag.link);
     }
     if (backend) {
         wlr_backend_destroy(backend);
