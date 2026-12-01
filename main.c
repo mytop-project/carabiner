@@ -140,6 +140,7 @@ struct server {
     struct window_capture *capture;
     struct window *capture_window;
     struct wlr_scene_tree *capture_indicator;
+    struct wlr_scene_rect *capture_edges[4];
     pid_t locker_pid, panel_pid, notifications_pid;
     pid_t capture_pid;
     pid_t desktop_session_pid, session_menu_pid;
@@ -1156,17 +1157,12 @@ static int reap_children(int signal, void *data) {
     return 0;
 }
 
-static bool show_capture_indicator(struct server *server, struct window *window) {
+static bool size_capture_indicator(struct server *server, struct window *window) {
     const struct wlr_box bounds = window->handle->base->geometry;
     const int thickness = 4;
     if (bounds.width < 2 * thickness || bounds.height < 2 * thickness) {
         return false;
     }
-    struct wlr_scene_tree *indicator = wlr_scene_tree_create(server->layers[CAPTURE_INDICATOR]);
-    if (!indicator) {
-        return false;
-    }
-    const float color[4] = {0.95f, 0.12f, 0.20f, 1.0f};
     const struct wlr_box edges[] = {
         {0, 0, bounds.width, thickness},
         {0, bounds.height - thickness, bounds.width, thickness},
@@ -1174,12 +1170,29 @@ static bool show_capture_indicator(struct server *server, struct window *window)
         {bounds.width - thickness, 0, thickness, bounds.height},
     };
     for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
-        struct wlr_scene_rect *edge = wlr_scene_rect_create(indicator, edges[i].width, edges[i].height, color);
-        if (!edge) {
+        struct wlr_scene_rect *edge = server->capture_edges[i];
+        wlr_scene_rect_set_size(edge, edges[i].width, edges[i].height);
+        wlr_scene_node_set_position(&edge->node, edges[i].x, edges[i].y);
+    }
+    return true;
+}
+
+static bool show_capture_indicator(struct server *server, struct window *window) {
+    struct wlr_scene_tree *indicator = wlr_scene_tree_create(server->layers[CAPTURE_INDICATOR]);
+    if (!indicator) {
+        return false;
+    }
+    const float color[4] = {0.95f, 0.12f, 0.20f, 1.0f};
+    for (size_t i = 0; i < sizeof(server->capture_edges) / sizeof(server->capture_edges[0]); i++) {
+        server->capture_edges[i] = wlr_scene_rect_create(indicator, 0, 0, color);
+        if (!server->capture_edges[i]) {
             wlr_scene_node_destroy(&indicator->node);
             return false;
         }
-        wlr_scene_node_set_position(&edge->node, edges[i].x, edges[i].y);
+    }
+    if (!size_capture_indicator(server, window)) {
+        wlr_scene_node_destroy(&indicator->node);
+        return false;
     }
     wlr_scene_node_set_position(&indicator->node, window->tree->node.x, window->tree->node.y);
     server->capture_indicator = indicator;
@@ -1693,6 +1706,10 @@ static int layout_coordinate(double coordinate);
 static void window_commit(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, commit);
+    if (window->server->capture_window == window && window->server->capture_indicator
+            && !size_capture_indicator(window->server, window)) {
+        stop_capture(window->server);
+    }
     if (window->handle->base->initial_commit) {
         wlr_xdg_toplevel_set_wm_capabilities(window->handle,
             WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
