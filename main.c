@@ -1224,10 +1224,19 @@ static void toggle_capture(struct server *server) {
         stop_capture(server);
         return;
     }
-    struct window *target = next_workspace_window(server, &server->mapped_windows);
     struct wlr_surface *focus = server->seat->keyboard_state.focused_surface;
-    if (!target || !focus || wlr_surface_get_root_surface(focus) != target->handle->base->surface
-            || !window_capture_capable(target->handle)) {
+    struct window *target = NULL;
+    if (focus) {
+        struct wlr_surface *root = wlr_surface_get_root_surface(focus);
+        struct window *window;
+        wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+            if (window_visible(window) && window->handle->base->surface == root) {
+                target = window;
+                break;
+            }
+        }
+    }
+    if (!target || !window_capture_capable(target->handle)) {
         wlr_log(WLR_INFO, "Focus a supported window before sharing it");
         return;
     }
