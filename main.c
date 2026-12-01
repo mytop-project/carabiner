@@ -1785,7 +1785,23 @@ static void update_window_area(struct window *window) {
         output = window->fullscreen ? window_output(server, node->x, node->y)
             : usable_window_output(server, node->x, node->y);
     }
-    if (output) configure_window_on_output(window, output);
+    if (output) {
+        configure_window_on_output(window, output);
+    } else if (window->maximized && !window->fullscreen) {
+        struct output *current = output_for(server, wlr_output_layout_output_at(server->layout, node->x, node->y));
+        if (current && current->handle->enabled) return;
+        // With no usable work area, move a stranded window onto an enabled
+        // display without changing its size. Resize it when a work area returns.
+        output = window_output(server, node->x, node->y);
+        if (output) {
+            struct wlr_box bounds;
+            wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+            if (bounds.width > 0 && bounds.height > 0) {
+                window->configured_area = (struct wlr_box){0};
+                position_window(window, bounds.x, bounds.y);
+            }
+        }
+    }
 }
 
 static void move_window_to_display(struct window *window, bool backwards) {
