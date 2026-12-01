@@ -49,6 +49,7 @@ enum scene_layer {
 
 enum shortcut_key {
     LOCK_KEY = 1 << 0, TERMINAL_KEY = 1 << 1, LAUNCHER_KEY = 1 << 2, EXIT_KEY = 1 << 3,
+    SWITCH_KEY = 1 << 4, CLOSE_KEY = 1 << 5,
 };
 
 static uint32_t shortcut_for_key(uint32_t keycode) {
@@ -57,6 +58,8 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_ENTER: return TERMINAL_KEY;
     case KEY_D: return LAUNCHER_KEY;
     case KEY_E: return EXIT_KEY;
+    case KEY_TAB: return SWITCH_KEY;
+    case KEY_Q: return CLOSE_KEY;
     default: return 0;
     }
 }
@@ -976,6 +979,26 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const uint32_t shortcut_modifiers =
         WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL;
     modifiers &= shortcut_modifiers;
+    const bool switch_window = shortcut == SWITCH_KEY && modifiers == WLR_MODIFIER_LOGO;
+    const bool close_window = shortcut == CLOSE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
+    if ((switch_window || close_window) && !server->locked && !server->focused_layer) {
+        device->swallowed_shortcuts |= shortcut;
+        if (wl_list_empty(&server->mapped_windows)) {
+            return true;
+        }
+        struct window *current = wl_container_of(server->mapped_windows.next, current, mapped_link);
+        if (close_window) {
+            wlr_xdg_toplevel_send_close(current->handle);
+        } else if (current->mapped_link.next != &server->mapped_windows) {
+            struct window *next = wl_container_of(current->mapped_link.next, next, mapped_link);
+            wlr_xdg_toplevel_set_activated(current->handle, false);
+            wl_list_remove(&current->mapped_link);
+            wl_list_insert(server->mapped_windows.prev, &current->mapped_link);
+            wlr_seat_set_keyboard(server->seat, keyboard);
+            focus_window(server, next);
+        }
+        return true;
+    }
     const char *program = NULL;
     if (shortcut == LOCK_KEY && modifiers == WLR_MODIFIER_LOGO && server->locker) {
         program = server->locker;
