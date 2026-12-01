@@ -65,7 +65,8 @@ enum scene_layer {
 enum shortcut_key {
     LOCK_KEY = 1 << 0, TERMINAL_KEY = 1 << 1, LAUNCHER_KEY = 1 << 2, EXIT_KEY = 1 << 3,
     SWITCH_KEY = 1 << 4, CLOSE_KEY = 1 << 5,
-    MINIMIZE_KEY = 1 << 6, PANEL_KEY = 1 << 7, WORKSPACE_KEY = 1 << 8,
+    MINIMIZE_KEY = 1 << 6, PANEL_KEY = 1 << 7, MAXIMIZE_KEY = 1 << 8,
+    WORKSPACE_KEY = 1 << 9,
 };
 
 #define WORKSPACE_COUNT 5
@@ -83,6 +84,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_Q: return CLOSE_KEY;
     case KEY_M: return MINIMIZE_KEY;
     case KEY_P: return PANEL_KEY;
+    case KEY_UP: return MAXIMIZE_KEY;
     default: return 0;
     }
 }
@@ -1908,7 +1910,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     }
     const bool switch_window = shortcut == SWITCH_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool close_window = shortcut == CLOSE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
-    if ((switch_window || close_window) && !server->locked && !server->focused_layer) {
+    const bool maximize = shortcut == MAXIMIZE_KEY && modifiers == WLR_MODIFIER_LOGO;
+    if ((switch_window || close_window || maximize) && !server->locked && !server->focused_layer) {
         device->swallowed_shortcuts |= shortcut;
         struct window *current = next_workspace_window(server, &server->mapped_windows);
         if (!current) {
@@ -1916,6 +1919,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         }
         if (close_window) {
             wlr_xdg_toplevel_send_close(current->handle);
+        } else if (maximize) {
+            maximize_window(current, !current->maximized);
         } else {
             struct window *next = next_workspace_window(server, &current->mapped_link);
             if (!next) {

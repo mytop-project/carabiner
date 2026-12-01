@@ -58,7 +58,8 @@ owns keyboard focus. Ordinary applications and the locker cannot bind
 these interfaces. The panel receives no capture or locker access and
 uses no Sway IPC modules.
 If Waybar exits, the compositor revokes the private connection and
-keeps the keyboard shortcuts and applications available.
+keeps the keyboard shortcuts and applications available. Super+Up maximizes
+the focused window or restores its previous size.
 
 Windowcast owns capture transport and remote control. Its Wayland adapter uses
 foreign-toplevel discovery, image capture source and image-copy capture, and
