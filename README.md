@@ -2,8 +2,9 @@
 
 A standalone Wayland compositor component built with C, Meson, and wlroots
 0.19. It has no Android, container engine, shell toolkit, or Compose dependency.
-The component lives here for development and has its own build and installation
-boundary.
+The compositor is built and installed independently. The Linux login entries
+and the LXQt session integration live in
+[Droidtop's desktop-linux directory](https://github.com/mytop-project/droidtop/tree/develop/desktop-linux).
 
 It uses wlroots backend discovery for direct DRM/KMS and nested Wayland. It can
 also start with wlroots' headless backend. It enables outputs, draws xdg-shell
@@ -23,7 +24,7 @@ the layer-shell protocol header, point Meson at a matching wlroots source
 checkout for its XML.
 
 ```sh
-meson setup /tmp/mytop-compositor-build native/compositor -Dwlroots_source_dir=/path/to/wlroots
+meson setup /tmp/mytop-compositor-build . -Dwlroots_source_dir=/path/to/wlroots
 meson compile -C /tmp/mytop-compositor-build
 WLR_BACKENDS=wayland /tmp/mytop-compositor-build/mytop-compositor
 ```
