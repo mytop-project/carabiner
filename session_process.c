@@ -12,9 +12,13 @@ extern char **environ;
 int spawn_session_client(pid_t *pid, char *const command[], const char *display,
         int compositor_fd, int client_fd) {
     char display_variable[128];
-    int n = snprintf(display_variable, sizeof(display_variable), "WAYLAND_DISPLAY=%s", display);
-    if (n < 0 || (size_t)n >= sizeof(display_variable)) {
-        return ENAMETOOLONG;
+    if (display) {
+        int n = snprintf(display_variable, sizeof(display_variable), "WAYLAND_DISPLAY=%s", display);
+        if (n < 0 || (size_t)n >= sizeof(display_variable)) {
+            return ENAMETOOLONG;
+        }
+    } else if (client_fd < 0) {
+        return EINVAL;
     }
 
     size_t count = 0;
@@ -34,7 +38,9 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
             environment[used++] = environ[i];
         }
     }
-    environment[used++] = display_variable;
+    if (display) {
+        environment[used++] = display_variable;
+    }
 
     posix_spawn_file_actions_t files;
     int result = posix_spawn_file_actions_init(&files);

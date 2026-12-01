@@ -1232,7 +1232,7 @@ static void toggle_capture(struct server *server) {
         return;
     }
     char *command[] = {(char *)server->capture_command, NULL};
-    int result = spawn_session_client(&child->pid, command, server->display_socket,
+    int result = spawn_session_client(&child->pid, command, NULL,
         connection[0], connection[1]);
     close(connection[1]);
     if (result) {
