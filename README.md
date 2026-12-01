@@ -86,6 +86,8 @@ these shortcuts.
 Use `--shell-panel /absolute/path/to/panel` to give another panel the same
 private Wayland connection. The compositor launches it without arguments.
 The panel must open its Wayland connection using `WAYLAND_SOCKET`.
+The compositor retries a managed panel crash once. If the session is locked,
+it waits until unlock before relaunching the panel.
 
 Windowcast owns capture transport and remote control. To allow a local
 one-window grant, start the compositor with `--capture-client` pointing to

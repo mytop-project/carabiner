@@ -137,7 +137,7 @@ struct server {
     const char *display_socket, *locker, *terminal, *launcher;
     const char *panel, *panel_config, *panel_style;
     bool panel_requires_config;
-    bool panel_recovery_attempted;
+    bool panel_recovery_attempted, panel_recovery_pending;
     const char *desktop_session, *session_menu;
     const char *notifications, *activation_environment, *open_home;
     const char *capture_command;
@@ -911,6 +911,8 @@ static void note_input_activity(struct server *server) {
     }
 }
 
+static void recover_panel(struct server *server);
+
 static void set_locked(struct server *server, bool locked) {
     if (locked) {
         stop_capture(server);
@@ -968,6 +970,7 @@ static void set_locked(struct server *server, bool locked) {
         wlr_seat_set_primary_selection(server->seat, NULL, serial);
     } else {
         restore_focus(server);
+        recover_panel(server);
     }
 }
 
@@ -1164,6 +1167,17 @@ static int lock_on_idle(void *data) {
     return 0;
 }
 
+static void recover_panel(struct server *server) {
+    if (!server->panel_recovery_pending || server->locked ||
+            (server->desktop_session && !server->desktop_session_pid)) {
+        return;
+    }
+    server->panel_recovery_pending = false;
+    server->panel_recovery_attempted = true;
+    wlr_log(WLR_INFO, "Panel exited unexpectedly; relaunching it once");
+    start_child(server, server->panel, PANEL_CHILD);
+}
+
 static int reap_children(int signal, void *data) {
     (void)signal;
     struct server *server = data;
@@ -1193,13 +1207,9 @@ static int reap_children(int signal, void *data) {
             }
             const bool failed = exited == child->pid &&
                 (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0);
-            if (failed && !server->panel_recovery_attempted && !server->locked &&
-                    (!server->desktop_session || server->desktop_session_pid)) {
-                server->panel_recovery_attempted = true;
-                wlr_log(WLR_INFO, "Panel exited unexpectedly; relaunching it once");
-                start_child(server, server->panel, PANEL_CHILD);
-            }
-            if (!server->panel_pid) {
+            server->panel_recovery_pending = failed && !server->panel_recovery_attempted;
+            recover_panel(server);
+            if (!server->panel_pid && !server->panel_recovery_pending) {
                 wlr_log(WLR_INFO, "Panel exited; press Super+Shift+P to relaunch it");
             }
         } else if (server->notifications_pid == child->pid) {
