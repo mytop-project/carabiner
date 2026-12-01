@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
+#include <wayland-server-protocol.h>
 #include <wlr/backend.h>
 #include <wlr/backend/wayland.h>
 #include <wlr/render/allocator.h>
@@ -51,6 +52,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "session_process.h"
+#include "window_capture.h"
 #include "workspace_server.h"
 
 struct window;
@@ -69,7 +71,7 @@ enum shortcut_key {
     LOCK_KEY = 1 << 0, TERMINAL_KEY = 1 << 1, LAUNCHER_KEY = 1 << 2, EXIT_KEY = 1 << 3,
     SWITCH_KEY = 1 << 4, CLOSE_KEY = 1 << 5,
     MINIMIZE_KEY = 1 << 6, PANEL_KEY = 1 << 7, MAXIMIZE_KEY = 1 << 8,
-    FULLSCREEN_KEY = 1 << 9, WORKSPACE_KEY = 1 << 10,
+    FULLSCREEN_KEY = 1 << 9, WORKSPACE_KEY = 1 << 10, CAPTURE_KEY = 1 << 15,
 };
 
 #define WORKSPACE_COUNT 5
@@ -86,6 +88,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_TAB: return SWITCH_KEY;
     case KEY_Q: return CLOSE_KEY;
     case KEY_M: return MINIMIZE_KEY;
+    case KEY_S: return CAPTURE_KEY;
     case KEY_P: return PANEL_KEY;
     case KEY_UP: return MAXIMIZE_KEY;
     case KEY_F: return FULLSCREEN_KEY;
@@ -132,7 +135,11 @@ struct server {
     bool panel_requires_config;
     const char *desktop_session;
     const char *notifications, *activation_environment, *open_home;
+    const char *capture_command;
+    struct window_capture *capture;
+    struct window *capture_window;
     pid_t locker_pid, panel_pid, notifications_pid;
+    pid_t capture_pid;
     pid_t desktop_session_pid;
     bool desktop_session_failed;
     struct layer *focused_layer;
@@ -278,6 +285,7 @@ static bool update_idle_inhibition(struct server *server);
 static void recover_floating_windows(struct server *server);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
+static void stop_capture(struct server *server);
 static void maximize_window(struct window *window, bool maximize);
 static void position_window(struct window *window, int x, int y);
 
@@ -640,8 +648,11 @@ static bool window_visible(const struct window *window) {
 }
 
 static void update_window_suspension(struct window *window) {
-    const struct server *server = window->server;
+    struct server *server = window->server;
     bool suspended = server->locked || !window_visible(window);
+    if (suspended && server->capture_window == window) {
+        stop_capture(server);
+    }
     if (window->handle->scheduled.suspended != suspended) {
         wlr_xdg_toplevel_set_suspended(window->handle, suspended);
     }
@@ -843,6 +854,9 @@ static void note_input_activity(struct server *server) {
 }
 
 static void set_locked(struct server *server, bool locked) {
+    if (locked) {
+        stop_capture(server);
+    }
     cancel_touches(server);
     server->locked = locked;
     if (locked) {
@@ -1114,6 +1128,9 @@ static int reap_children(int signal, void *data) {
             wlr_log(WLR_INFO, "Panel exited; press Super+Shift+P to relaunch it");
         } else if (server->notifications_pid == child->pid) {
             server->notifications_pid = 0;
+        } else if (server->capture_pid == child->pid) {
+            server->capture_pid = 0;
+            stop_capture(server);
         } else if (server->desktop_session_pid == child->pid) {
             server->desktop_session_pid = 0;
             server->desktop_session_failed = exited != child->pid
@@ -1127,6 +1144,65 @@ static int reap_children(int signal, void *data) {
         free(child);
     }
     return 0;
+}
+
+static void stop_capture(struct server *server) {
+    bool active = server->capture_window != NULL;
+    server->capture_window = NULL;
+    window_capture_revoke(server->capture);
+    if (active && server->capture_pid) {
+        kill(server->capture_pid, SIGTERM);
+    }
+    if (active) {
+        wlr_log(WLR_INFO, "Window sharing stopped");
+    }
+}
+
+static void capture_ended(void *data) {
+    stop_capture(data);
+}
+
+static void toggle_capture(struct server *server) {
+    if (server->capture_window || server->capture_pid) {
+        stop_capture(server);
+        return;
+    }
+    struct window *target = next_workspace_window(server, &server->mapped_windows);
+    struct wlr_surface *focus = server->seat->keyboard_state.focused_surface;
+    if (!target || !focus || wlr_surface_get_root_surface(focus) != target->handle->base->surface
+            || !window_capture_capable(target->handle)) {
+        wlr_log(WLR_INFO, "Focus a supported window before sharing it");
+        return;
+    }
+    struct child_process *child = calloc(1, sizeof(*child));
+    if (!child) {
+        return;
+    }
+    int connection[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
+        wlr_log(WLR_ERROR, "Could not open the private capture socket: %s", strerror(errno));
+        free(child);
+        return;
+    }
+    if (!window_capture_grant(server->capture, target->handle, connection[0])) {
+        close(connection[1]);
+        free(child);
+        return;
+    }
+    char *command[] = {(char *)server->capture_command, NULL};
+    int result = spawn_session_client(&child->pid, command, server->display_socket,
+        connection[0], connection[1]);
+    close(connection[1]);
+    if (result) {
+        window_capture_revoke(server->capture);
+        free(child);
+        wlr_log(WLR_ERROR, "Could not start the window capture client: %s", strerror(result));
+        return;
+    }
+    server->capture_window = target;
+    server->capture_pid = child->pid;
+    wl_list_insert(&server->children, &child->link);
+    wlr_log(WLR_INFO, "Sharing focused window; press Super+Shift+S to stop");
 }
 
 static struct output *window_output(struct server *server, double x, double y) {
@@ -1535,6 +1611,9 @@ static void window_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, unmap);
     struct server *server = window->server;
+    if (server->capture_window == window) {
+        stop_capture(server);
+    }
     if (server->grabbed_window == window) {
         finish_window_grab(server);
     }
@@ -1584,6 +1663,9 @@ static void window_commit(struct wl_listener *listener, void *data) {
 static void window_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
+    if (window->server->capture_window == window) {
+        stop_capture(window->server);
+    }
     drop_taskbar_window(window);
     if (window->server->grabbed_window == window) {
         window->server->grabbed_window = NULL;
@@ -1900,6 +1982,12 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const uint32_t shortcut_modifiers =
         WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL;
     modifiers &= shortcut_modifiers;
+    if (shortcut == CAPTURE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
+            && server->capture && !server->locked && (!server->focused_layer || server->capture_window)) {
+        device->swallowed_shortcuts |= shortcut;
+        toggle_capture(server);
+        return true;
+    }
     if (shortcut == EXIT_KEY && modifiers == WLR_MODIFIER_LOGO
             && server->open_home && !server->locked && !server->focused_layer) {
         device->swallowed_shortcuts |= shortcut;
@@ -1926,7 +2014,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         }
         return true;
     }
-    if (shortcut >= WORKSPACE_KEY && !server->locked && !server->focused_layer
+    if (shortcut >= WORKSPACE_KEY && shortcut < CAPTURE_KEY && !server->locked && !server->focused_layer
             && (modifiers == WLR_MODIFIER_LOGO || modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT))) {
         device->swallowed_shortcuts |= shortcut;
         wlr_seat_set_keyboard(server->seat, keyboard);
@@ -2574,6 +2662,13 @@ static void start_drag(struct wl_listener *listener, void *data) {
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
+    bool capture_global = window_capture_controls_global(server->capture, global);
+    if (window_capture_is_client(server->capture, client)) {
+        return capture_global || wl_global_get_interface(global) == &wl_shm_interface;
+    }
+    if (capture_global) {
+        return false;
+    }
     if (server->lock_manager && global == server->lock_manager->global) {
         return client == server->lock_client;
     }
@@ -2713,6 +2808,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->panel = value;
         } else if (strcmp(name, "--notifications") == 0 && !server->notifications) {
             server->notifications = value;
+        } else if (strcmp(name, "--capture-client") == 0 && !server->capture_command) {
+            server->capture_command = value;
         } else if (strcmp(name, "--desktop-session") == 0 && !server->desktop_session) {
             server->desktop_session = value;
         } else if (strcmp(name, "--activation-environment") == 0 && !server->activation_environment) {
@@ -2740,7 +2837,7 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--output-scale FACTOR] [--touch-output NAME] "
-            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH]\n");
+            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]\n");
         return EXIT_FAILURE;
     }
     if (!server.output_scale) {
@@ -2825,7 +2922,13 @@ int main(int argc, char *argv[]) {
             wlr_log(WLR_ERROR, "Could not create the panel workspace interface");
         }
     }
-    if (server.lock_manager || server.workspaces || server.taskbar) {
+    if (server.capture_command) {
+        server.capture = window_capture_create(server.display, capture_ended, &server);
+        if (!server.capture) {
+            goto cleanup;
+        }
+    }
+    if (server.lock_manager || server.workspaces || server.taskbar || server.capture) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
 
@@ -2909,6 +3012,7 @@ cleanup:
         kill(server.desktop_session_pid, SIGTERM);
     }
     cancel_touches(&server);
+    stop_capture(&server);
     wl_display_destroy_clients(server.display);
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server.children, link) {
@@ -2919,6 +3023,7 @@ cleanup:
         wl_list_remove(&server.new_lock.link);
     }
     wl_display_set_global_filter(server.display, NULL, NULL);
+    window_capture_destroy(server.capture);
     workspace_server_destroy(server.workspaces);
     if (listening) {
         wl_list_remove(&server.new_output.link);

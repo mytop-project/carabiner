@@ -4,6 +4,7 @@ wayland_server = dependency('wayland-server')
 wayland_protocols = dependency('wayland-protocols', version: '>=1.39')
 wlroots = dependency('wlroots-0.19', version: ['>=0.19.0', '<0.20.0'])
 xkbcommon = dependency('xkbcommon')
+libdrm = dependency('libdrm')
 scanner = find_program('wayland-scanner')
 cc = meson.get_compiler('c')
 
@@ -49,10 +50,39 @@ workspace_code = custom_target(
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+protocol_dir = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging'
+capture_xml = protocol_dir / 'ext-image-capture-source/ext-image-capture-source-v1.xml'
+capture_header = custom_target(
+  'capture-source-header',
+  input: capture_xml,
+  output: 'ext-image-capture-source-v1-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+capture_code = custom_target(
+  'capture-source-code',
+  input: capture_xml,
+  output: 'ext-image-capture-source-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+capture_copy_header = custom_target(
+  'capture-copy-header',
+  input: protocol_dir / 'ext-image-copy-capture/ext-image-copy-capture-v1.xml',
+  output: 'ext-image-copy-capture-v1-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+foreign_toplevel_code = custom_target(
+  'capture-foreign-toplevel-code',
+  input: protocol_dir / 'ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml',
+  output: 'ext-foreign-toplevel-list-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 executable(
   'mytop-compositor',
-  ['main.c', 'session_process.c', 'workspace_server.c', workspace_header, workspace_code] + protocol_headers,
-  dependencies: [wayland_server, wlroots, xkbcommon],
+  ['main.c', 'session_process.c', 'workspace_server.c', 'window_capture.c',
+   workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
+   foreign_toplevel_code] + protocol_headers,
+  dependencies: [wayland_server, wlroots, xkbcommon, libdrm],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'],
   install: true,
 )

@@ -69,12 +69,20 @@ Use `--shell-panel /absolute/path/to/panel` to give another panel the same
 private Wayland connection. The compositor launches it without arguments.
 The panel must open its Wayland connection using `WAYLAND_SOCKET`.
 
-Windowcast owns capture transport and remote control. Its Wayland adapter uses
-foreign-toplevel discovery, image capture source and image-copy capture, and
-virtual pointer and keyboard. This server does not advertise the capture or
-virtual input globals. A future integration must bind discovery, capture, clipboard transfer
-and input to authorized clients and scopes, and revoke grants when a session
-ends. Any local client in this session can create a layer overlay and request
+Windowcast owns capture transport and remote control. To allow a local
+one-window grant, start the compositor with `--capture-client` pointing to
+an absolute trusted launcher that opens the inherited `WAYLAND_SOCKET`.
+Focus a window and press **Super+Shift+S** to start or stop sharing.
+The dedicated connection can discover only the selected window and can
+bind only its capture protocols and SHM. It gets no output listing,
+desktop capture, seat, clipboard, or remote-input authority.
+
+The grant reads one unchanged-size primary surface up to 3840×2160, with
+no sub-surfaces, popups, viewport crops or transforms. It stops when the
+window is hidden or lost, the session locks, or the client disconnects.
+Unsupported frames close the grant before another capture is sent.
+
+Any local client in this session can create a layer overlay and request
 exclusive keyboard focus. The seat clipboard is also session-wide. Use this
 configuration only for mutually trusted clients. A cross-compartment display
 requires authenticated filtering of privileged globals. Fibrewall and the
