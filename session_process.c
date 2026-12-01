@@ -1,0 +1,79 @@
+#include "session_process.h"
+
+#include <errno.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern char **environ;
+
+int spawn_session_client(pid_t *pid, const char *path, const char *display,
+        int compositor_fd, int client_fd) {
+    char display_variable[128];
+    int n = snprintf(display_variable, sizeof(display_variable), "WAYLAND_DISPLAY=%s", display);
+    if (n < 0 || (size_t)n >= sizeof(display_variable)) {
+        return ENAMETOOLONG;
+    }
+
+    size_t count = 0;
+    while (environ[count]) {
+        count++;
+    }
+    char **environment = calloc(count + 3, sizeof(*environment));
+    if (!environment) {
+        return ENOMEM;
+    }
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        // A nested compositor and its apps connect to different servers.
+        const char *entry = environ[i];
+        if (strncmp(entry, "WAYLAND_DISPLAY=", 16) && strncmp(entry, "WAYLAND_SOCKET=", 15)
+                && strncmp(entry, "DISPLAY=", 8)) {
+            environment[used++] = environ[i];
+        }
+    }
+    environment[used++] = display_variable;
+
+    posix_spawn_file_actions_t files;
+    int result = posix_spawn_file_actions_init(&files);
+    if (result) {
+        free(environment);
+        return result;
+    }
+    char socket_variable[32];
+    if (client_fd >= 0) {
+        int inherited = client_fd == 3 ? 4 : 3;
+        snprintf(socket_variable, sizeof(socket_variable), "WAYLAND_SOCKET=%d", inherited);
+        environment[used] = socket_variable;
+        result = posix_spawn_file_actions_addclose(&files, compositor_fd);
+        if (!result) {
+            result = posix_spawn_file_actions_adddup2(&files, client_fd, inherited);
+        }
+        if (!result) {
+            result = posix_spawn_file_actions_addclose(&files, client_fd);
+        }
+    }
+    if (!result) {
+        posix_spawnattr_t attr;
+        result = posix_spawnattr_init(&attr);
+        if (!result) {
+            // The compositor consumes signals through Wayland's event loop.
+            sigset_t unblocked;
+            sigemptyset(&unblocked);
+            result = posix_spawnattr_setsigmask(&attr, &unblocked);
+            if (!result) {
+                result = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+            }
+            if (!result) {
+                char *const command[] = {(char *)path, NULL};
+                result = posix_spawn(pid, path, &files, &attr, command, environment);
+            }
+            posix_spawnattr_destroy(&attr);
+        }
+    }
+    posix_spawn_file_actions_destroy(&files);
+    free(environment);
+    return result;
+}

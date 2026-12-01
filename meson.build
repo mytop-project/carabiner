@@ -30,7 +30,7 @@ endif
 
 executable(
   'mytop-compositor',
-  ['main.c'] + protocol_headers,
+  ['main.c', 'session_process.c'] + protocol_headers,
   dependencies: [wayland_server, wlroots, xkbcommon],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'],
   install: true,

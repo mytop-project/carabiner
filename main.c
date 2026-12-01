@@ -1,13 +1,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/input-event-codes.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
 #include <wlr/render/allocator.h>
@@ -30,6 +33,8 @@
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
 
+#include "session_process.h"
+
 struct window;
 struct layer;
 
@@ -41,6 +46,20 @@ struct focus_target {
 enum scene_layer {
     BACKGROUND, BOTTOM, WINDOWS, TOP, OVERLAY, LOCK, SCENE_LAYER_COUNT,
 };
+
+enum shortcut_key {
+    LOCK_KEY = 1 << 0, TERMINAL_KEY = 1 << 1, LAUNCHER_KEY = 1 << 2, EXIT_KEY = 1 << 3,
+};
+
+static uint32_t shortcut_for_key(uint32_t keycode) {
+    switch (keycode) {
+    case KEY_ESC: return LOCK_KEY;
+    case KEY_ENTER: return TERMINAL_KEY;
+    case KEY_D: return LAUNCHER_KEY;
+    case KEY_E: return EXIT_KEY;
+    default: return 0;
+    }
+}
 
 struct server {
     struct wl_display *display;
@@ -58,6 +77,9 @@ struct server {
     struct wl_list outputs;
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
+    struct wl_list children;
+    const char *display_socket, *locker, *terminal, *launcher;
+    pid_t locker_pid;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
     struct wl_client *lock_client;
@@ -83,7 +105,13 @@ struct device {
     struct server *server;
     struct wlr_input_device *handle;
     struct wl_list link;
+    uint32_t swallowed_shortcuts;
     struct wl_listener key, modifiers, destroy;
+};
+
+struct child_process {
+    struct wl_list link;
+    pid_t pid;
 };
 
 struct window {
@@ -359,8 +387,23 @@ static void keyboard_enter(struct server *server, struct wlr_surface *surface) {
     }
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
     if (keyboard) {
+        uint32_t swallowed = 0;
+        struct device *device;
+        wl_list_for_each(device, &server->devices, link) {
+            if (device->handle == &keyboard->base) {
+                swallowed = device->swallowed_shortcuts;
+                break;
+            }
+        }
+        uint32_t keycodes[WLR_KEYBOARD_KEYS_CAP];
+        size_t count = 0;
+        for (size_t i = 0; i < keyboard->num_keycodes; i++) {
+            if (!(swallowed & shortcut_for_key(keyboard->keycodes[i]))) {
+                keycodes[count++] = keyboard->keycodes[i];
+            }
+        }
         wlr_seat_keyboard_notify_enter(server->seat, surface,
-            keyboard->keycodes, keyboard->num_keycodes, &keyboard->modifiers);
+            keycodes, count, &keyboard->modifiers);
     }
 }
 
@@ -575,6 +618,75 @@ static void new_lock(struct wl_listener *listener, void *data) {
     listen(&lock->events.destroy, &server->lock_destroy, lock_destroyed);
     set_locked(server, true);
     acknowledge_lock(server);
+}
+
+static bool attach_lock_client(struct server *server, int fd);
+
+static void start_child(struct server *server, const char *path, bool locker) {
+    if (locker && (server->locker_pid || server->lock_client || server->lock)) {
+        return;
+    }
+    if (locker && !server->locked) {
+        set_locked(server, true);
+    }
+    struct child_process *child = calloc(1, sizeof(*child));
+    if (!child) {
+        wlr_log(WLR_ERROR, "Could not track child process %s", path);
+        return;
+    }
+    int connection[2] = {-1, -1};
+    if (locker && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
+        wlr_log(WLR_ERROR, "Could not open the private locker connection: %s", strerror(errno));
+        free(child);
+        return;
+    }
+    if (locker && !attach_lock_client(server, connection[0])) {
+        close(connection[1]);
+        free(child);
+        return;
+    }
+    int error = spawn_session_client(&child->pid, path, server->display_socket,
+        connection[0], connection[1]);
+    if (locker) {
+        close(connection[1]);
+    }
+    if (error) {
+        if (locker) {
+            wl_client_destroy(server->lock_client);
+        }
+        wlr_log(WLR_ERROR, "Could not start %s: %s", path, strerror(error));
+        free(child);
+        return;
+    }
+    if (locker) {
+        server->locker_pid = child->pid;
+    }
+    wl_list_insert(&server->children, &child->link);
+}
+
+static int reap_children(int signal, void *data) {
+    (void)signal;
+    struct server *server = data;
+    struct child_process *child, *next;
+    wl_list_for_each_safe(child, next, &server->children, link) {
+        pid_t exited = waitpid(child->pid, NULL, WNOHANG);
+        if (exited != child->pid && !(exited < 0 && errno == ECHILD)) {
+            continue;
+        }
+        if (server->locker_pid == child->pid) {
+            server->locker_pid = 0;
+            if (server->lock_client) {
+                // Revoke the connection even if the locker passed its fd to a subprocess.
+                wl_client_destroy(server->lock_client);
+            }
+            if (server->locked) {
+                wlr_log(WLR_ERROR, "Locker exited while locked; press Super+Escape to retry");
+            }
+        }
+        wl_list_remove(&child->link);
+        free(child);
+    }
+    return 0;
 }
 
 static void window_map(struct wl_listener *listener, void *data) {
@@ -843,10 +955,57 @@ static void update_seat_devices(struct server *server) {
     }
 }
 
+static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    const uint32_t shortcut = shortcut_for_key(event->keycode);
+    if (!shortcut) {
+        return false;
+    }
+    if (device->swallowed_shortcuts & shortcut) {
+        if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+            device->swallowed_shortcuts &= ~shortcut;
+        }
+        return true;
+    }
+    if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED) {
+        return false;
+    }
+
+    struct server *server = device->server;
+    uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard);
+    const uint32_t shortcut_modifiers =
+        WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL;
+    modifiers &= shortcut_modifiers;
+    const char *program = NULL;
+    if (shortcut == LOCK_KEY && modifiers == WLR_MODIFIER_LOGO && server->locker) {
+        program = server->locker;
+    } else if (server->locked) {
+        return false;
+    } else if (shortcut == TERMINAL_KEY && modifiers == WLR_MODIFIER_LOGO && server->terminal) {
+        program = server->terminal;
+    } else if (shortcut == LAUNCHER_KEY && modifiers == WLR_MODIFIER_LOGO && server->launcher) {
+        program = server->launcher;
+    } else if (shortcut != EXIT_KEY || modifiers != (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
+            || !(server->terminal || server->launcher)) {
+        return false;
+    }
+    device->swallowed_shortcuts |= shortcut;
+    if (program) {
+        start_child(server, program, shortcut == LOCK_KEY);
+    } else {
+        wl_display_terminate(server->display);
+    }
+    return true;
+}
+
 static void keyboard_key(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, key);
     struct wlr_keyboard_key_event *event = data;
-    wlr_seat_set_keyboard(device->server->seat, wlr_keyboard_from_input_device(device->handle));
+    struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+    if (keyboard_shortcut(device, keyboard, event)) {
+        return;
+    }
+    wlr_seat_set_keyboard(device->server->seat, keyboard);
     wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
 }
 
@@ -1023,7 +1182,7 @@ static void lock_client_destroyed(struct wl_listener *listener, void *data) {
     wl_list_remove(&server->lock_client_destroy.link);
 }
 
-static bool install_session_lock(struct server *server, int fd) {
+static bool attach_lock_client(struct server *server, int fd) {
     struct sockaddr_storage peer;
     socklen_t peer_size = sizeof(peer);
     int type;
@@ -1032,21 +1191,27 @@ static bool install_session_lock(struct server *server, int fd) {
             || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) < 0 || type != SOCK_STREAM
             || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
         wlr_log(WLR_ERROR, "--lock-fd needs a connected Unix stream socket");
+        close(fd);
         return false;
     }
+    server->lock_client = wl_client_create(server->display, fd);
+    if (!server->lock_client) {
+        close(fd);
+        return false;
+    }
+    server->lock_client_destroy.notify = lock_client_destroyed;
+    wl_client_add_destroy_listener(server->lock_client, &server->lock_client_destroy);
+    return true;
+}
+
+static bool install_session_lock(struct server *server, int fd) {
     server->lock_manager = wlr_session_lock_manager_v1_create(server->display);
     if (!server->lock_manager) {
         return false;
     }
     listen(&server->lock_manager->events.new_lock, &server->new_lock, new_lock);
     wl_display_set_global_filter(server->display, filter_global, server);
-    server->lock_client = wl_client_create(server->display, fd);
-    if (!server->lock_client) {
-        return false;
-    }
-    server->lock_client_destroy.notify = lock_client_destroyed;
-    wl_client_add_destroy_listener(server->lock_client, &server->lock_client_destroy);
-    return true;
+    return fd < 0 || attach_lock_client(server, fd);
 }
 
 static int stop(int signal, void *data) {
@@ -1055,22 +1220,44 @@ static int stop(int signal, void *data) {
     return 0;
 }
 
-int main(int argc, char *argv[]) {
-    int lock_fd = -1;
-    if (argc == 3 && strcmp(argv[1], "--lock-fd") == 0) {
-        char *end;
-        errno = 0;
-        long fd = strtol(argv[2], &end, 10);
-        if (errno == 0 && end != argv[2] && *end == '\0' && fd >= 3 && fd <= INT_MAX) {
-            lock_fd = fd;
+static bool parse_options(struct server *server, int *lock_fd, int argc, char *argv[]) {
+    if (argc % 2 != 1) {
+        return false;
+    }
+    for (int i = 1; i < argc; i += 2) {
+        const char *name = argv[i];
+        const char *value = argv[i + 1];
+        if (strcmp(name, "--lock-fd") == 0 && *lock_fd < 0) {
+            char *end;
+            errno = 0;
+            long fd = strtol(value, &end, 10);
+            if (errno || end == value || *end != '\0' || fd < 3 || fd > INT_MAX) {
+                return false;
+            }
+            *lock_fd = fd;
+        } else if (value[0] != '/' || access(value, X_OK) != 0) {
+            return false;
+        } else if (strcmp(name, "--locker") == 0 && !server->locker) {
+            server->locker = value;
+        } else if (strcmp(name, "--terminal") == 0 && !server->terminal) {
+            server->terminal = value;
+        } else if (strcmp(name, "--launcher") == 0 && !server->launcher) {
+            server->launcher = value;
+        } else {
+            return false;
         }
     }
-    if (argc != 1 && lock_fd < 0) {
-        fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD]\n");
+    return *lock_fd < 0 || !server->locker;
+}
+
+int main(int argc, char *argv[]) {
+    struct server server = {0};
+    int lock_fd = -1;
+    if (!parse_options(&server, &lock_fd, argc, argv)) {
+        fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] [--launcher PATH]\n");
         return EXIT_FAILURE;
     }
     wlr_log_init(WLR_INFO, NULL);
-    struct server server = {0};
     int status = EXIT_FAILURE;
     bool listening = false;
     wl_list_init(&server.devices);
@@ -1078,6 +1265,7 @@ int main(int argc, char *argv[]) {
     wl_list_init(&server.outputs);
     wl_list_init(&server.layer_surfaces);
     wl_list_init(&server.lock_surfaces);
+    wl_list_init(&server.children);
     server.display = wl_display_create();
     if (!server.display) {
         return status;
@@ -1120,7 +1308,7 @@ int main(int argc, char *argv[]) {
             || !wlr_data_device_manager_create(server.display)) {
         goto cleanup;
     }
-    if (lock_fd >= 0 && !install_session_lock(&server, lock_fd)) {
+    if ((lock_fd >= 0 || server.locker) && !install_session_lock(&server, lock_fd)) {
         goto cleanup;
     }
 
@@ -1139,14 +1327,15 @@ int main(int argc, char *argv[]) {
     listen(&server.seat->events.request_set_selection, &server.set_selection, set_selection);
     listening = true;
     if (!wl_event_loop_add_signal(loop, SIGINT, stop, server.display)
-            || !wl_event_loop_add_signal(loop, SIGTERM, stop, server.display)) {
+            || !wl_event_loop_add_signal(loop, SIGTERM, stop, server.display)
+            || !wl_event_loop_add_signal(loop, SIGCHLD, reap_children, &server)) {
         goto cleanup;
     }
-    const char *socket = wl_display_add_socket_auto(server.display);
-    if (!socket || !wlr_backend_start(backend)) {
+    server.display_socket = wl_display_add_socket_auto(server.display);
+    if (!server.display_socket || !wlr_backend_start(backend)) {
         goto cleanup;
     }
-    printf("WAYLAND_DISPLAY=%s\n", socket);
+    printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
     fflush(stdout);
     wl_display_run(server.display);
     status = EXIT_SUCCESS;
@@ -1155,7 +1344,15 @@ cleanup:
     if (status != EXIT_SUCCESS) {
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
+    if (server.locker_pid) {
+        kill(server.locker_pid, SIGTERM);
+    }
     wl_display_destroy_clients(server.display);
+    struct child_process *child, *next;
+    wl_list_for_each_safe(child, next, &server.children, link) {
+        wl_list_remove(&child->link);
+        free(child);
+    }
     if (server.lock_manager) {
         wl_display_set_global_filter(server.display, NULL, NULL);
         wl_list_remove(&server.new_lock.link);

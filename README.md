@@ -71,9 +71,19 @@ defers enabling new outputs until unlock. If the locker goes away without
 unlocking, the desktop stays hidden. The supervisor must end that session
 to recover from a lost locker connection.
 
-The locker is responsible for authenticating the user. The native session
-launcher still needs to start and retain this private locker connection.
-These paths have received static review only.
+The locker is responsible for authenticating the user. For a managed native
+session, use `--locker PATH` instead of `--lock-fd FD`. Super+Escape hides
+the desktop, starts that fixed foreground executable and passes it one end
+of a new private connection. Only one locker can be active. If it exits
+without unlocking, Super+Escape starts a replacement while the desktop
+stays hidden. A locker that needs to daemonize is unsuitable because the
+compositor revokes the connection when its managed child exits.
+
+The native session uses the distribution's foreground Swaylock, which
+needs working local authentication such as its PAM service. The locker must
+connect on the inherited `WAYLAND_SOCKET` and complete the Wayland unlock
+request before exiting. Other configured programs use only the public
+session socket. These paths have received static review only.
 
 See [tracker #919](https://github.com/mytop-project/tracker/issues/919) and the
 [wlroots API reference](https://wlroots.pages.freedesktop.org/wlroots/).
