@@ -17,7 +17,7 @@ socket independently of the parent display.
 ## Build and run
 
 The build needs Meson, Ninja, a C compiler, pkg-config, and the Wayland server,
-Wayland protocols, wlroots 0.19, and xkbcommon development packages. It generates
+Wayland protocols 1.39 or newer, wlroots 0.19, and xkbcommon development packages. It generates
 protocol server headers with `wayland-scanner`. When the wlroots package omits
 the layer-shell protocol header, point Meson at a matching wlroots source
 checkout for its XML.
@@ -44,11 +44,15 @@ needs the existing host bridge operations or negotiated replacements.
 
 The native session can start Waybar with
 `--panel /usr/bin/waybar --panel-config /path/to/native-waybar.json`
-and an optional `--panel-style` path. The panel connects on the compositor's
-public socket and discovers monitor geometry with xdg-output. The bundled
-configuration uses layer shell for panel placement and has no window
-management or Sway IPC modules. If Waybar exits, the compositor keeps
-running so the keyboard shortcuts and applications remain available.
+and an optional `--panel-style` path. The panel discovers monitor geometry
+with xdg-output and uses layer shell for placement. On its private Wayland
+connection, the panel can read the five workspace states and request activation.
+The compositor skips activation while locked or while a layer owns keyboard
+focus. Ordinary clients and the
+locker cannot bind the workspace interface. The panel receives no window
+management, capture, or locker access. It uses no Sway IPC modules.
+If Waybar exits, the compositor revokes the private connection and
+keeps the keyboard shortcuts and applications available.
 
 Windowcast owns capture transport and remote control. Its Wayland adapter uses
 foreign-toplevel discovery, image capture source and image-copy capture, and

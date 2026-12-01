@@ -35,6 +35,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "session_process.h"
+#include "workspace_server.h"
 
 struct window;
 struct layer;
@@ -95,11 +96,14 @@ struct server {
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
     struct wl_client *lock_client;
+    struct wl_client *panel_client;
+    struct workspace_server *workspaces;
     struct wlr_session_lock_v1 *lock;
     bool locked, lock_acknowledged, untracked_output;
     struct wl_listener new_output, new_input, new_toplevel, new_popup;
     struct wl_listener new_layer, layout_change;
     struct wl_listener new_lock, lock_surface, lock_unlock, lock_destroy, lock_client_destroy;
+    struct wl_listener panel_client_destroy;
     struct wl_listener motion, absolute_motion, button, axis, frame, set_cursor, set_selection;
 };
 
@@ -372,6 +376,10 @@ static void new_output(struct wl_listener *listener, void *data) {
         return;
     }
     struct wlr_scene_output *view = wlr_scene_output_create(server->scene, handle);
+    if (view) {
+        // Observe output destruction before the layout removes its Wayland resources.
+        workspace_server_add_output(server->workspaces, handle);
+    }
     struct wlr_output_layout_output *layout_output = view
         ? wlr_output_layout_add_auto(server->layout, handle) : NULL;
     if (!layout_output) {
@@ -498,7 +506,8 @@ static void restore_focus(struct server *server) {
 }
 
 static void select_workspace(struct server *server, unsigned workspace, bool move_window) {
-    if (workspace == server->workspace) {
+    if (server->locked || server->focused_layer || workspace >= WORKSPACE_COUNT
+            || workspace == server->workspace) {
         return;
     }
     struct window *current = next_workspace_window(server, &server->mapped_windows);
@@ -512,6 +521,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
         }
     }
     server->workspace = workspace;
+    workspace_server_set_active(server->workspaces, workspace);
     wlr_seat_pointer_end_grab(server->seat);
     wlr_seat_keyboard_end_grab(server->seat);
     wlr_seat_pointer_clear_focus(server->seat);
@@ -521,6 +531,10 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
         wlr_scene_node_set_enabled(&window->tree->node, window->workspace == workspace);
     }
     restore_focus(server);
+}
+
+static void activate_panel_workspace(void *data, unsigned workspace) {
+    select_workspace(data, workspace, false);
 }
 
 static void focus_lock_surface(struct server *server, struct wlr_surface *preferred) {
@@ -681,11 +695,13 @@ static void new_lock(struct wl_listener *listener, void *data) {
 }
 
 static bool attach_lock_client(struct server *server, int fd);
+static bool attach_panel_client(struct server *server, int fd);
 
 enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD };
 
 static void start_child(struct server *server, const char *path, enum child_kind kind) {
     const bool locker = kind == LOCKER_CHILD;
+    const bool private_panel = kind == PANEL_CHILD && server->workspaces;
     if (locker && (server->locker_pid || server->lock_client || server->lock)) {
         return;
     }
@@ -698,12 +714,13 @@ static void start_child(struct server *server, const char *path, enum child_kind
         return;
     }
     int connection[2] = {-1, -1};
-    if (locker && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
-        wlr_log(WLR_ERROR, "Could not open the private locker connection: %s", strerror(errno));
+    if ((locker || private_panel) && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
+        wlr_log(WLR_ERROR, "Could not open the private connection for %s: %s", path, strerror(errno));
         free(child);
         return;
     }
-    if (locker && !attach_lock_client(server, connection[0])) {
+    if ((locker && !attach_lock_client(server, connection[0]))
+            || (private_panel && !attach_panel_client(server, connection[0]))) {
         close(connection[1]);
         free(child);
         return;
@@ -719,12 +736,14 @@ static void start_child(struct server *server, const char *path, enum child_kind
     }
     int error = spawn_session_client(&child->pid, command, server->display_socket,
         connection[0], connection[1]);
-    if (locker) {
+    if (connection[1] >= 0) {
         close(connection[1]);
     }
     if (error) {
         if (locker) {
             wl_client_destroy(server->lock_client);
+        } else if (private_panel) {
+            wl_client_destroy(server->panel_client);
         }
         wlr_log(WLR_ERROR, "Could not start %s: %s", path, strerror(error));
         free(child);
@@ -758,6 +777,9 @@ static int reap_children(int signal, void *data) {
             }
         } else if (server->panel_pid == child->pid) {
             server->panel_pid = 0;
+            if (server->panel_client) {
+                wl_client_destroy(server->panel_client);
+            }
             wlr_log(WLR_INFO, "Waybar exited; the compositor will continue without the panel");
         }
         wl_list_remove(&child->link);
@@ -1368,7 +1390,13 @@ static void set_selection(struct wl_listener *listener, void *data) {
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
-    return global != server->lock_manager->global || client == server->lock_client;
+    if (server->lock_manager && global == server->lock_manager->global) {
+        return client == server->lock_client;
+    }
+    if (global == workspace_server_global(server->workspaces)) {
+        return client == server->panel_client;
+    }
+    return true;
 }
 
 static void lock_client_destroyed(struct wl_listener *listener, void *data) {
@@ -1406,8 +1434,27 @@ static bool install_session_lock(struct server *server, int fd) {
         return false;
     }
     listen(&server->lock_manager->events.new_lock, &server->new_lock, new_lock);
-    wl_display_set_global_filter(server->display, filter_global, server);
     return fd < 0 || attach_lock_client(server, fd);
+}
+
+static void panel_client_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, panel_client_destroy);
+    workspace_server_authorize(server->workspaces, NULL);
+    server->panel_client = NULL;
+    wl_list_remove(&server->panel_client_destroy.link);
+}
+
+static bool attach_panel_client(struct server *server, int fd) {
+    server->panel_client = wl_client_create(server->display, fd);
+    if (!server->panel_client) {
+        close(fd);
+        return false;
+    }
+    workspace_server_authorize(server->workspaces, server->panel_client);
+    server->panel_client_destroy.notify = panel_client_destroyed;
+    wl_client_add_destroy_listener(server->panel_client, &server->panel_client_destroy);
+    return true;
 }
 
 static int stop(int signal, void *data) {
@@ -1523,6 +1570,16 @@ int main(int argc, char *argv[]) {
     if ((lock_fd >= 0 || server.locker) && !install_session_lock(&server, lock_fd)) {
         goto cleanup;
     }
+    if (server.panel) {
+        server.workspaces = workspace_server_create(server.display, WORKSPACE_COUNT,
+            activate_panel_workspace, &server);
+        if (!server.workspaces) {
+            wlr_log(WLR_ERROR, "Could not create the panel workspace interface");
+        }
+    }
+    if (server.lock_manager || server.workspaces) {
+        wl_display_set_global_filter(server.display, filter_global, &server);
+    }
 
     listen(&backend->events.new_output, &server.new_output, new_output);
     listen(&backend->events.new_input, &server.new_input, new_input);
@@ -1572,9 +1629,10 @@ cleanup:
         free(child);
     }
     if (server.lock_manager) {
-        wl_display_set_global_filter(server.display, NULL, NULL);
         wl_list_remove(&server.new_lock.link);
     }
+    wl_display_set_global_filter(server.display, NULL, NULL);
+    workspace_server_destroy(server.workspaces);
     if (listening) {
         wl_list_remove(&server.new_output.link);
         wl_list_remove(&server.new_input.link);

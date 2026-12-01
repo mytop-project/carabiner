@@ -1,7 +1,7 @@
 project('mytop-compositor', 'c', default_options: ['c_std=c11', 'warning_level=2'])
 
 wayland_server = dependency('wayland-server')
-wayland_protocols = dependency('wayland-protocols')
+wayland_protocols = dependency('wayland-protocols', version: '>=1.39')
 wlroots = dependency('wlroots-0.19', version: ['>=0.19.0', '<0.20.0'])
 xkbcommon = dependency('xkbcommon')
 scanner = find_program('wayland-scanner')
@@ -28,9 +28,23 @@ if not cc.has_header('wlr-layer-shell-unstable-v1-protocol.h', dependencies: [wl
   )]
 endif
 
+workspace_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging/ext-workspace/ext-workspace-v1.xml'
+workspace_header = custom_target(
+  'workspace-header',
+  input: workspace_xml,
+  output: 'ext-workspace-v1-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+workspace_code = custom_target(
+  'workspace-code',
+  input: workspace_xml,
+  output: 'ext-workspace-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 executable(
   'mytop-compositor',
-  ['main.c', 'session_process.c'] + protocol_headers,
+  ['main.c', 'session_process.c', 'workspace_server.c', workspace_header, workspace_code] + protocol_headers,
   dependencies: [wayland_server, wlroots, xkbcommon],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'],
   install: true,
