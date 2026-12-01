@@ -2011,6 +2011,12 @@ static void window_commit(struct wl_listener *listener, void *data) {
         wlr_xdg_toplevel_set_wm_capabilities(window->handle,
             WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
                 | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE);
+        struct server *server = window->server;
+        struct output *output = usable_window_output(server, server->cursor->x, server->cursor->y);
+        if (output && !window->handle->parent &&
+                !window->handle->requested.fullscreen && !window->handle->requested.maximized) {
+            wlr_xdg_toplevel_set_bounds(window->handle, output->usable.width, output->usable.height);
+        }
         wlr_xdg_toplevel_set_size(window->handle, 0, 0);
     }
     if (window->resize_anchor_edges && window->handle->base->surface->mapped) {
