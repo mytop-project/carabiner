@@ -361,13 +361,21 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         wlr_log(WLR_ERROR, "Could not apply requested state for %s", output->handle->name);
         return;
     }
-    if (!output->handle->enabled) {
+    const uint32_t geometry_fields = WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_SCALE
+        | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_ENABLED;
+    bool geometry_changed = (event->state->committed & geometry_fields) != 0;
+    if (!output->handle->enabled || geometry_changed) {
         output->lock_frame_pending = false;
         output->lock_frame_presented = false;
-    } else if (output->server->locked && !output->lock_frame_presented) {
-        wlr_output_schedule_frame(output->handle);
+    }
+    if (geometry_changed) {
+        arrange_layers(output->server);
+        recover_floating_windows(output->server);
     }
     arrange_lock_surfaces(output->server);
+    if (output->handle->enabled && output->server->locked && !output->lock_frame_presented) {
+        wlr_output_schedule_frame(output->handle);
+    }
     sync_taskbar_windows(output->server);
     acknowledge_lock(output->server);
 }
