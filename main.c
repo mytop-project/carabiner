@@ -468,6 +468,8 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     }
     check_capture_output(output->server);
     if (geometry_changed) {
+        // The absolute touch mapping can change without a layout move.
+        cancel_touches(output->server);
         arrange_layers(output->server);
         recover_floating_windows(output->server);
     }
