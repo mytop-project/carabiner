@@ -343,6 +343,11 @@ static void arrange_layers(struct server *server) {
                     if (reserves_space == (pass == 0)) {
                         wlr_scene_node_set_enabled(&layer->scene->tree->node, output->handle->enabled);
                         if (!output->handle->enabled) {
+                            struct wlr_surface *pointer = server->seat->pointer_state.focused_surface;
+                            if (pointer && wlr_surface_get_root_surface(pointer) == layer->handle->surface) {
+                                wlr_seat_pointer_end_grab(server->seat);
+                                wlr_seat_pointer_clear_focus(server->seat);
+                            }
                             continue;
                         }
                         wlr_scene_layer_surface_v1_configure(layer->scene, &full, &output->usable);
