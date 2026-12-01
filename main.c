@@ -187,7 +187,7 @@ struct window {
     struct wl_listener request_resize;
     struct wl_listener request_minimize;
     struct wl_listener title_changed, app_id_changed;
-    struct wl_listener task_activate, task_minimize, task_destroy;
+    struct wl_listener task_activate, task_minimize, task_close, task_destroy;
 };
 
 struct layer {
@@ -1142,11 +1142,20 @@ static void task_minimize(struct wl_listener *listener, void *data) {
     }
 }
 
+static void task_close(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, task_close);
+    if (task_in_scope(window) && !window->server->focused_layer) {
+        wlr_xdg_toplevel_send_close(window->handle);
+    }
+}
+
 static void task_destroyed(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, task_destroy);
     wl_list_remove(&window->task_activate.link);
     wl_list_remove(&window->task_minimize.link);
+    wl_list_remove(&window->task_close.link);
     wl_list_remove(&window->task_destroy.link);
     window->task = NULL;
 }
@@ -1220,6 +1229,7 @@ static void sync_taskbar_window(struct window *window) {
         }
         listen(&window->task->events.request_activate, &window->task_activate, task_activate);
         listen(&window->task->events.request_minimize, &window->task_minimize, task_minimize);
+        listen(&window->task->events.request_close, &window->task_close, task_close);
         listen(&window->task->events.destroy, &window->task_destroy, task_destroyed);
         sync_taskbar_identity(window);
     }
