@@ -2589,6 +2589,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             kind = SESSION_MENU_CHILD;
         }
         start_child(server, program, kind);
+    } else if (server->desktop_session) {
+        wlr_log(WLR_INFO, "Session menu unavailable; use the desktop session's Log Out action");
     } else {
         wl_display_terminate(server->display);
     }

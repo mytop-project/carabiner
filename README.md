@@ -83,6 +83,10 @@ Super+Shift+Right and Super+Shift+Left move the focused floating or maximized
 window to the next or previous enabled display. Leave fullscreen before using
 these shortcuts.
 
+With a desktop session configured, **Super+Shift+E** opens its session menu
+if one is configured. Otherwise, use the desktop session's **Log Out** action
+to end the session cleanly.
+
 Use `--shell-panel /absolute/path/to/panel` to give another panel the same
 private Wayland connection. The compositor launches it without arguments.
 The panel must open its Wayland connection using `WAYLAND_SOCKET`.
