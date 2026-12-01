@@ -64,7 +64,7 @@ struct focus_target {
 };
 
 enum scene_layer {
-    BACKGROUND, BOTTOM, WINDOWS, TOP, FULLSCREEN, OVERLAY, DRAG_ICON, LOCK, SCENE_LAYER_COUNT,
+    BACKGROUND, BOTTOM, WINDOWS, TOP, FULLSCREEN, OVERLAY, DRAG_ICON, CAPTURE_INDICATOR, LOCK, SCENE_LAYER_COUNT,
 };
 
 enum shortcut_key {
@@ -138,6 +138,7 @@ struct server {
     const char *capture_command;
     struct window_capture *capture;
     struct window *capture_window;
+    struct wlr_scene_tree *capture_indicator;
     pid_t locker_pid, panel_pid, notifications_pid;
     pid_t capture_pid;
     pid_t desktop_session_pid;
@@ -1146,9 +1147,43 @@ static int reap_children(int signal, void *data) {
     return 0;
 }
 
+static bool show_capture_indicator(struct server *server, struct window *window) {
+    const struct wlr_box bounds = window->handle->base->geometry;
+    const int thickness = 4;
+    if (bounds.width < 2 * thickness || bounds.height < 2 * thickness) {
+        return false;
+    }
+    struct wlr_scene_tree *indicator = wlr_scene_tree_create(server->layers[CAPTURE_INDICATOR]);
+    if (!indicator) {
+        return false;
+    }
+    const float color[4] = {0.95f, 0.12f, 0.20f, 1.0f};
+    const struct wlr_box edges[] = {
+        {0, 0, bounds.width, thickness},
+        {0, bounds.height - thickness, bounds.width, thickness},
+        {0, 0, thickness, bounds.height},
+        {bounds.width - thickness, 0, thickness, bounds.height},
+    };
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        struct wlr_scene_rect *edge = wlr_scene_rect_create(indicator, edges[i].width, edges[i].height, color);
+        if (!edge) {
+            wlr_scene_node_destroy(&indicator->node);
+            return false;
+        }
+        wlr_scene_node_set_position(&edge->node, edges[i].x, edges[i].y);
+    }
+    wlr_scene_node_set_position(&indicator->node, window->tree->node.x, window->tree->node.y);
+    server->capture_indicator = indicator;
+    return true;
+}
+
 static void stop_capture(struct server *server) {
     bool active = server->capture_window != NULL;
     server->capture_window = NULL;
+    if (server->capture_indicator) {
+        wlr_scene_node_destroy(&server->capture_indicator->node);
+        server->capture_indicator = NULL;
+    }
     window_capture_revoke(server->capture);
     if (active && server->capture_pid) {
         kill(server->capture_pid, SIGTERM);
@@ -1189,12 +1224,19 @@ static void toggle_capture(struct server *server) {
         free(child);
         return;
     }
+    if (!show_capture_indicator(server, target)) {
+        close(connection[1]);
+        window_capture_revoke(server->capture);
+        free(child);
+        wlr_log(WLR_ERROR, "Could not show a window sharing indicator");
+        return;
+    }
     char *command[] = {(char *)server->capture_command, NULL};
     int result = spawn_session_client(&child->pid, command, server->display_socket,
         connection[0], connection[1]);
     close(connection[1]);
     if (result) {
-        window_capture_revoke(server->capture);
+        stop_capture(server);
         free(child);
         wlr_log(WLR_ERROR, "Could not start the window capture client: %s", strerror(result));
         return;
@@ -1332,6 +1374,10 @@ static void sync_taskbar_output(struct window *window) {
 
 static void position_window(struct window *window, int x, int y) {
     wlr_scene_node_set_position(&window->tree->node, x, y);
+    struct server *server = window->server;
+    if (server->capture_window == window && server->capture_indicator) {
+        wlr_scene_node_set_position(&server->capture_indicator->node, x, y);
+    }
     sync_taskbar_output(window);
 }
 
