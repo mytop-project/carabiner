@@ -1170,7 +1170,10 @@ static int reap_children(int signal, void *data) {
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
         int child_status;
-        pid_t exited = waitpid(child->pid, &child_status, WNOHANG);
+        pid_t exited;
+        do {
+            exited = waitpid(child->pid, &child_status, WNOHANG);
+        } while (exited < 0 && errno == EINTR);
         if (exited != child->pid && !(exited < 0 && errno == ECHILD)) {
             continue;
         }
