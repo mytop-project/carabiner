@@ -290,14 +290,29 @@ static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
 static void stop_capture(struct server *server);
 
-static bool has_enabled_output(struct server *server) {
+static bool capture_window_on_output(const struct window *window) {
+    struct server *server = window->server;
+    const struct wlr_box geometry = window->handle->base->geometry;
+    const int64_t x = window->tree->node.x;
+    const int64_t y = window->tree->node.y;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
-        if (output->handle->enabled) {
+        if (!output->handle->enabled) continue;
+        struct wlr_box bounds;
+        wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+        if (bounds.width > 0 && bounds.height > 0 && geometry.width > 0 && geometry.height > 0
+                && x < (int64_t)bounds.x + bounds.width && x + geometry.width > bounds.x
+                && y < (int64_t)bounds.y + bounds.height && y + geometry.height > bounds.y) {
             return true;
         }
     }
     return false;
+}
+
+static void check_capture_output(struct server *server) {
+    if (server->capture_window && !capture_window_on_output(server->capture_window)) {
+        stop_capture(server);
+    }
 }
 static void maximize_window(struct window *window, bool maximize);
 static void position_window(struct window *window, int x, int y);
@@ -368,6 +383,7 @@ static void layout_changed(struct wl_listener *listener, void *data) {
     recover_floating_windows(server);
     sync_taskbar_windows(server);
     arrange_lock_surfaces(server);
+    check_capture_output(server);
 }
 
 static void acknowledge_lock(struct server *server) {
@@ -445,9 +461,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         arrange_layers(output->server);
         recover_floating_windows(output->server);
     }
-    if (output->server->capture_window && !has_enabled_output(output->server)) {
-        stop_capture(output->server);
-    }
+    check_capture_output(output->server);
     arrange_lock_surfaces(output->server);
     if (output->handle->enabled && output->server->locked && !output->lock_frame_presented) {
         wlr_output_schedule_frame(output->handle);
@@ -461,9 +475,6 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, destroy);
     cancel_touches(output->server);
     wl_list_remove(&output->link);
-    if (output->server->capture_window && !has_enabled_output(output->server)) {
-        stop_capture(output->server);
-    }
     struct layer *layer, *next;
     wl_list_for_each_safe(layer, next, &output->server->layer_surfaces, link) {
         if (layer->output == output) {
@@ -476,6 +487,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&output->destroy.link);
     arrange_layers(output->server);
     recover_floating_windows(output->server);
+    check_capture_output(output->server);
     sync_taskbar_windows(output->server);
     arrange_lock_surfaces(output->server);
     acknowledge_lock(output->server);
@@ -1240,10 +1252,6 @@ static void toggle_capture(struct server *server) {
         stop_capture(server);
         return;
     }
-    if (!has_enabled_output(server)) {
-        wlr_log(WLR_INFO, "Window sharing needs an enabled local output for its indicator");
-        return;
-    }
     struct wlr_surface *focus = server->seat->keyboard_state.focused_surface;
     struct window *target = NULL;
     if (focus) {
@@ -1258,6 +1266,10 @@ static void toggle_capture(struct server *server) {
     }
     if (!target || !window_capture_capable(target->handle)) {
         wlr_log(WLR_INFO, "Focus a supported window before sharing it");
+        return;
+    }
+    if (!capture_window_on_output(target)) {
+        wlr_log(WLR_INFO, "Move the window onto an enabled output before sharing it");
         return;
     }
     struct child_process *child = calloc(1, sizeof(*child));
@@ -1428,6 +1440,7 @@ static void position_window(struct window *window, int x, int y) {
     struct server *server = window->server;
     if (server->capture_window == window && server->capture_indicator) {
         wlr_scene_node_set_position(&server->capture_indicator->node, x, y);
+        check_capture_output(server);
     }
     sync_taskbar_output(window);
 }
@@ -1759,6 +1772,9 @@ static void window_commit(struct wl_listener *listener, void *data) {
         if (window->resize_ending && serial - window->resize_final_serial < UINT32_MAX / 2u) {
             window->resize_anchor_edges = WLR_EDGE_NONE;
         }
+    }
+    if (window->server->capture_window == window) {
+        check_capture_output(window->server);
     }
 }
 
