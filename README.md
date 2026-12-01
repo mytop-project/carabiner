@@ -1,5 +1,10 @@
 # Mytop compositor
 
+Set `MYTOP_KEYBOARD_REPEAT_RATE` in the session environment to change the
+repeat rate in keys per second (default 25, range 0–100). Zero disables repeat.
+Set `MYTOP_KEYBOARD_REPEAT_DELAY_MS` to change the initial delay (default 600,
+range 0–5000). Restart the session to apply the settings.
+
 A standalone Wayland compositor component built with C, Meson, and wlroots
 0.19. It has no Android, container engine, shell toolkit, or Compose dependency.
 The compositor is built and installed independently. The Linux login entries

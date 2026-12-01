@@ -114,6 +114,7 @@ struct server {
     bool idle_inhibited;
     struct wl_event_source *idle_lock_timer;
     int idle_lock_delay_ms;
+    int keyboard_repeat_rate, keyboard_repeat_delay;
     struct wlr_seat *seat;
     struct wl_list devices;
     struct wl_list touch_contacts;
@@ -2192,7 +2193,7 @@ static void new_input(struct wl_listener *listener, void *data) {
             free(device);
             return;
         }
-        wlr_keyboard_set_repeat_info(keyboard, 25, 600);
+        wlr_keyboard_set_repeat_info(keyboard, server->keyboard_repeat_rate, server->keyboard_repeat_delay);
         listen(&keyboard->events.key, &device->key, keyboard_key);
         listen(&keyboard->events.modifiers, &device->modifiers, keyboard_modifiers);
     }
@@ -2796,6 +2797,21 @@ static int stop(int signal, void *data) {
     return 0;
 }
 
+static int repeat_setting(const char *name, int fallback, int maximum) {
+    const char *value = getenv(name);
+    if (!value || !*value) {
+        return fallback;
+    }
+    char *end;
+    errno = 0;
+    long number = strtol(value, &end, 10);
+    if (errno || end == value || *end || number < 0 || number > maximum) {
+        wlr_log(WLR_ERROR, "Ignoring %s: expected an integer from 0 to %d", name, maximum);
+        return fallback;
+    }
+    return (int)number;
+}
+
 static bool parse_options(struct server *server, int *lock_fd, int argc, char *argv[]) {
     if (argc % 2 != 1) {
         return false;
@@ -2893,6 +2909,8 @@ int main(int argc, char *argv[]) {
         server.output_scale = 1.0f;
     }
     wlr_log_init(WLR_INFO, NULL);
+    server.keyboard_repeat_rate = repeat_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 100);
+    server.keyboard_repeat_delay = repeat_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 5000);
     int status = EXIT_FAILURE;
     bool listening = false;
     wl_list_init(&server.devices);
