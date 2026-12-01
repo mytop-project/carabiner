@@ -1836,7 +1836,8 @@ static void window_unmap(struct wl_listener *listener, void *data) {
     if (server->front_fullscreen == window) {
         raise_fullscreen(server, NULL);
     }
-    if (active && !server->focused_layer) {
+    if (active && !server->focused_layer && !server->locked) {
+        wlr_seat_keyboard_end_grab(server->seat);
         restore_focus(server);
     }
 }
