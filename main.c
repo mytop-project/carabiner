@@ -139,6 +139,7 @@ struct server {
     const char *panel, *panel_config, *panel_style;
     bool panel_requires_config;
     bool panel_recovery_attempted, panel_recovery_pending;
+    struct timespec panel_started;
     const char *desktop_session, *session_menu;
     const char *notifications, *activation_environment, *open_home;
     const char *capture_command;
@@ -1140,6 +1141,8 @@ static void start_child(struct server *server, const char *path, enum child_kind
         server->locker_pid = child->pid;
     } else if (kind == PANEL_CHILD) {
         server->panel_pid = child->pid;
+        server->panel_started = (struct timespec){0};
+        clock_gettime(CLOCK_MONOTONIC, &server->panel_started);
     } else if (kind == NOTIFICATIONS_CHILD) {
         server->notifications_pid = child->pid;
     } else if (kind == DESKTOP_SESSION_CHILD) {
@@ -1299,6 +1302,11 @@ static int reap_children(int signal, void *data) {
             }
             const bool failed = exited == child->pid &&
                 (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0);
+            struct timespec now;
+            if (server->panel_started.tv_sec > 0 && clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
+                    now.tv_sec - server->panel_started.tv_sec >= 60) {
+                server->panel_recovery_attempted = false;
+            }
             server->panel_recovery_pending = failed && !server->panel_recovery_attempted;
         } else if (server->notifications_pid == child->pid) {
             server->notifications_pid = 0;
