@@ -17,6 +17,7 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
@@ -112,6 +113,7 @@ struct server {
     struct wl_client *lock_client;
     struct wl_client *panel_client;
     struct workspace_server *workspaces;
+    struct wlr_foreign_toplevel_manager_v1 *taskbar;
     struct wlr_session_lock_v1 *lock;
     bool locked, lock_acknowledged, untracked_output;
     struct wl_listener new_output, new_input, new_toplevel, new_popup;
@@ -162,9 +164,12 @@ struct window {
     uint32_t resize_anchor_edges, resize_final_serial;
     bool resize_ending;
     bool maximized, fullscreen, minimized;
+    struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
     struct wl_listener request_resize;
     struct wl_listener request_minimize;
+    struct wl_listener title_changed, app_id_changed;
+    struct wl_listener task_activate, task_minimize, task_destroy;
 };
 
 struct layer {
@@ -224,6 +229,9 @@ static enum scene_layer layer_of(const struct layer *layer) {
 
 static void update_window_area(struct window *window);
 static void recover_floating_windows(struct server *server);
+static void sync_taskbar_windows(struct server *server);
+static void sync_taskbar_window(struct window *window);
+static void position_window(struct window *window, int x, int y);
 
 static void arrange_layers(struct server *server) {
     struct output *output;
@@ -286,6 +294,7 @@ static void layout_changed(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, layout_change);
     arrange_layers(server);
     recover_floating_windows(server);
+    sync_taskbar_windows(server);
     arrange_lock_surfaces(server);
 }
 
@@ -359,6 +368,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         wlr_output_schedule_frame(output->handle);
     }
     arrange_lock_surfaces(output->server);
+    sync_taskbar_windows(output->server);
     acknowledge_lock(output->server);
 }
 
@@ -378,6 +388,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&output->destroy.link);
     arrange_layers(output->server);
     recover_floating_windows(output->server);
+    sync_taskbar_windows(output->server);
     acknowledge_lock(output->server);
     free(output);
 }
@@ -442,6 +453,7 @@ static void new_output(struct wl_listener *listener, void *data) {
     arrange_layers(server);
     recover_floating_windows(server);
     arrange_lock_surfaces(server);
+    sync_taskbar_windows(server);
     if (server->locked) {
         wlr_output_schedule_frame(handle);
     }
@@ -515,12 +527,19 @@ static void raise_fullscreen(struct server *server, struct window *window) {
     }
 }
 
+static void set_window_activated(struct window *window, bool activated) {
+    wlr_xdg_toplevel_set_activated(window->handle, activated);
+    if (window->task) {
+        wlr_foreign_toplevel_handle_v1_set_activated(window->task, activated);
+    }
+}
+
 static void focus_window(struct server *server, struct window *window) {
     struct window *previous = next_workspace_window(server, &server->mapped_windows);
     if (previous && previous != window) {
-        wlr_xdg_toplevel_set_activated(previous->handle, false);
+        set_window_activated(previous, false);
     }
-    wlr_xdg_toplevel_set_activated(window->handle, true);
+    set_window_activated(window, true);
     raise_fullscreen(server, window->fullscreen ? window : NULL);
     wlr_scene_node_raise_to_top(&window->tree->node);
     wl_list_remove(&window->mapped_link);
@@ -562,6 +581,7 @@ static void update_window_suspension(struct window *window) {
     if (window->handle->scheduled.suspended != suspended) {
         wlr_xdg_toplevel_set_suspended(window->handle, suspended);
     }
+    sync_taskbar_window(window);
 }
 
 static void finish_window_grab(struct server *server) {
@@ -590,7 +610,7 @@ static void minimize_window(struct window *window) {
     wl_list_remove(&window->mapped_link);
     wl_list_insert(&server->mapped_windows, &window->mapped_link);
     wlr_scene_node_set_enabled(&window->tree->node, false);
-    wlr_xdg_toplevel_set_activated(window->handle, false);
+    set_window_activated(window, false);
     update_window_suspension(window);
     struct wlr_surface *pointer = server->seat->pointer_state.focused_surface;
     if (pointer && wlr_surface_get_root_surface(pointer) == window->handle->base->surface) {
@@ -603,13 +623,19 @@ static void minimize_window(struct window *window) {
     }
 }
 
+static void restore_window(struct window *window) {
+    if (window->minimized) {
+        window->minimized = false;
+        wlr_scene_node_set_enabled(&window->tree->node, true);
+        update_window_suspension(window);
+    }
+}
+
 static void restore_minimized_window(struct server *server) {
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
         if (window->workspace == server->workspace && window->minimized) {
-            window->minimized = false;
-            wlr_scene_node_set_enabled(&window->tree->node, true);
-            update_window_suspension(window);
+            restore_window(window);
             focus_window(server, window);
             return;
         }
@@ -626,7 +652,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
         return;
     }
     if (current) {
-        wlr_xdg_toplevel_set_activated(current->handle, false);
+        set_window_activated(current, false);
         if (move_window) {
             current->workspace = workspace;
         }
@@ -825,7 +851,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
         return;
     }
     const bool locker = kind == LOCKER_CHILD;
-    const bool private_panel = kind == PANEL_CHILD && server->workspaces;
+    const bool private_panel = kind == PANEL_CHILD && (server->workspaces || server->taskbar);
     if (locker && (server->locker_pid || server->lock_client || server->lock)) {
         return;
     }
@@ -930,6 +956,133 @@ static struct output *window_output(struct server *server, double x, double y) {
     return NULL;
 }
 
+static bool task_in_scope(const struct window *window) {
+    const struct server *server = window->server;
+    return server->taskbar && server->panel_client && !server->locked
+        && window->workspace == server->workspace && window->handle->base->surface->mapped;
+}
+
+static void activate_task(struct window *window) {
+    restore_window(window);
+    focus_window(window->server, window);
+}
+
+static void task_activate(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, task_activate);
+    const struct wlr_foreign_toplevel_handle_v1_activated_event *event = data;
+    if (task_in_scope(window) && !window->server->focused_layer && event->seat == window->server->seat) {
+        activate_task(window);
+    }
+}
+
+static void task_minimize(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, task_minimize);
+    const struct wlr_foreign_toplevel_handle_v1_minimized_event *event = data;
+    if (!task_in_scope(window) || window->server->focused_layer) {
+        return;
+    }
+    if (event->minimized) {
+        minimize_window(window);
+    } else if (window->minimized) {
+        activate_task(window);
+    }
+}
+
+static void task_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, task_destroy);
+    wl_list_remove(&window->task_activate.link);
+    wl_list_remove(&window->task_minimize.link);
+    wl_list_remove(&window->task_destroy.link);
+    window->task = NULL;
+}
+
+static void drop_taskbar_window(struct window *window) {
+    if (window->task) {
+        wlr_foreign_toplevel_handle_v1_destroy(window->task);
+    }
+}
+
+static void sync_taskbar_identity(struct window *window) {
+    if (!window->task) {
+        return;
+    }
+    const char *title = window->handle->title ? window->handle->title : "";
+    const char *app_id = window->handle->app_id ? window->handle->app_id : "";
+    if (!window->task->title || strcmp(window->task->title, title) != 0) {
+        wlr_foreign_toplevel_handle_v1_set_title(window->task, title);
+    }
+    if (!window->task->app_id || strcmp(window->task->app_id, app_id) != 0) {
+        wlr_foreign_toplevel_handle_v1_set_app_id(window->task, app_id);
+    }
+}
+
+static void window_title_changed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, title_changed);
+    sync_taskbar_identity(window);
+}
+
+static void window_app_id_changed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, app_id_changed);
+    sync_taskbar_identity(window);
+}
+
+static void sync_taskbar_output(struct window *window) {
+    if (!window->task) {
+        return;
+    }
+    const struct wlr_scene_node *node = &window->tree->node;
+    struct output *target = window_output(window->server, node->x, node->y);
+    struct wlr_foreign_toplevel_handle_v1_output *entry, *next;
+    bool attached = false;
+    wl_list_for_each_safe(entry, next, &window->task->outputs, link) {
+        if (target && entry->output == target->handle) {
+            attached = true;
+        } else {
+            wlr_foreign_toplevel_handle_v1_output_leave(window->task, entry->output);
+        }
+    }
+    if (target && !attached) {
+        wlr_foreign_toplevel_handle_v1_output_enter(window->task, target->handle);
+    }
+}
+
+static void position_window(struct window *window, int x, int y) {
+    wlr_scene_node_set_position(&window->tree->node, x, y);
+    sync_taskbar_output(window);
+}
+
+static void sync_taskbar_window(struct window *window) {
+    if (!task_in_scope(window)) {
+        drop_taskbar_window(window);
+        return;
+    }
+    if (!window->task) {
+        window->task = wlr_foreign_toplevel_handle_v1_create(window->server->taskbar);
+        if (!window->task) {
+            return;
+        }
+        listen(&window->task->events.request_activate, &window->task_activate, task_activate);
+        listen(&window->task->events.request_minimize, &window->task_minimize, task_minimize);
+        listen(&window->task->events.destroy, &window->task_destroy, task_destroyed);
+        sync_taskbar_identity(window);
+    }
+    wlr_foreign_toplevel_handle_v1_set_maximized(window->task, window->maximized);
+    wlr_foreign_toplevel_handle_v1_set_fullscreen(window->task, window->fullscreen);
+    wlr_foreign_toplevel_handle_v1_set_minimized(window->task, window->minimized);
+    wlr_foreign_toplevel_handle_v1_set_activated(window->task, window->handle->scheduled.activated);
+    sync_taskbar_output(window);
+}
+
+static void sync_taskbar_windows(struct server *server) {
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        sync_taskbar_window(window);
+    }
+}
+
 static void recover_floating_window(struct window *window) {
     struct server *server = window->server;
     struct wlr_scene_node *node = &window->tree->node;
@@ -945,7 +1098,7 @@ static void recover_floating_window(struct window *window) {
         finish_window_grab(server);
     }
     window->resize_anchor_edges = WLR_EDGE_NONE;
-    wlr_scene_node_set_position(node, target->usable.x, target->usable.y);
+    position_window(window, target->usable.x, target->usable.y);
 }
 
 static void recover_floating_windows(struct server *server) {
@@ -981,7 +1134,7 @@ static void update_window_area(struct window *window) {
         return;
     }
     window->configured_area = area;
-    wlr_scene_node_set_position(node, area.x, area.y);
+    position_window(window, area.x, area.y);
     wlr_xdg_toplevel_set_size(window->handle, area.width, area.height);
 }
 
@@ -996,7 +1149,7 @@ static void restore_floating_window(struct window *window) {
             restore.y = output->usable.y;
         }
     }
-    wlr_scene_node_set_position(&window->tree->node, restore.x, restore.y);
+    position_window(window, restore.x, restore.y);
     wlr_xdg_toplevel_set_size(window->handle, restore.width, restore.height);
 }
 
@@ -1026,6 +1179,7 @@ static void maximize_window(struct window *window, bool maximize) {
         window->maximized = maximize;
     }
     wlr_xdg_toplevel_set_maximized(window->handle, window->maximized);
+    sync_taskbar_window(window);
 }
 
 static void request_maximize(struct wl_listener *listener, void *data) {
@@ -1074,6 +1228,7 @@ static void request_fullscreen(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, request_fullscreen);
     if (window->handle->base->surface->mapped) {
         fullscreen_window(window);
+        sync_taskbar_window(window);
     } else if (window->handle->base->initialized) {
         wlr_xdg_surface_schedule_configure(window->handle->base);
     }
@@ -1139,7 +1294,6 @@ static void window_map(struct wl_listener *listener, void *data) {
     window->workspace = server->workspace;
     window->minimized = false;
     wlr_scene_node_set_enabled(&window->tree->node, true);
-    update_window_suspension(window);
     struct output *output = window_output(server, server->cursor->x, server->cursor->y);
     if (output) {
         box = output->usable;
@@ -1149,7 +1303,7 @@ static void window_map(struct wl_listener *listener, void *data) {
     int offset = 24 + (wl_list_length(&server->mapped_windows) % 8) * 24;
     int x_offset = offset < box.width / 4 ? offset : box.width / 4;
     int y_offset = offset < box.height / 4 ? offset : box.height / 4;
-    wlr_scene_node_set_position(&window->tree->node,
+    position_window(window,
         box.x + (x_offset > 0 ? x_offset : 0), box.y + (y_offset > 0 ? y_offset : 0));
     if (window->handle->requested.maximized) {
         maximize_window(window, true);
@@ -1158,6 +1312,7 @@ static void window_map(struct wl_listener *listener, void *data) {
         fullscreen_window(window);
     }
     focus_window(server, window);
+    update_window_suspension(window);
 }
 
 static void window_unmap(struct wl_listener *listener, void *data) {
@@ -1168,6 +1323,7 @@ static void window_unmap(struct wl_listener *listener, void *data) {
         finish_window_grab(server);
     }
     bool active = next_workspace_window(server, &server->mapped_windows) == window;
+    drop_taskbar_window(window);
     wl_list_remove(&window->mapped_link);
     wl_list_init(&window->mapped_link);
     window->maximized = false;
@@ -1196,7 +1352,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
         const struct wlr_box anchor = window->resize_anchor;
         const struct wlr_box geometry = window->handle->base->geometry;
         struct wlr_scene_node *node = &window->tree->node;
-        wlr_scene_node_set_position(node,
+        position_window(window,
             window->resize_anchor_edges & WLR_EDGE_LEFT
                 ? layout_coordinate((double)anchor.x + anchor.width - geometry.width) : node->x,
             window->resize_anchor_edges & WLR_EDGE_TOP
@@ -1212,6 +1368,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
 static void window_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
+    drop_taskbar_window(window);
     if (window->server->grabbed_window == window) {
         window->server->grabbed_window = NULL;
         window->server->resize_edges = WLR_EDGE_NONE;
@@ -1230,6 +1387,8 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&window->request_move.link);
     wl_list_remove(&window->request_resize.link);
     wl_list_remove(&window->request_minimize.link);
+    wl_list_remove(&window->title_changed.link);
+    wl_list_remove(&window->app_id_changed.link);
     wlr_scene_node_destroy(&window->tree->node);
     free(window);
 }
@@ -1316,6 +1475,8 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     listen(&handle->events.request_move, &window->request_move, request_move);
     listen(&handle->events.request_resize, &window->request_resize, request_resize);
     listen(&handle->events.request_minimize, &window->request_minimize, request_minimize);
+    listen(&handle->events.set_title, &window->title_changed, window_title_changed);
+    listen(&handle->events.set_app_id, &window->app_id_changed, window_app_id_changed);
 }
 
 static void popup_commit(struct wl_listener *listener, void *data) {
@@ -1563,7 +1724,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             if (!next) {
                 return true;
             }
-            wlr_xdg_toplevel_set_activated(current->handle, false);
+            set_window_activated(current, false);
             wl_list_remove(&current->mapped_link);
             wl_list_insert(server->mapped_windows.prev, &current->mapped_link);
             wlr_seat_set_keyboard(server->seat, keyboard);
@@ -1738,7 +1899,7 @@ static void pointer_motion(struct server *server, uint32_t time) {
             resize_window(server);
             return;
         }
-        wlr_scene_node_set_position(&server->grabbed_window->tree->node,
+        position_window(server->grabbed_window,
             layout_coordinate(server->cursor->x - server->move_offset_x),
             layout_coordinate(server->cursor->y - server->move_offset_y));
         return;
@@ -1879,6 +2040,9 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     if (global == workspace_server_global(server->workspaces)) {
         return client == server->panel_client;
     }
+    if (server->taskbar && global == server->taskbar->global) {
+        return client == server->panel_client;
+    }
     return true;
 }
 
@@ -1925,6 +2089,7 @@ static void panel_client_destroyed(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, panel_client_destroy);
     workspace_server_authorize(server->workspaces, NULL);
     server->panel_client = NULL;
+    sync_taskbar_windows(server);
     wl_list_remove(&server->panel_client_destroy.link);
 }
 
@@ -1937,6 +2102,7 @@ static bool attach_panel_client(struct server *server, int fd) {
     workspace_server_authorize(server->workspaces, server->panel_client);
     server->panel_client_destroy.notify = panel_client_destroyed;
     wl_client_add_destroy_listener(server->panel_client, &server->panel_client_destroy);
+    sync_taskbar_windows(server);
     return true;
 }
 
@@ -2060,13 +2226,17 @@ int main(int argc, char *argv[]) {
         goto cleanup;
     }
     if (server.panel) {
+        server.taskbar = wlr_foreign_toplevel_manager_v1_create(server.display);
+        if (!server.taskbar) {
+            wlr_log(WLR_ERROR, "Could not create the panel taskbar interface");
+        }
         server.workspaces = workspace_server_create(server.display, WORKSPACE_COUNT,
             activate_panel_workspace, &server);
         if (!server.workspaces) {
             wlr_log(WLR_ERROR, "Could not create the panel workspace interface");
         }
     }
-    if (server.lock_manager || server.workspaces) {
+    if (server.lock_manager || server.workspaces || server.taskbar) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
 

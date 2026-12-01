@@ -38,7 +38,8 @@ The current compositor has basic window placement and click-to-focus. The
 native desktop session should keep its provisional backend until the layer-shell
 panel and launcher work end to end alongside a usable window and workspace
 workflow and session lock. The layer-shell path has not been verified with
-LXQt. Taskbar window discovery and control still need a trusted integration.
+LXQt. The bundled Waybar configuration uses the compositor's private
+taskbar connection.
 Droidtop's embedded desktop additionally
 needs the existing host bridge operations or negotiated replacements.
 
@@ -47,17 +48,21 @@ The native session can start Waybar with
 and an optional `--panel-style` path. The panel discovers monitor geometry
 with xdg-output and uses layer shell for placement. On its private Wayland
 connection, the panel can read the five workspace states and request activation.
-The compositor skips activation while locked or while a layer owns keyboard
-focus. Ordinary clients and the
-locker cannot bind the workspace interface. The panel receives no window
-management, capture, or locker access. It uses no Sway IPC modules.
+The panel can also see and activate the current workspace's mapped
+toplevels, including minimized windows it can restore. It can minimize
+a window again. Window handles close when their workspace is left, the
+session locks, or the panel disconnects. The compositor rejects both
+workspace activation and window commands while locked or while a layer
+owns keyboard focus. Ordinary applications and the locker cannot bind
+these interfaces. The panel receives no capture or locker access and
+uses no Sway IPC modules.
 If Waybar exits, the compositor revokes the private connection and
 keeps the keyboard shortcuts and applications available.
 
 Windowcast owns capture transport and remote control. Its Wayland adapter uses
 foreign-toplevel discovery, image capture source and image-copy capture, and
-virtual pointer and keyboard. This server does not advertise those privileged
-globals. A future integration must bind discovery, capture, clipboard transfer
+virtual pointer and keyboard. This server does not advertise the capture or
+virtual input globals. A future integration must bind discovery, capture, clipboard transfer
 and input to authorized clients and scopes, and revoke grants when a session
 ends. Any local client in this session can create a layer overlay and request
 exclusive keyboard focus. The seat clipboard is also session-wide. Use this
