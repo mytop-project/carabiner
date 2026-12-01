@@ -14,7 +14,14 @@ xdg_shell_header = custom_target(
   command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
 )
 
-protocol_headers = [xdg_shell_header]
+cursor_shape_header = custom_target(
+  'cursor-shape-header',
+  input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging/cursor-shape/cursor-shape-v1.xml',
+  output: 'cursor-shape-v1-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+
+protocol_headers = [xdg_shell_header, cursor_shape_header]
 if not cc.has_header('wlr-layer-shell-unstable-v1-protocol.h', dependencies: [wlroots, wayland_server])
   wlroots_source_dir = get_option('wlroots_source_dir')
   if wlroots_source_dir == ''

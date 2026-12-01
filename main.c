@@ -17,6 +17,7 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_keyboard.h>
@@ -124,6 +125,7 @@ struct server {
     struct wl_listener new_lock, lock_surface, lock_unlock, lock_destroy, lock_client_destroy;
     struct wl_listener panel_client_destroy;
     struct wl_listener motion, absolute_motion, button, axis, frame, set_cursor, set_selection;
+    struct wl_listener set_cursor_shape;
     struct wl_listener set_primary_selection;
     struct wl_listener request_start_drag;
     struct wl_listener start_drag, drag_icon_destroy;
@@ -1999,12 +2001,25 @@ static void cursor_frame(struct wl_listener *listener, void *data) {
     wlr_seat_pointer_notify_frame(server->seat);
 }
 
+static bool client_controls_cursor(const struct server *server, const struct wlr_seat_client *client) {
+    return (!server->locked || client->client == server->lock_client)
+        && server->seat->pointer_state.focused_client == client;
+}
+
 static void set_cursor(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, set_cursor);
     struct wlr_seat_pointer_request_set_cursor_event *event = data;
-    if ((!server->locked || event->seat_client->client == server->lock_client)
-            && server->seat->pointer_state.focused_client == event->seat_client) {
+    if (client_controls_cursor(server, event->seat_client)) {
         wlr_cursor_set_surface(server->cursor, event->surface, event->hotspot_x, event->hotspot_y);
+    }
+}
+
+static void set_cursor_shape(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, set_cursor_shape);
+    const struct wlr_cursor_shape_manager_v1_request_set_shape_event *event = data;
+    if (event->device_type == WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER
+            && client_controls_cursor(server, event->seat_client)) {
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, wlr_cursor_shape_v1_name(event->shape));
     }
 }
 
@@ -2239,10 +2254,11 @@ int main(int argc, char *argv[]) {
     wlr_cursor_attach_output_layout(server.cursor, server.layout);
     wlr_cursor_set_xcursor(server.cursor, server.cursor_theme, "default");
     struct wlr_xdg_shell *xdg = wlr_xdg_shell_create(server.display, 6);
+    struct wlr_cursor_shape_manager_v1 *cursor_shape = wlr_cursor_shape_manager_v1_create(server.display, 1);
     struct wlr_xdg_foreign_registry *foreign_registry = wlr_xdg_foreign_registry_create(server.display);
     struct wlr_xdg_decoration_manager_v1 *decorations = wlr_xdg_decoration_manager_v1_create(server.display);
     struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 4);
-    if (!xdg || !decorations || !layer_shell || !foreign_registry
+    if (!xdg || !cursor_shape || !decorations || !layer_shell || !foreign_registry
             || !wlr_xdg_foreign_v2_create(server.display, foreign_registry)
             || !wlr_compositor_create(server.display, 5, server.renderer)
             || !wlr_subcompositor_create(server.display)
@@ -2283,6 +2299,7 @@ int main(int argc, char *argv[]) {
     listen(&server.cursor->events.axis, &server.axis, cursor_axis);
     listen(&server.cursor->events.frame, &server.frame, cursor_frame);
     listen(&server.seat->events.request_set_cursor, &server.set_cursor, set_cursor);
+    listen(&cursor_shape->events.request_set_shape, &server.set_cursor_shape, set_cursor_shape);
     listen(&server.seat->events.request_set_selection, &server.set_selection, set_selection);
     listen(&server.seat->events.request_set_primary_selection, &server.set_primary_selection, set_primary_selection);
     listen(&server.seat->events.request_start_drag, &server.request_start_drag, request_start_drag);
@@ -2349,6 +2366,7 @@ cleanup:
         wl_list_remove(&server.axis.link);
         wl_list_remove(&server.frame.link);
         wl_list_remove(&server.set_cursor.link);
+        wl_list_remove(&server.set_cursor_shape.link);
         wl_list_remove(&server.set_selection.link);
         wl_list_remove(&server.set_primary_selection.link);
         wl_list_remove(&server.request_start_drag.link);
