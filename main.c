@@ -2511,13 +2511,14 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     }
     const bool switch_backward = shortcut == SWITCH_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
     const bool switch_window = shortcut == SWITCH_KEY && modifiers == WLR_MODIFIER_LOGO;
-    if (switch_backward && !server->locked && !server->focused_layer) {
+    const bool can_switch_window = !server->focused_layer || panel_owns_on_demand_focus(server);
+    if (switch_backward && !server->locked && can_switch_window) {
         device->swallowed_shortcuts |= shortcut;
         struct window *current = next_workspace_window(server, &server->mapped_windows);
         struct window *window;
         wl_list_for_each_reverse(window, &server->mapped_windows, mapped_link) {
             if (!window_visible(window)) continue;
-            if (window != current) {
+            if (window != current || server->focused_layer) {
                 wlr_seat_set_keyboard(server->seat, keyboard);
                 focus_window(server, window);
             }
@@ -2529,7 +2530,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const bool maximize = shortcut == MAXIMIZE_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool fullscreen = shortcut == FULLSCREEN_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool move_display = (shortcut == NEXT_DISPLAY_KEY || shortcut == PREVIOUS_DISPLAY_KEY) && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
-    if ((switch_window || close_window || maximize || fullscreen || move_display) && !server->locked && !server->focused_layer) {
+    if (!server->locked && ((switch_window && can_switch_window) ||
+            (!server->focused_layer && (close_window || maximize || fullscreen || move_display)))) {
         device->swallowed_shortcuts |= shortcut;
         struct window *current = switch_window ? next_workspace_window(server, &server->mapped_windows)
             : keyboard_focused_window(server);
@@ -2547,6 +2549,10 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         } else {
             struct window *next = next_workspace_window(server, &current->mapped_link);
             if (!next) {
+                if (server->focused_layer) {
+                    wlr_seat_set_keyboard(server->seat, keyboard);
+                    focus_window(server, current);
+                }
                 return true;
             }
             set_window_activated(current, false);
