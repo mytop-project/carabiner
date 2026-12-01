@@ -15,11 +15,16 @@ jobs:
   rpm:
     if: github.ref == 'refs/heads/unstable'
     runs-on: ubuntu-24.04
-    container: fedora:44
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: [44, 45]
+    container: fedora:${{ matrix.fedora }}
     steps:
       - name: Install Fedora build dependencies
         run: |
           dnf -y install git gcc make meson ninja-build rpm-build createrepo_c curl tar gzip \
+            java-21-openjdk-devel systemd-rpm-macros unzip \
             'pkgconfig(libdrm)' 'pkgconfig(pixman-1)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
             'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xkbcommon)'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -34,6 +39,12 @@ jobs:
           path: desktop
           sparse-checkout: |
             desktop-linux
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: mytop-project/mytop-containers
+          ref: unstable
+          persist-credentials: false
+          path: containers
       - name: Build the native session RPMs
         run: |
           set -eu
@@ -46,42 +57,71 @@ jobs:
             -o "$top/SOURCES/wlr-layer-shell-unstable-v1.xml"
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
             compositor/packaging/mytop-desktop.spec
-          cp "$top"/RPMS/*/mytop-compositor-[0-9]*.rpm "$top"/RPMS/*/mytop-desktop-session-[0-9]*.rpm repository/
-          printf 'mytop-compositor %s\ndroidtop %s\n' "$(git -C compositor rev-parse HEAD)" \
-            "$(git -C desktop rev-parse HEAD)" > repository/source-revisions.txt
+          (cd containers && ./gradlew --no-daemon :container-agent:installDist)
+          dist=containers/container-agent/build/install/mytop-container-agent
+          cp containers/LICENSE "$dist/LICENSE"
+          tar -czf "$top/SOURCES/mytop-container-agent.tar.gz" -C "$(dirname "$dist")" mytop-container-agent
+          rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
+            containers/packaging/mytop-container-agent.spec
+          cp "$top"/RPMS/*/mytop-compositor-[0-9]*.rpm "$top"/RPMS/*/mytop-desktop-session-[0-9]*.rpm \
+            "$top"/RPMS/*/mytop-container-tools-[0-9]*.rpm "$top"/RPMS/*/mytop-container-agent-[0-9]*.rpm repository/
+          printf 'mytop-compositor %s\ndroidtop %s\nmytop-containers %s\n' "$(git -C compositor rev-parse HEAD)" \
+            "$(git -C desktop rev-parse HEAD)" "$(git -C containers rev-parse HEAD)" > repository/source-revisions.txt
           createrepo_c repository
       - name: Check install and session registration
         run: |
           set -eu
-          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-desktop-session
+          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-desktop-session mytop-container-tools
           mytop-compositor --help
           test -x /usr/bin/mytop-session
           test -r /usr/share/wayland-sessions/mytop-native-lxqt.desktop
+          test -r /usr/lib/systemd/user/mytop-container-agent.service
+          test -x /usr/bin/mytop-containers
+          runtime=$(mktemp -d)
+          install -d -m 0700 "$runtime/mytop-container-agent"
+          socket="$runtime/mytop-container-agent/agent.sock"
+          XDG_RUNTIME_DIR="$runtime" mytop-container-agent --listen "$socket" &
+          agent_pid=$!
+          trap 'kill "$agent_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 50); do
+            if test -S "$socket"; then break; fi
+            sleep 0.1
+          done
+          XDG_RUNTIME_DIR="$runtime" mytop-container-agent managed-container "$socket" | jq -e 'has("id") and .id == null'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: mytop-fedora-44-x86_64-unstable
+          name: mytop-fedora-${{ matrix.fedora }}-x86_64-unstable
           path: repository/
           if-no-files-found: error
-      - name: Prepare the DNF repository site
-        run: |
-          mkdir -p site/unstable/44/x86_64
-          cp -R repository/. site/unstable/44/x86_64/
-          cp compositor/packaging/mytop-unstable.repo site/
-      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
-        with:
-          path: site
-
   publish:
     needs: rpm
     if: github.ref == 'refs/heads/unstable'
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: mytop-fedora-*-x86_64-unstable
+          path: packages
+      - name: Prepare the DNF repository site
+        run: |
+          for release in 44 45; do
+            mkdir -p "site/unstable/$release/x86_64"
+            cp -R "packages/mytop-fedora-$release-x86_64-unstable/." "site/unstable/$release/x86_64/"
+          done
+          cp packaging/mytop-unstable.repo site/
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
+        with:
+          path: site
       - name: Publish the Fedora repository
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e

@@ -35,10 +35,21 @@ Requires:       qt6-qtwayland
 Requires:       swaylock
 Requires:       xdg-utils
 Recommends:     xdg-desktop-portal-lxqt
+Recommends:     mytop-container-tools
 
 %description -n mytop-desktop-session
 Display manager entry and session files for running the LXQt desktop
 on the native Mytop compositor.
+
+%package -n mytop-container-tools
+Summary:        Native desktop controls for Mytop containers
+Requires:       mytop-container-agent
+Requires:       jq
+Requires:       kdialog
+
+%description -n mytop-container-tools
+Desktop launcher for inspecting, starting, and stopping the container
+configured in the Mytop user service.
 
 %prep
 %setup -q -n compositor
@@ -56,9 +67,7 @@ cp %{SOURCE2} wlroots/protocol/
 rm %{buildroot}%{_datadir}/wayland-sessions/mytop.desktop \
    %{buildroot}%{_datadir}/wayland-sessions/mytop-lxqt.desktop \
    %{buildroot}%{_datadir}/wayland-sessions/mytop-native.desktop
-rm %{buildroot}%{_datadir}/applications/mytop-containers.desktop \
-   %{buildroot}%{_bindir}/mytop-containers \
-   %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
+rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
    %{buildroot}%{_datadir}/mytop-session/{sway.conf,waybar.json,native-waybar.json,style.css}
 
 %files
@@ -72,3 +81,8 @@ rm %{buildroot}%{_datadir}/applications/mytop-containers.desktop \
 %{_datadir}/mytop-session/
 %{_datadir}/wayland-sessions/mytop-native-lxqt.desktop
 %{_datadir}/xdg-desktop-portal/mytop-lxqt-portals.conf
+
+%files -n mytop-container-tools
+%license desktop/LICENSE
+%{_bindir}/mytop-containers
+%{_datadir}/applications/mytop-containers.desktop
