@@ -20,6 +20,7 @@
 #include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_idle_inhibit_v1.h>
 #include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
@@ -95,6 +96,7 @@ struct server {
     struct wlr_cursor *cursor;
     struct wlr_xcursor_manager *cursor_theme;
     struct wlr_idle_notifier_v1 *idle_notifier;
+    struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
     struct wl_event_source *idle_lock_timer;
     int idle_lock_delay_ms;
     struct wlr_seat *seat;
@@ -236,6 +238,7 @@ static enum scene_layer layer_of(const struct layer *layer) {
 }
 
 static void update_window_area(struct window *window);
+static bool update_idle_inhibition(struct server *server);
 static void recover_floating_windows(struct server *server);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
@@ -323,6 +326,7 @@ static void acknowledge_lock(struct server *server) {
 static void output_frame(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, frame);
+    update_idle_inhibition(output->server);
     struct wlr_scene_output *view = wlr_scene_get_scene_output(output->server->scene, output->handle);
     const bool track = view && output->server->locked && !output->lock_frame_presented
         && !output->lock_frame_pending && wlr_scene_output_needs_frame(view);
@@ -778,6 +782,7 @@ static void reset_idle_lock(struct server *server) {
 }
 
 static void note_input_activity(struct server *server) {
+    update_idle_inhibition(server);
     wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
     if (!server->locked) {
         reset_idle_lock(server);
@@ -786,6 +791,7 @@ static void note_input_activity(struct server *server) {
 
 static void set_locked(struct server *server, bool locked) {
     server->locked = locked;
+    update_idle_inhibition(server);
     reset_idle_lock(server);
     finish_window_grab(server);
     wlr_seat_pointer_end_grab(server->seat);
@@ -945,8 +951,37 @@ static void start_child(struct server *server, const char *path, enum child_kind
     wl_list_insert(&server->children, &child->link);
 }
 
+static bool update_idle_inhibition(struct server *server) {
+    bool inhibited = false;
+    if (!server->locked) {
+        struct wlr_idle_inhibitor_v1 *inhibitor;
+        wl_list_for_each(inhibitor, &server->idle_inhibit->inhibitors, link) {
+            struct wlr_surface *surface = inhibitor->surface;
+            struct wlr_surface_output *surface_output;
+            if (!surface->mapped) {
+                continue;
+            }
+            wl_list_for_each(surface_output, &surface->current_outputs, link) {
+                if (surface_output->output->enabled) {
+                    inhibited = true;
+                    break;
+                }
+            }
+            if (inhibited) {
+                break;
+            }
+        }
+    }
+    wlr_idle_notifier_v1_set_inhibited(server->idle_notifier, inhibited);
+    return inhibited;
+}
+
 static int lock_on_idle(void *data) {
     struct server *server = data;
+    if (update_idle_inhibition(server)) {
+        reset_idle_lock(server);
+        return 0;
+    }
     if (!server->locked && server->locker) {
         start_child(server, server->locker, LOCKER_CHILD);
     }
@@ -2290,7 +2325,9 @@ int main(int argc, char *argv[]) {
     server.cursor_theme = wlr_xcursor_manager_create(NULL, 24);
     server.seat = wlr_seat_create(server.display, "seat0");
     server.idle_notifier = wlr_idle_notifier_v1_create(server.display);
-    if (!server.scene_layout || !server.cursor || !server.cursor_theme || !server.seat || !server.idle_notifier) {
+    server.idle_inhibit = wlr_idle_inhibit_v1_create(server.display);
+    if (!server.scene_layout || !server.cursor || !server.cursor_theme || !server.seat
+            || !server.idle_notifier || !server.idle_inhibit) {
         goto cleanup;
     }
     wlr_cursor_attach_output_layout(server.cursor, server.layout);
