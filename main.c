@@ -2278,6 +2278,9 @@ static void layer_map(struct wl_listener *listener, void *data) {
     (void)data;
     struct layer *layer = wl_container_of(listener, layer, map);
     arrange_layers(layer->server);
+    if (layer->handle->current.exclusive_zone > 0) {
+        recover_floating_windows(layer->server);
+    }
     struct layer *exclusive = exclusive_layer(layer->server);
     if (exclusive) {
         focus_layer(layer->server, exclusive);
