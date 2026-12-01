@@ -187,7 +187,7 @@ struct window {
     struct wl_listener request_resize;
     struct wl_listener request_minimize;
     struct wl_listener title_changed, app_id_changed;
-    struct wl_listener task_activate, task_minimize, task_close, task_destroy;
+    struct wl_listener task_activate, task_minimize, task_maximize, task_close, task_destroy;
 };
 
 struct layer {
@@ -256,6 +256,7 @@ static bool update_idle_inhibition(struct server *server);
 static void recover_floating_windows(struct server *server);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
+static void maximize_window(struct window *window, bool maximize);
 static void position_window(struct window *window, int x, int y);
 
 static void arrange_layers(struct server *server) {
@@ -1142,6 +1143,14 @@ static void task_minimize(struct wl_listener *listener, void *data) {
     }
 }
 
+static void task_maximize(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, task_maximize);
+    const struct wlr_foreign_toplevel_handle_v1_maximized_event *event = data;
+    if (task_in_scope(window) && !window->server->focused_layer) {
+        maximize_window(window, event->maximized);
+    }
+}
+
 static void task_close(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, task_close);
@@ -1155,6 +1164,7 @@ static void task_destroyed(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, task_destroy);
     wl_list_remove(&window->task_activate.link);
     wl_list_remove(&window->task_minimize.link);
+    wl_list_remove(&window->task_maximize.link);
     wl_list_remove(&window->task_close.link);
     wl_list_remove(&window->task_destroy.link);
     window->task = NULL;
@@ -1229,6 +1239,7 @@ static void sync_taskbar_window(struct window *window) {
         }
         listen(&window->task->events.request_activate, &window->task_activate, task_activate);
         listen(&window->task->events.request_minimize, &window->task_minimize, task_minimize);
+        listen(&window->task->events.request_maximize, &window->task_maximize, task_maximize);
         listen(&window->task->events.request_close, &window->task_close, task_close);
         listen(&window->task->events.destroy, &window->task_destroy, task_destroyed);
         sync_taskbar_identity(window);
