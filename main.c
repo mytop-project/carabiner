@@ -31,6 +31,7 @@
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/box.h>
+#include <wlr/util/edges.h>
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
 
@@ -86,8 +87,11 @@ struct server {
     struct wl_list devices;
     struct wl_list mapped_windows;
     struct window *front_fullscreen;
-    struct window *moving_window;
+    struct window *grabbed_window;
     double move_offset_x, move_offset_y;
+    uint32_t resize_edges;
+    struct wlr_box resize_origin;
+    int resize_width, resize_height;
     unsigned workspace;
     struct wl_list outputs;
     struct wl_list layer_surfaces;
@@ -144,6 +148,7 @@ struct window {
     struct wlr_box configured_area;
     bool maximized, fullscreen;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
+    struct wl_listener request_resize;
 };
 
 struct layer {
@@ -530,6 +535,15 @@ static void update_window_suspension(struct window *window) {
     }
 }
 
+static void finish_window_grab(struct server *server) {
+    struct window *window = server->grabbed_window;
+    if (window && server->resize_edges && window->handle->base->surface->mapped) {
+        wlr_xdg_toplevel_set_resizing(window->handle, false);
+    }
+    server->grabbed_window = NULL;
+    server->resize_edges = WLR_EDGE_NONE;
+}
+
 static void select_workspace(struct server *server, unsigned workspace, bool move_window) {
     if (server->locked || server->focused_layer || workspace >= WORKSPACE_COUNT
             || workspace == server->workspace) {
@@ -546,7 +560,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
         }
     }
     server->workspace = workspace;
-    server->moving_window = NULL;
+    finish_window_grab(server);
     raise_fullscreen(server, NULL);
     workspace_server_set_active(server->workspaces, workspace);
     wlr_seat_pointer_end_grab(server->seat);
@@ -644,7 +658,7 @@ static void new_lock_surface(struct wl_listener *listener, void *data) {
 
 static void set_locked(struct server *server, bool locked) {
     server->locked = locked;
-    server->moving_window = NULL;
+    finish_window_grab(server);
     wlr_seat_pointer_end_grab(server->seat);
     wlr_seat_keyboard_end_grab(server->seat);
     wlr_seat_pointer_clear_focus(server->seat);
@@ -891,8 +905,8 @@ static void maximize_window(struct window *window, bool maximize) {
     }
     if (maximize != window->maximized) {
         if (maximize) {
-            if (window->server->moving_window == window) {
-                window->server->moving_window = NULL;
+            if (window->server->grabbed_window == window) {
+                finish_window_grab(window->server);
             }
             remember_floating_window(window);
             window->configured_area = (struct wlr_box){0};
@@ -919,8 +933,8 @@ static void fullscreen_window(struct window *window) {
     bool fullscreen = window->handle->requested.fullscreen;
     struct server *server = window->server;
     if (fullscreen != window->fullscreen) {
-        if (fullscreen && server->moving_window == window) {
-            server->moving_window = NULL;
+        if (fullscreen && server->grabbed_window == window) {
+            finish_window_grab(server);
         }
         if (fullscreen && !window->maximized) {
             remember_floating_window(window);
@@ -955,21 +969,46 @@ static void request_fullscreen(struct wl_listener *listener, void *data) {
     }
 }
 
+static bool begin_window_grab(struct window *window, struct wlr_seat_client *seat, uint32_t serial) {
+    struct server *server = window->server;
+    struct wlr_surface *origin = server->seat->pointer_state.focused_surface;
+    if (server->locked || server->focused_layer || server->grabbed_window
+            || window->fullscreen || window->maximized || window->workspace != server->workspace
+            || !window->handle->base->surface->mapped || seat->seat != server->seat
+            || !origin || wlr_surface_get_root_surface(origin) != window->handle->base->surface
+            || !wlr_seat_validate_pointer_grab_serial(server->seat, origin, serial)) {
+        return false;
+    }
+    server->grabbed_window = window;
+    server->move_offset_x = server->cursor->x - window->tree->node.x;
+    server->move_offset_y = server->cursor->y - window->tree->node.y;
+    return true;
+}
+
 static void request_move(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, request_move);
     const struct wlr_xdg_toplevel_move_event *event = data;
+    begin_window_grab(window, event->seat, event->serial);
+}
+
+static void request_resize(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, request_resize);
+    const struct wlr_xdg_toplevel_resize_event *event = data;
     struct server *server = window->server;
-    struct wlr_surface *origin = server->seat->pointer_state.focused_surface;
-    if (server->locked || server->focused_layer || server->moving_window
-            || window->fullscreen || window->maximized || window->workspace != server->workspace
-            || !window->handle->base->surface->mapped || event->seat->seat != server->seat
-            || !origin || wlr_surface_get_root_surface(origin) != window->handle->base->surface
-            || !wlr_seat_validate_pointer_grab_serial(server->seat, origin, event->serial)) {
+    const uint32_t horizontal = WLR_EDGE_LEFT | WLR_EDGE_RIGHT;
+    const uint32_t vertical = WLR_EDGE_TOP | WLR_EDGE_BOTTOM;
+    if (!event->edges || (event->edges & ~(horizontal | vertical))
+            || (event->edges & horizontal) == horizontal || (event->edges & vertical) == vertical
+            || !begin_window_grab(window, event->seat, event->serial)) {
         return;
     }
-    server->moving_window = window;
-    server->move_offset_x = server->cursor->x - window->tree->node.x;
-    server->move_offset_y = server->cursor->y - window->tree->node.y;
+    server->resize_edges = event->edges;
+    server->resize_origin = window->handle->base->geometry;
+    server->resize_origin.x = window->tree->node.x;
+    server->resize_origin.y = window->tree->node.y;
+    server->resize_width = server->resize_origin.width;
+    server->resize_height = server->resize_origin.height;
+    wlr_xdg_toplevel_set_resizing(window->handle, true);
 }
 
 static void window_map(struct wl_listener *listener, void *data) {
@@ -1004,8 +1043,8 @@ static void window_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, unmap);
     struct server *server = window->server;
-    if (server->moving_window == window) {
-        server->moving_window = NULL;
+    if (server->grabbed_window == window) {
+        finish_window_grab(server);
     }
     bool active = next_workspace_window(server, &server->mapped_windows) == window;
     wl_list_remove(&window->mapped_link);
@@ -1033,8 +1072,9 @@ static void window_commit(struct wl_listener *listener, void *data) {
 static void window_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
-    if (window->server->moving_window == window) {
-        window->server->moving_window = NULL;
+    if (window->server->grabbed_window == window) {
+        window->server->grabbed_window = NULL;
+        window->server->resize_edges = WLR_EDGE_NONE;
     }
     if (window->server->front_fullscreen == window) {
         raise_fullscreen(window->server, NULL);
@@ -1048,6 +1088,7 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&window->request_maximize.link);
     wl_list_remove(&window->request_fullscreen.link);
     wl_list_remove(&window->request_move.link);
+    wl_list_remove(&window->request_resize.link);
     wlr_scene_node_destroy(&window->tree->node);
     free(window);
 }
@@ -1087,6 +1128,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     listen(&handle->events.request_maximize, &window->request_maximize, request_maximize);
     listen(&handle->events.request_fullscreen, &window->request_fullscreen, request_fullscreen);
     listen(&handle->events.request_move, &window->request_move, request_move);
+    listen(&handle->events.request_resize, &window->request_resize, request_resize);
 }
 
 static void popup_commit(struct wl_listener *listener, void *data) {
@@ -1370,7 +1412,7 @@ static void device_destroy(struct wl_listener *listener, void *data) {
         wl_list_remove(&device->key.link);
         wl_list_remove(&device->modifiers.link);
     } else {
-        device->server->moving_window = NULL;
+        finish_window_grab(device->server);
     }
     wl_list_remove(&device->link);
     wl_list_remove(&device->destroy.link);
@@ -1433,11 +1475,58 @@ static struct focus_target *pointer_target(struct server *server, struct wlr_sur
     return tree ? tree->node.data : NULL;
 }
 
+static int clamp_window_size(double size, int minimum, int maximum) {
+    minimum = minimum > 0 ? minimum : 1;
+    maximum = maximum > 0 ? maximum : INT_MAX;
+    if (size <= minimum) {
+        return minimum;
+    }
+    return size >= maximum ? maximum : (int)size;
+}
+
+static int layout_coordinate(double coordinate) {
+    if (coordinate <= INT_MIN) {
+        return INT_MIN;
+    }
+    return coordinate >= INT_MAX ? INT_MAX : (int)coordinate;
+}
+
+static void resize_window(struct server *server) {
+    struct window *window = server->grabbed_window;
+    const struct wlr_box origin = server->resize_origin;
+    const struct wlr_xdg_toplevel_state *hint = &window->handle->current;
+    double dx = server->cursor->x - server->move_offset_x - origin.x;
+    double dy = server->cursor->y - server->move_offset_y - origin.y;
+    const uint32_t edges = server->resize_edges;
+    int width = origin.width, height = origin.height;
+    if (edges & (WLR_EDGE_LEFT | WLR_EDGE_RIGHT)) {
+        width = clamp_window_size(origin.width + (edges & WLR_EDGE_LEFT ? -dx : dx),
+            hint->min_width, hint->max_width);
+    }
+    if (edges & (WLR_EDGE_TOP | WLR_EDGE_BOTTOM)) {
+        height = clamp_window_size(origin.height + (edges & WLR_EDGE_TOP ? -dy : dy),
+            hint->min_height, hint->max_height);
+    }
+    if (width == server->resize_width && height == server->resize_height) {
+        return;
+    }
+    server->resize_width = width;
+    server->resize_height = height;
+    wlr_scene_node_set_position(&window->tree->node,
+        layout_coordinate((double)origin.x + (edges & WLR_EDGE_LEFT ? origin.width - width : 0)),
+        layout_coordinate((double)origin.y + (edges & WLR_EDGE_TOP ? origin.height - height : 0)));
+    wlr_xdg_toplevel_set_size(window->handle, width, height);
+}
+
 static void pointer_motion(struct server *server, uint32_t time) {
-    if (server->moving_window) {
-        wlr_scene_node_set_position(&server->moving_window->tree->node,
-            (int)(server->cursor->x - server->move_offset_x),
-            (int)(server->cursor->y - server->move_offset_y));
+    if (server->grabbed_window) {
+        if (server->resize_edges) {
+            resize_window(server);
+            return;
+        }
+        wlr_scene_node_set_position(&server->grabbed_window->tree->node,
+            layout_coordinate(server->cursor->x - server->move_offset_x),
+            layout_coordinate(server->cursor->y - server->move_offset_y));
         return;
     }
     struct wlr_surface *surface = NULL;
@@ -1488,8 +1577,8 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         }
     }
     wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button, event->state);
-    if (server->moving_window && server->seat->pointer_state.button_count == 0) {
-        server->moving_window = NULL;
+    if (server->grabbed_window && server->seat->pointer_state.button_count == 0) {
+        finish_window_grab(server);
     }
     if (event->state == WL_POINTER_BUTTON_STATE_RELEASED &&
             !wlr_seat_pointer_has_grab(server->seat)) {
