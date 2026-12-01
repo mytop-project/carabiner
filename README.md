@@ -59,7 +59,7 @@ these interfaces. The panel receives no capture or locker access and
 uses no Sway IPC modules.
 If Waybar exits, the compositor revokes the private connection and
 keeps the keyboard shortcuts and applications available. Super+Up maximizes
-the focused window or restores its previous size.
+the focused window or restores its previous size. Super+F toggles fullscreen.
 
 Use `--shell-panel /absolute/path/to/panel` to give another panel the same
 private Wayland connection. The compositor launches it without arguments.
