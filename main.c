@@ -510,6 +510,10 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         wlr_log(WLR_ERROR, "Could not apply requested state for %s", output->handle->name);
         return;
     }
+    if (!output->server->locked && (event->state->committed & WLR_OUTPUT_STATE_ENABLED)) {
+        // A fresh backend decision supersedes an enable that failed at unlock.
+        output->deferred_enable = false;
+    }
     const uint32_t geometry_fields = WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_SCALE
         | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_ENABLED;
     bool geometry_changed = (event->state->committed & geometry_fields) != 0;
