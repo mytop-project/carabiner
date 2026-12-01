@@ -830,8 +830,8 @@ static bool panel_owns_on_demand_focus(const struct server *server) {
         wl_resource_get_client(focused->handle->resource) == server->panel_client;
 }
 
-static void select_workspace(struct server *server, unsigned workspace, bool move_window, bool from_panel) {
-    if (server->locked || (server->focused_layer && !(from_panel && panel_owns_on_demand_focus(server))) ||
+static void select_workspace(struct server *server, unsigned workspace, bool move_window) {
+    if (server->locked || (server->focused_layer && (move_window || !panel_owns_on_demand_focus(server))) ||
             workspace >= WORKSPACE_COUNT
             || workspace == server->workspace) {
         return;
@@ -868,7 +868,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
 }
 
 static void activate_panel_workspace(void *data, unsigned workspace) {
-    select_workspace(data, workspace, false, true);
+    select_workspace(data, workspace, false);
 }
 
 static void focus_lock_surface(struct server *server, struct wlr_surface *preferred) {
@@ -2502,17 +2502,18 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         }
         return true;
     }
-    if (shortcut >= WORKSPACE_KEY && shortcut < CAPTURE_KEY && !server->locked && !server->focused_layer
-            && (modifiers == WLR_MODIFIER_LOGO || modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT))) {
+    const bool can_navigate = !server->focused_layer || panel_owns_on_demand_focus(server);
+    const bool move_to_workspace = modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
+    if (shortcut >= WORKSPACE_KEY && shortcut < CAPTURE_KEY && !server->locked && can_navigate
+            && (modifiers == WLR_MODIFIER_LOGO || (move_to_workspace && !server->focused_layer))) {
         device->swallowed_shortcuts |= shortcut;
         wlr_seat_set_keyboard(server->seat, keyboard);
-        select_workspace(server, event->keycode - KEY_1, modifiers & WLR_MODIFIER_SHIFT, false);
+        select_workspace(server, event->keycode - KEY_1, move_to_workspace);
         return true;
     }
     const bool switch_backward = shortcut == SWITCH_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
     const bool switch_window = shortcut == SWITCH_KEY && modifiers == WLR_MODIFIER_LOGO;
-    const bool can_switch_window = !server->focused_layer || panel_owns_on_demand_focus(server);
-    if (switch_backward && !server->locked && can_switch_window) {
+    if (switch_backward && !server->locked && can_navigate) {
         device->swallowed_shortcuts |= shortcut;
         struct window *current = next_workspace_window(server, &server->mapped_windows);
         struct window *window;
@@ -2530,7 +2531,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const bool maximize = shortcut == MAXIMIZE_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool fullscreen = shortcut == FULLSCREEN_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool move_display = (shortcut == NEXT_DISPLAY_KEY || shortcut == PREVIOUS_DISPLAY_KEY) && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
-    if (!server->locked && ((switch_window && can_switch_window) ||
+    if (!server->locked && ((switch_window && can_navigate) ||
             (!server->focused_layer && (close_window || maximize || fullscreen || move_display)))) {
         device->swallowed_shortcuts |= shortcut;
         struct window *current = switch_window ? next_workspace_window(server, &server->mapped_windows)
