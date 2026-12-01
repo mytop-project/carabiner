@@ -1309,8 +1309,12 @@ static void capture_ended(void *data) {
 }
 
 static void toggle_capture(struct server *server) {
-    if (server->capture_window || server->capture_pid) {
+    if (server->capture_window) {
         stop_capture(server);
+        return;
+    }
+    if (server->capture_pid) {
+        wlr_log(WLR_INFO, "Previous window sharing client is still exiting; try again after it stops");
         return;
     }
     struct window *target = keyboard_focused_window(server);
@@ -1324,6 +1328,7 @@ static void toggle_capture(struct server *server) {
     }
     struct child_process *child = calloc(1, sizeof(*child));
     if (!child) {
+        wlr_log(WLR_ERROR, "Could not track the window sharing client");
         return;
     }
     int connection[2];
