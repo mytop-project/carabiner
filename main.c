@@ -2316,7 +2316,14 @@ static void layer_commit(struct wl_listener *listener, void *data) {
     if (node->parent != stack) {
         wlr_scene_node_reparent(node, stack);
     }
+    const struct wlr_box previous = layer->output->usable;
     arrange_layers(server);
+    const struct wlr_box usable = layer->output->usable;
+    if (handle->surface->mapped && handle->current.exclusive_zone > 0 &&
+            (usable.x != previous.x || usable.y != previous.y ||
+             usable.width != previous.width || usable.height != previous.height)) {
+        recover_floating_windows(server);
+    }
     struct layer *exclusive = exclusive_layer(server);
     if (exclusive) {
         focus_layer(server, exclusive);
