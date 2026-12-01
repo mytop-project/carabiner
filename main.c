@@ -1636,7 +1636,7 @@ static void sync_taskbar_window(struct window *window) {
         listen(&window->task->events.destroy, &window->task_destroy, task_destroyed);
         sync_taskbar_identity(window);
     }
-    wlr_foreign_toplevel_handle_v1_set_maximized(window->task, window->maximized);
+    wlr_foreign_toplevel_handle_v1_set_maximized(window->task, window->maximized && !window->fullscreen);
     wlr_foreign_toplevel_handle_v1_set_fullscreen(window->task, window->fullscreen);
     wlr_foreign_toplevel_handle_v1_set_minimized(window->task, window->minimized);
     wlr_foreign_toplevel_handle_v1_set_activated(window->task, window->handle->scheduled.activated);
@@ -1808,7 +1808,6 @@ static void maximize_window(struct window *window, bool maximize) {
         // Fullscreen keeps its current geometry. Remember the state to restore.
         window->maximized = maximize;
         wlr_xdg_surface_schedule_configure(window->handle->base);
-        sync_taskbar_window(window);
         return;
     }
     if (maximize != window->maximized) {
@@ -1867,6 +1866,7 @@ static void fullscreen_window(struct window *window, bool fullscreen) {
     }
     wlr_xdg_toplevel_set_maximized(window->handle, window->maximized && !fullscreen);
     wlr_xdg_toplevel_set_fullscreen(window->handle, fullscreen);
+    sync_taskbar_window(window);
 }
 
 static void request_fullscreen(struct wl_listener *listener, void *data) {
@@ -1874,7 +1874,6 @@ static void request_fullscreen(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, request_fullscreen);
     if (window->handle->base->surface->mapped) {
         fullscreen_window(window, window->handle->requested.fullscreen);
-        sync_taskbar_window(window);
     } else if (window->handle->base->initialized) {
         wlr_xdg_surface_schedule_configure(window->handle->base);
     }
@@ -2435,7 +2434,6 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             move_window_to_display(current, shortcut == PREVIOUS_DISPLAY_KEY);
         } else if (fullscreen) {
             fullscreen_window(current, !current->fullscreen);
-            sync_taskbar_window(current);
         } else {
             struct window *next = next_workspace_window(server, &current->mapped_link);
             if (!next) {
