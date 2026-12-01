@@ -687,6 +687,17 @@ static bool window_visible(const struct window *window) {
     return window->workspace == window->server->workspace && !window->minimized;
 }
 
+static struct window *keyboard_focused_window(struct server *server) {
+    struct wlr_surface *focus = server->seat->keyboard_state.focused_surface;
+    if (!focus) return NULL;
+    struct wlr_surface *root = wlr_surface_get_root_surface(focus);
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window_visible(window) && window->handle->base->surface == root) return window;
+    }
+    return NULL;
+}
+
 static void update_window_suspension(struct window *window) {
     struct server *server = window->server;
     bool suspended = server->locked || !window_visible(window);
@@ -769,7 +780,8 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
             || workspace == server->workspace) {
         return;
     }
-    struct window *current = next_workspace_window(server, &server->mapped_windows);
+    struct window *current = move_window ? keyboard_focused_window(server)
+        : next_workspace_window(server, &server->mapped_windows);
     if (move_window && !current) {
         return;
     }
@@ -794,7 +806,8 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
         wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
         update_window_suspension(window);
     }
-    restore_focus(server);
+    if (move_window) focus_window(server, current);
+    else restore_focus(server);
 }
 
 static void activate_panel_workspace(void *data, unsigned workspace) {
@@ -1263,20 +1276,6 @@ static void stop_capture(struct server *server) {
 
 static void capture_ended(void *data) {
     stop_capture(data);
-}
-
-static struct window *keyboard_focused_window(struct server *server) {
-    struct wlr_surface *focus = server->seat->keyboard_state.focused_surface;
-    if (focus) {
-        struct wlr_surface *root = wlr_surface_get_root_surface(focus);
-        struct window *window;
-        wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-            if (window_visible(window) && window->handle->base->surface == root) {
-                return window;
-            }
-        }
-    }
-    return NULL;
 }
 
 static void toggle_capture(struct server *server) {
