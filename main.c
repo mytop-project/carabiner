@@ -382,6 +382,7 @@ static void arrange_lock_surfaces(struct server *server) {
 }
 
 static void cancel_touches(struct server *server);
+static void cancel_window_touches(struct window *window);
 
 static void layout_changed(struct wl_listener *listener, void *data) {
     (void)data;
@@ -733,6 +734,7 @@ static void minimize_window(struct window *window) {
     if (server->front_fullscreen == window) {
         raise_fullscreen(server, NULL);
     }
+    cancel_window_touches(window);
     window->minimized = true;
     wl_list_remove(&window->mapped_link);
     wl_list_insert(&server->mapped_windows, &window->mapped_link);
@@ -2490,6 +2492,24 @@ static void cancel_touches(struct server *server) {
     }
     if (server->seat) {
         wlr_seat_touch_end_grab(server->seat);
+    }
+}
+
+static void cancel_window_touches(struct window *window) {
+    // One cancellation can remove several contacts for the same seat client.
+    for (;;) {
+        struct touch_contact *owned = NULL, *contact;
+        wl_list_for_each(contact, &window->server->touch_contacts, link) {
+            for (struct wlr_scene_tree *tree = contact->node->parent; tree; tree = tree->node.parent) {
+                if (tree == window->tree) {
+                    owned = contact;
+                    break;
+                }
+            }
+            if (owned) break;
+        }
+        if (!owned) return;
+        cancel_touch(owned);
     }
 }
 
