@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -3098,6 +3099,15 @@ static int integer_setting(const char *name, int fallback, int minimum, int maxi
     return (int)number;
 }
 
+static bool valid_option_file(const char *name, const char *path, int mode) {
+    struct stat metadata;
+    if (path[0] == '/' && stat(path, &metadata) == 0 && S_ISREG(metadata.st_mode) && access(path, mode) == 0) {
+        return true;
+    }
+    fprintf(stderr, "%s expects an absolute path to a %s file\n", name, mode == X_OK ? "runnable" : "readable");
+    return false;
+}
+
 static bool parse_options(struct server *server, int *lock_fd, int argc, char *argv[]) {
     if (argc % 2 != 1) {
         return false;
@@ -3139,16 +3149,16 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             }
             server->idle_lock_delay_ms = (int)seconds * 1000;
         } else if (strcmp(name, "--panel-config") == 0 && !server->panel_config) {
-            if (value[0] != '/' || access(value, R_OK) != 0) {
+            if (!valid_option_file(name, value, R_OK)) {
                 return false;
             }
             server->panel_config = value;
         } else if (strcmp(name, "--panel-style") == 0 && !server->panel_style) {
-            if (value[0] != '/' || access(value, R_OK) != 0) {
+            if (!valid_option_file(name, value, R_OK)) {
                 return false;
             }
             server->panel_style = value;
-        } else if (value[0] != '/' || access(value, X_OK) != 0) {
+        } else if (!valid_option_file(name, value, X_OK)) {
             return false;
         } else if (strcmp(name, "--locker") == 0 && !server->locker) {
             server->locker = value;
