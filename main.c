@@ -209,6 +209,7 @@ struct touch_contact {
 struct child_process {
     struct wl_list link;
     pid_t pid;
+    const char *open_home_command;
 };
 
 struct window {
@@ -1137,6 +1138,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
         command[5] = "XDG_SESSION_DESKTOP";
     } else if (kind == OPEN_HOME_CHILD) {
         command[1] = getenv("HOME");
+        child->open_home_command = path;
     }
     int error = spawn_session_client(&child->pid, command, server->display_socket,
         connection[0], connection[1]);
@@ -1377,6 +1379,14 @@ static int reap_children(int signal, void *data) {
                 wlr_log(WLR_ERROR, "Could not determine the desktop session exit status");
             }
             wl_display_terminate(server->display);
+        } else if (child->open_home_command && exited == child->pid) {
+            if (WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+                wlr_log(WLR_ERROR, "Could not open the home folder: %s exited with status %d",
+                    child->open_home_command, WEXITSTATUS(child_status));
+            } else if (WIFSIGNALED(child_status)) {
+                wlr_log(WLR_ERROR, "Could not open the home folder: %s was terminated by signal %d",
+                    child->open_home_command, WTERMSIG(child_status));
+            }
         }
         wl_list_remove(&child->link);
         free(child);
