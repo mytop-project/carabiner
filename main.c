@@ -269,7 +269,7 @@ struct lock_surface {
     struct wl_listener map, unmap, destroy;
 };
 
-static void listen(struct wl_signal *signal, struct wl_listener *listener,
+static void listen_wayland(struct wl_signal *signal, struct wl_listener *listener,
         wl_notify_func_t callback) {
     listener->notify = callback;
     wl_signal_add(signal, listener);
@@ -622,10 +622,10 @@ static void new_output(struct wl_listener *listener, void *data) {
     output->handle = handle;
     output->deferred_enable = server->locked;
     wl_list_insert(server->outputs.prev, &output->link);
-    listen(&handle->events.frame, &output->frame, output_frame);
-    listen(&handle->events.present, &output->present, output_present);
-    listen(&handle->events.request_state, &output->request_state, output_request_state);
-    listen(&handle->events.destroy, &output->destroy, output_destroy);
+    listen_wayland(&handle->events.frame, &output->frame, output_frame);
+    listen_wayland(&handle->events.present, &output->present, output_present);
+    listen_wayland(&handle->events.request_state, &output->request_state, output_request_state);
+    listen_wayland(&handle->events.destroy, &output->destroy, output_destroy);
     arrange_layers(server);
     recover_floating_windows(server);
     arrange_lock_surfaces(server);
@@ -962,9 +962,9 @@ static void new_lock_surface(struct wl_listener *listener, void *data) {
     surface->server = server;
     surface->handle = handle;
     wl_list_insert(&server->lock_surfaces, &surface->link);
-    listen(&handle->surface->events.map, &surface->map, lock_surface_map);
-    listen(&handle->surface->events.unmap, &surface->unmap, lock_surface_unmap);
-    listen(&handle->events.destroy, &surface->destroy, lock_surface_destroy);
+    listen_wayland(&handle->surface->events.map, &surface->map, lock_surface_map);
+    listen_wayland(&handle->surface->events.unmap, &surface->unmap, lock_surface_unmap);
+    listen_wayland(&handle->events.destroy, &surface->destroy, lock_surface_destroy);
     arrange_lock_surfaces(server);
 }
 
@@ -1083,9 +1083,9 @@ static void new_lock(struct wl_listener *listener, void *data) {
     }
     server->lock = lock;
     server->lock_acknowledged = false;
-    listen(&lock->events.new_surface, &server->lock_surface, new_lock_surface);
-    listen(&lock->events.unlock, &server->lock_unlock, lock_unlocked);
-    listen(&lock->events.destroy, &server->lock_destroy, lock_destroyed);
+    listen_wayland(&lock->events.new_surface, &server->lock_surface, new_lock_surface);
+    listen_wayland(&lock->events.unlock, &server->lock_unlock, lock_unlocked);
+    listen_wayland(&lock->events.destroy, &server->lock_destroy, lock_destroyed);
     set_locked(server, true);
     acknowledge_lock(server);
 }
@@ -1275,7 +1275,7 @@ static void new_idle_inhibitor(struct wl_listener *listener, void *data) {
     }
     watch->server = server;
     watch->handle = inhibitor;
-    listen(&inhibitor->events.destroy, &watch->destroy, idle_inhibitor_destroy);
+    listen_wayland(&inhibitor->events.destroy, &watch->destroy, idle_inhibitor_destroy);
     update_idle_inhibition(server);
 }
 
@@ -1727,11 +1727,11 @@ static void sync_taskbar_window(struct window *window) {
         if (!window->task) {
             return;
         }
-        listen(&window->task->events.request_activate, &window->task_activate, task_activate);
-        listen(&window->task->events.request_minimize, &window->task_minimize, task_minimize);
-        listen(&window->task->events.request_maximize, &window->task_maximize, task_maximize);
-        listen(&window->task->events.request_close, &window->task_close, task_close);
-        listen(&window->task->events.destroy, &window->task_destroy, task_destroyed);
+        listen_wayland(&window->task->events.request_activate, &window->task_activate, task_activate);
+        listen_wayland(&window->task->events.request_minimize, &window->task_minimize, task_minimize);
+        listen_wayland(&window->task->events.request_maximize, &window->task_maximize, task_maximize);
+        listen_wayland(&window->task->events.request_close, &window->task_close, task_close);
+        listen_wayland(&window->task->events.destroy, &window->task_destroy, task_destroyed);
         sync_taskbar_identity(window);
     }
     wlr_foreign_toplevel_handle_v1_set_maximized(window->task, window->maximized && !window->fullscreen);
@@ -2236,9 +2236,9 @@ static void new_decoration(struct wl_listener *listener, void *data) {
         return;
     }
     decoration->handle = handle;
-    listen(&handle->events.request_mode, &decoration->request_mode, decoration_request_mode);
-    listen(&handle->toplevel->base->surface->events.commit, &decoration->commit, decoration_commit);
-    listen(&handle->events.destroy, &decoration->destroy, decoration_destroy);
+    listen_wayland(&handle->events.request_mode, &decoration->request_mode, decoration_request_mode);
+    listen_wayland(&handle->toplevel->base->surface->events.commit, &decoration->commit, decoration_commit);
+    listen_wayland(&handle->events.destroy, &decoration->destroy, decoration_destroy);
     choose_decoration_mode(decoration);
 }
 
@@ -2270,17 +2270,17 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     container->node.data = &window->target;
     handle->base->data = contents;
     wl_list_init(&window->mapped_link);
-    listen(&handle->base->surface->events.map, &window->map, window_map);
-    listen(&handle->base->surface->events.unmap, &window->unmap, window_unmap);
-    listen(&handle->base->surface->events.commit, &window->commit, window_commit);
-    listen(&handle->events.destroy, &window->destroy, window_destroy);
-    listen(&handle->events.request_maximize, &window->request_maximize, request_maximize);
-    listen(&handle->events.request_fullscreen, &window->request_fullscreen, request_fullscreen);
-    listen(&handle->events.request_move, &window->request_move, request_move);
-    listen(&handle->events.request_resize, &window->request_resize, request_resize);
-    listen(&handle->events.request_minimize, &window->request_minimize, request_minimize);
-    listen(&handle->events.set_title, &window->title_changed, window_title_changed);
-    listen(&handle->events.set_app_id, &window->app_id_changed, window_app_id_changed);
+    listen_wayland(&handle->base->surface->events.map, &window->map, window_map);
+    listen_wayland(&handle->base->surface->events.unmap, &window->unmap, window_unmap);
+    listen_wayland(&handle->base->surface->events.commit, &window->commit, window_commit);
+    listen_wayland(&handle->events.destroy, &window->destroy, window_destroy);
+    listen_wayland(&handle->events.request_maximize, &window->request_maximize, request_maximize);
+    listen_wayland(&handle->events.request_fullscreen, &window->request_fullscreen, request_fullscreen);
+    listen_wayland(&handle->events.request_move, &window->request_move, request_move);
+    listen_wayland(&handle->events.request_resize, &window->request_resize, request_resize);
+    listen_wayland(&handle->events.request_minimize, &window->request_minimize, request_minimize);
+    listen_wayland(&handle->events.set_title, &window->title_changed, window_title_changed);
+    listen_wayland(&handle->events.set_app_id, &window->app_id_changed, window_app_id_changed);
 }
 
 static void fit_popup_to_display(struct popup *popup) {
@@ -2356,9 +2356,9 @@ static void attach_popup(struct server *server, struct wlr_xdg_popup *handle, st
     }
     popup->server = server;
     popup->handle = handle;
-    listen(&handle->base->surface->events.commit, &popup->commit, popup_commit);
-    listen(&handle->events.reposition, &popup->reposition, popup_reposition);
-    listen(&handle->events.destroy, &popup->destroy, popup_destroy);
+    listen_wayland(&handle->base->surface->events.commit, &popup->commit, popup_commit);
+    listen_wayland(&handle->events.reposition, &popup->reposition, popup_reposition);
+    listen_wayland(&handle->events.destroy, &popup->destroy, popup_destroy);
 }
 
 static void new_popup(struct wl_listener *listener, void *data) {
@@ -2482,11 +2482,11 @@ static void new_layer(struct wl_listener *listener, void *data) {
     layer->target.layer = layer;
     layer->scene->tree->node.data = &layer->target;
     wl_list_insert(&server->layer_surfaces, &layer->link);
-    listen(&handle->surface->events.map, &layer->map, layer_map);
-    listen(&handle->surface->events.unmap, &layer->unmap, layer_unmap);
-    listen(&handle->surface->events.commit, &layer->commit, layer_commit);
-    listen(&handle->events.new_popup, &layer->new_popup, layer_popup);
-    listen(&handle->events.destroy, &layer->destroy, layer_destroy);
+    listen_wayland(&handle->surface->events.map, &layer->map, layer_map);
+    listen_wayland(&handle->surface->events.unmap, &layer->unmap, layer_unmap);
+    listen_wayland(&handle->surface->events.commit, &layer->commit, layer_commit);
+    listen_wayland(&handle->events.new_popup, &layer->new_popup, layer_popup);
+    listen_wayland(&handle->events.destroy, &layer->destroy, layer_destroy);
 }
 
 static void update_seat_devices(struct server *server) {
@@ -2757,11 +2757,11 @@ static void new_input(struct wl_listener *listener, void *data) {
             return;
         }
         wlr_keyboard_set_repeat_info(keyboard, server->keyboard_repeat_rate, server->keyboard_repeat_delay);
-        listen(&keyboard->events.key, &device->key, keyboard_key);
-        listen(&keyboard->events.modifiers, &device->modifiers, keyboard_modifiers);
+        listen_wayland(&keyboard->events.key, &device->key, keyboard_key);
+        listen_wayland(&keyboard->events.modifiers, &device->modifiers, keyboard_modifiers);
     }
     wl_list_insert(&server->devices, &device->link);
-    listen(&handle->events.destroy, &device->destroy, device_destroy);
+    listen_wayland(&handle->events.destroy, &device->destroy, device_destroy);
     update_seat_devices(server);
 }
 
@@ -2955,8 +2955,8 @@ static void touch_down(struct wl_listener *listener, void *data) {
     contact->clip_x = sx - (lx - node_x);
     contact->clip_y = sy - (ly - node_y);
     wl_list_insert(&server->touch_contacts, &contact->link);
-    listen(&node->events.destroy, &contact->node_destroy, touch_node_destroyed);
-    listen(&surface->events.unmap, &contact->surface_unmap, touch_surface_unmapped);
+    listen_wayland(&node->events.destroy, &contact->node_destroy, touch_node_destroyed);
+    listen_wayland(&surface->events.unmap, &contact->surface_unmap, touch_surface_unmapped);
 
     if (server->locked) {
         focus_lock_surface(server, wlr_surface_get_root_surface(surface));
@@ -3046,11 +3046,11 @@ static void touch_frame(struct wl_listener *listener, void *data) {
 static void attach_touch_device(struct device *device) {
     struct wlr_touch *touch = wlr_touch_from_input_device(device->handle);
     wlr_cursor_attach_input_device(device->server->cursor, device->handle);
-    listen(&touch->events.down, &device->touch_down, touch_down);
-    listen(&touch->events.up, &device->touch_up, touch_up);
-    listen(&touch->events.motion, &device->touch_motion, touch_motion);
-    listen(&touch->events.cancel, &device->touch_cancel, touch_cancel);
-    listen(&touch->events.frame, &device->touch_frame, touch_frame);
+    listen_wayland(&touch->events.down, &device->touch_down, touch_down);
+    listen_wayland(&touch->events.up, &device->touch_up, touch_up);
+    listen_wayland(&touch->events.motion, &device->touch_motion, touch_motion);
+    listen_wayland(&touch->events.cancel, &device->touch_cancel, touch_cancel);
+    listen_wayland(&touch->events.frame, &device->touch_frame, touch_frame);
 }
 
 static void detach_touch_device(struct device *device) {
@@ -3296,7 +3296,7 @@ static void start_drag(struct wl_listener *listener, void *data) {
     }
     server->drag_icon = wlr_scene_drag_icon_create(server->layers[DRAG_ICON], drag->icon);
     if (server->drag_icon) {
-        listen(&server->drag_icon->node.events.destroy, &server->drag_icon_destroy, drag_icon_destroy);
+        listen_wayland(&server->drag_icon->node.events.destroy, &server->drag_icon_destroy, drag_icon_destroy);
         wlr_scene_node_set_position(&server->drag_icon->node,
             layout_coordinate(server->cursor->x), layout_coordinate(server->cursor->y));
     }
@@ -3357,7 +3357,7 @@ static bool install_session_lock(struct server *server, int fd) {
     if (!server->lock_manager) {
         return false;
     }
-    listen(&server->lock_manager->events.new_lock, &server->new_lock, new_lock);
+    listen_wayland(&server->lock_manager->events.new_lock, &server->new_lock, new_lock);
     return fd < 0 || attach_lock_client(server, fd);
 }
 
@@ -3609,28 +3609,28 @@ int main(int argc, char *argv[]) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
 
-    listen(&backend->events.new_output, &server.new_output, new_output);
-    listen(&backend->events.new_input, &server.new_input, new_input);
-    listen(&xdg->events.new_toplevel, &server.new_toplevel, new_toplevel);
+    listen_wayland(&backend->events.new_output, &server.new_output, new_output);
+    listen_wayland(&backend->events.new_input, &server.new_input, new_input);
+    listen_wayland(&xdg->events.new_toplevel, &server.new_toplevel, new_toplevel);
     server.activation->token_timeout_msec = 5000;
-    listen(&server.activation->events.new_token, &server.new_activation_token, new_activation_token);
-    listen(&server.activation->events.request_activate, &server.request_activation, request_activation);
-    listen(&server.idle_inhibit->events.new_inhibitor, &server.new_idle_inhibitor, new_idle_inhibitor);
-    listen(&decorations->events.new_toplevel_decoration, &server.new_decoration, new_decoration);
-    listen(&xdg->events.new_popup, &server.new_popup, new_popup);
-    listen(&layer_shell->events.new_surface, &server.new_layer, new_layer);
-    listen(&server.layout->events.change, &server.layout_change, layout_changed);
-    listen(&server.cursor->events.motion, &server.motion, cursor_motion);
-    listen(&server.cursor->events.motion_absolute, &server.absolute_motion, cursor_absolute_motion);
-    listen(&server.cursor->events.button, &server.button, cursor_button);
-    listen(&server.cursor->events.axis, &server.axis, cursor_axis);
-    listen(&server.cursor->events.frame, &server.frame, cursor_frame);
-    listen(&server.seat->events.request_set_cursor, &server.set_cursor, set_cursor);
-    listen(&cursor_shape->events.request_set_shape, &server.set_cursor_shape, set_cursor_shape);
-    listen(&server.seat->events.request_set_selection, &server.set_selection, set_selection);
-    listen(&server.seat->events.request_set_primary_selection, &server.set_primary_selection, set_primary_selection);
-    listen(&server.seat->events.request_start_drag, &server.request_start_drag, request_start_drag);
-    listen(&server.seat->events.start_drag, &server.start_drag, start_drag);
+    listen_wayland(&server.activation->events.new_token, &server.new_activation_token, new_activation_token);
+    listen_wayland(&server.activation->events.request_activate, &server.request_activation, request_activation);
+    listen_wayland(&server.idle_inhibit->events.new_inhibitor, &server.new_idle_inhibitor, new_idle_inhibitor);
+    listen_wayland(&decorations->events.new_toplevel_decoration, &server.new_decoration, new_decoration);
+    listen_wayland(&xdg->events.new_popup, &server.new_popup, new_popup);
+    listen_wayland(&layer_shell->events.new_surface, &server.new_layer, new_layer);
+    listen_wayland(&server.layout->events.change, &server.layout_change, layout_changed);
+    listen_wayland(&server.cursor->events.motion, &server.motion, cursor_motion);
+    listen_wayland(&server.cursor->events.motion_absolute, &server.absolute_motion, cursor_absolute_motion);
+    listen_wayland(&server.cursor->events.button, &server.button, cursor_button);
+    listen_wayland(&server.cursor->events.axis, &server.axis, cursor_axis);
+    listen_wayland(&server.cursor->events.frame, &server.frame, cursor_frame);
+    listen_wayland(&server.seat->events.request_set_cursor, &server.set_cursor, set_cursor);
+    listen_wayland(&cursor_shape->events.request_set_shape, &server.set_cursor_shape, set_cursor_shape);
+    listen_wayland(&server.seat->events.request_set_selection, &server.set_selection, set_selection);
+    listen_wayland(&server.seat->events.request_set_primary_selection, &server.set_primary_selection, set_primary_selection);
+    listen_wayland(&server.seat->events.request_start_drag, &server.request_start_drag, request_start_drag);
+    listen_wayland(&server.seat->events.start_drag, &server.start_drag, start_drag);
     listening = true;
     if (!wl_event_loop_add_signal(loop, SIGINT, stop, server.display)
             || !wl_event_loop_add_signal(loop, SIGTERM, stop, server.display)
