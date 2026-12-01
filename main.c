@@ -122,6 +122,7 @@ struct server {
     const char *notifications, *activation_environment, *open_home;
     pid_t locker_pid, panel_pid, notifications_pid;
     pid_t desktop_session_pid;
+    bool desktop_session_failed;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
     struct wl_client *lock_client;
@@ -1058,7 +1059,8 @@ static int reap_children(int signal, void *data) {
     struct server *server = data;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
-        pid_t exited = waitpid(child->pid, NULL, WNOHANG);
+        int child_status;
+        pid_t exited = waitpid(child->pid, &child_status, WNOHANG);
         if (exited != child->pid && !(exited < 0 && errno == ECHILD)) {
             continue;
         }
@@ -1081,6 +1083,11 @@ static int reap_children(int signal, void *data) {
             server->notifications_pid = 0;
         } else if (server->desktop_session_pid == child->pid) {
             server->desktop_session_pid = 0;
+            server->desktop_session_failed = exited != child->pid
+                || !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0;
+            if (server->desktop_session_failed) {
+                wlr_log(WLR_ERROR, "Desktop session exited unsuccessfully");
+            }
             wl_display_terminate(server->display);
         }
         wl_list_remove(&child->link);
@@ -2540,14 +2547,14 @@ int main(int argc, char *argv[]) {
         }
     }
     wl_display_run(server.display);
-    status = EXIT_SUCCESS;
+    status = server.desktop_session_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 
 cleanup:
     if (server.idle_lock_timer) {
         wl_event_source_remove(server.idle_lock_timer);
         server.idle_lock_timer = NULL;
     }
-    if (status != EXIT_SUCCESS) {
+    if (status != EXIT_SUCCESS && !server.desktop_session_failed) {
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
     if (server.locker_pid) {
