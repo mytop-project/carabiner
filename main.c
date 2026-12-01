@@ -1805,7 +1805,10 @@ static void remember_floating_window(struct window *window) {
 
 static void maximize_window(struct window *window, bool maximize) {
     if (window->fullscreen) {
+        // Fullscreen keeps its current geometry. Remember the state to restore.
+        window->maximized = maximize;
         wlr_xdg_surface_schedule_configure(window->handle->base);
+        sync_taskbar_window(window);
         return;
     }
     if (maximize != window->maximized) {
