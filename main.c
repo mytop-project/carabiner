@@ -770,7 +770,7 @@ static void minimize_window(struct window *window) {
     set_window_activated(window, false);
     update_window_suspension(window);
     struct wlr_surface *pointer = server->seat->pointer_state.focused_surface;
-    if (pointer && wlr_surface_get_root_surface(pointer) == window->handle->base->surface) {
+    if (popup_root_surface(pointer) == window->handle->base->surface) {
         wlr_seat_pointer_end_grab(server->seat);
         wlr_seat_pointer_clear_focus(server->seat);
     }
