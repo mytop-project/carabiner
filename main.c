@@ -50,9 +50,15 @@ enum scene_layer {
 enum shortcut_key {
     LOCK_KEY = 1 << 0, TERMINAL_KEY = 1 << 1, LAUNCHER_KEY = 1 << 2, EXIT_KEY = 1 << 3,
     SWITCH_KEY = 1 << 4, CLOSE_KEY = 1 << 5,
+    WORKSPACE_KEY = 1 << 6,
 };
 
+#define WORKSPACE_COUNT 5
+
 static uint32_t shortcut_for_key(uint32_t keycode) {
+    if (keycode >= KEY_1 && keycode < KEY_1 + WORKSPACE_COUNT) {
+        return WORKSPACE_KEY << (keycode - KEY_1);
+    }
     switch (keycode) {
     case KEY_ESC: return LOCK_KEY;
     case KEY_ENTER: return TERMINAL_KEY;
@@ -77,6 +83,7 @@ struct server {
     struct wlr_seat *seat;
     struct wl_list devices;
     struct wl_list mapped_windows;
+    unsigned workspace;
     struct wl_list outputs;
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
@@ -123,6 +130,7 @@ struct window {
     struct wlr_scene_tree *tree;
     struct focus_target target;
     struct wl_list mapped_link;
+    unsigned workspace;
     struct wl_listener map, unmap, commit, destroy;
 };
 
@@ -429,11 +437,18 @@ static void focus_layer(struct server *server, struct layer *layer) {
     keyboard_enter(server, layer->handle->surface);
 }
 
-static void focus_window(struct server *server, struct window *window) {
-    struct window *previous = NULL;
-    if (!wl_list_empty(&server->mapped_windows)) {
-        previous = wl_container_of(server->mapped_windows.next, previous, mapped_link);
+static struct window *next_workspace_window(struct server *server, struct wl_list *after) {
+    for (struct wl_list *link = after->next; link != &server->mapped_windows; link = link->next) {
+        struct window *window = wl_container_of(link, window, mapped_link);
+        if (window->workspace == server->workspace) {
+            return window;
+        }
     }
+    return NULL;
+}
+
+static void focus_window(struct server *server, struct window *window) {
+    struct window *previous = next_workspace_window(server, &server->mapped_windows);
     if (previous && previous != window) {
         wlr_xdg_toplevel_set_activated(previous->handle, false);
     }
@@ -457,13 +472,41 @@ static void restore_focus(struct server *server) {
     struct layer *exclusive = exclusive_layer(server);
     if (exclusive) {
         focus_layer(server, exclusive);
-    } else if (!wl_list_empty(&server->mapped_windows)) {
-        struct window *next = wl_container_of(server->mapped_windows.next, next, mapped_link);
-        focus_window(server, next);
     } else {
-        server->focused_layer = NULL;
-        wlr_seat_keyboard_notify_clear_focus(server->seat);
+        struct window *next = next_workspace_window(server, &server->mapped_windows);
+        if (next) {
+            focus_window(server, next);
+        } else {
+            server->focused_layer = NULL;
+            wlr_seat_keyboard_notify_clear_focus(server->seat);
+        }
     }
+}
+
+static void select_workspace(struct server *server, unsigned workspace, bool move_window) {
+    if (workspace == server->workspace) {
+        return;
+    }
+    struct window *current = next_workspace_window(server, &server->mapped_windows);
+    if (move_window && !current) {
+        return;
+    }
+    if (current) {
+        wlr_xdg_toplevel_set_activated(current->handle, false);
+        if (move_window) {
+            current->workspace = workspace;
+        }
+    }
+    server->workspace = workspace;
+    wlr_seat_pointer_end_grab(server->seat);
+    wlr_seat_keyboard_end_grab(server->seat);
+    wlr_seat_pointer_clear_focus(server->seat);
+    wlr_seat_keyboard_clear_focus(server->seat);
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        wlr_scene_node_set_enabled(&window->tree->node, window->workspace == workspace);
+    }
+    restore_focus(server);
 }
 
 static void focus_lock_surface(struct server *server, struct wlr_surface *preferred) {
@@ -697,6 +740,8 @@ static void window_map(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, map);
     struct wlr_box box;
     struct server *server = window->server;
+    window->workspace = server->workspace;
+    wlr_scene_node_set_enabled(&window->tree->node, true);
     struct wlr_output *handle = wlr_output_layout_output_at(server->layout, server->cursor->x, server->cursor->y);
     struct output *output = output_for(server, handle);
     if (output) {
@@ -713,7 +758,7 @@ static void window_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, unmap);
     struct server *server = window->server;
-    bool active = server->mapped_windows.next == &window->mapped_link;
+    bool active = next_workspace_window(server, &server->mapped_windows) == window;
     wl_list_remove(&window->mapped_link);
     wl_list_init(&window->mapped_link);
     if (active && !server->focused_layer) {
@@ -979,18 +1024,28 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const uint32_t shortcut_modifiers =
         WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL;
     modifiers &= shortcut_modifiers;
+    if (shortcut >= WORKSPACE_KEY && !server->locked && !server->focused_layer
+            && (modifiers == WLR_MODIFIER_LOGO || modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT))) {
+        device->swallowed_shortcuts |= shortcut;
+        wlr_seat_set_keyboard(server->seat, keyboard);
+        select_workspace(server, event->keycode - KEY_1, modifiers & WLR_MODIFIER_SHIFT);
+        return true;
+    }
     const bool switch_window = shortcut == SWITCH_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool close_window = shortcut == CLOSE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
     if ((switch_window || close_window) && !server->locked && !server->focused_layer) {
         device->swallowed_shortcuts |= shortcut;
-        if (wl_list_empty(&server->mapped_windows)) {
+        struct window *current = next_workspace_window(server, &server->mapped_windows);
+        if (!current) {
             return true;
         }
-        struct window *current = wl_container_of(server->mapped_windows.next, current, mapped_link);
         if (close_window) {
             wlr_xdg_toplevel_send_close(current->handle);
-        } else if (current->mapped_link.next != &server->mapped_windows) {
-            struct window *next = wl_container_of(current->mapped_link.next, next, mapped_link);
+        } else {
+            struct window *next = next_workspace_window(server, &current->mapped_link);
+            if (!next) {
+                return true;
+            }
             wlr_xdg_toplevel_set_activated(current->handle, false);
             wl_list_remove(&current->mapped_link);
             wl_list_insert(server->mapped_windows.prev, &current->mapped_link);
