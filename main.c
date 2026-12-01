@@ -289,6 +289,16 @@ static void recover_floating_windows(struct server *server);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
 static void stop_capture(struct server *server);
+
+static bool has_enabled_output(struct server *server) {
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->handle->enabled) {
+            return true;
+        }
+    }
+    return false;
+}
 static void maximize_window(struct window *window, bool maximize);
 static void position_window(struct window *window, int x, int y);
 
@@ -435,6 +445,9 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         arrange_layers(output->server);
         recover_floating_windows(output->server);
     }
+    if (output->server->capture_window && !has_enabled_output(output->server)) {
+        stop_capture(output->server);
+    }
     arrange_lock_surfaces(output->server);
     if (output->handle->enabled && output->server->locked && !output->lock_frame_presented) {
         wlr_output_schedule_frame(output->handle);
@@ -448,6 +461,9 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, destroy);
     cancel_touches(output->server);
     wl_list_remove(&output->link);
+    if (output->server->capture_window && !has_enabled_output(output->server)) {
+        stop_capture(output->server);
+    }
     struct layer *layer, *next;
     wl_list_for_each_safe(layer, next, &output->server->layer_surfaces, link) {
         if (layer->output == output) {
@@ -1222,6 +1238,10 @@ static void capture_ended(void *data) {
 static void toggle_capture(struct server *server) {
     if (server->capture_window || server->capture_pid) {
         stop_capture(server);
+        return;
+    }
+    if (!has_enabled_output(server)) {
+        wlr_log(WLR_INFO, "Window sharing needs an enabled local output for its indicator");
         return;
     }
     struct wlr_surface *focus = server->seat->keyboard_state.focused_surface;
