@@ -1325,7 +1325,9 @@ static int reap_children(int signal, void *data) {
             }
             struct timespec now;
             if (server->panel_started.tv_sec > 0 && clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
-                    now.tv_sec - server->panel_started.tv_sec >= 60) {
+                    (now.tv_sec - server->panel_started.tv_sec > 60 ||
+                     (now.tv_sec - server->panel_started.tv_sec == 60 &&
+                      now.tv_nsec >= server->panel_started.tv_nsec))) {
                 server->panel_recovery_attempted = false;
             }
             server->panel_recovery_pending = failed && !server->panel_recovery_attempted;
