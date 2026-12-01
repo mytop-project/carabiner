@@ -134,6 +134,7 @@ struct server {
     const char *display_socket, *locker, *terminal, *launcher;
     const char *panel, *panel_config, *panel_style;
     bool panel_requires_config;
+    bool panel_recovery_attempted;
     const char *desktop_session, *session_menu;
     const char *notifications, *activation_environment, *open_home;
     const char *capture_command;
@@ -1162,7 +1163,17 @@ static int reap_children(int signal, void *data) {
             if (server->panel_client) {
                 wl_client_destroy(server->panel_client);
             }
-            wlr_log(WLR_INFO, "Panel exited; press Super+Shift+P to relaunch it");
+            const bool failed = exited == child->pid &&
+                (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0);
+            if (failed && !server->panel_recovery_attempted && !server->locked &&
+                    (!server->desktop_session || server->desktop_session_pid)) {
+                server->panel_recovery_attempted = true;
+                wlr_log(WLR_INFO, "Panel exited unexpectedly; relaunching it once");
+                start_child(server, server->panel, PANEL_CHILD);
+            }
+            if (!server->panel_pid) {
+                wlr_log(WLR_INFO, "Panel exited; press Super+Shift+P to relaunch it");
+            }
         } else if (server->notifications_pid == child->pid) {
             server->notifications_pid = 0;
         } else if (server->capture_pid == child->pid) {
@@ -2118,6 +2129,9 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     if (shortcut == PANEL_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
             && server->panel && !server->locked && !server->focused_layer) {
         device->swallowed_shortcuts |= shortcut;
+        if (!server->panel_pid && !server->panel_client) {
+            server->panel_recovery_attempted = false;
+        }
         start_child(server, server->panel, PANEL_CHILD);
         return true;
     }
