@@ -149,6 +149,8 @@ struct server {
     pid_t locker_pid, panel_pid, notifications_pid;
     pid_t capture_pid;
     pid_t desktop_session_pid, session_menu_pid;
+    pid_t activation_pid;
+    struct wl_event_source *activation_timer;
     int desktop_session_status;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
@@ -1129,10 +1131,43 @@ static void start_child(struct server *server, const char *path, enum child_kind
         server->notifications_pid = child->pid;
     } else if (kind == DESKTOP_SESSION_CHILD) {
         server->desktop_session_pid = child->pid;
+    } else if (kind == ACTIVATION_ENVIRONMENT_CHILD) {
+        server->activation_pid = child->pid;
     } else if (kind == SESSION_MENU_CHILD) {
         server->session_menu_pid = child->pid;
     }
     wl_list_insert(&server->children, &child->link);
+}
+
+static bool start_desktop_components(struct server *server) {
+    if (server->desktop_session) {
+        start_child(server, server->desktop_session, DESKTOP_SESSION_CHILD);
+        if (!server->desktop_session_pid) {
+            return false;
+        }
+    }
+    if (server->panel) {
+        start_child(server, server->panel, PANEL_CHILD);
+    }
+    if (server->notifications) {
+        start_child(server, server->notifications, NOTIFICATIONS_CHILD);
+    }
+    return true;
+}
+
+static int finish_activation(void *data) {
+    struct server *server = data;
+    wl_event_source_remove(server->activation_timer);
+    server->activation_timer = NULL;
+    if (server->activation_pid) {
+        wlr_log(WLR_ERROR, "Desktop activation environment update timed out");
+        kill(server->activation_pid, SIGKILL);
+    }
+    if (!start_desktop_components(server)) {
+        server->desktop_session_status = EXIT_FAILURE;
+        wl_display_terminate(server->display);
+    }
+    return 0;
 }
 
 static bool update_idle_inhibition_except(struct server *server, const struct wlr_idle_inhibitor_v1 *except) {
@@ -1269,6 +1304,12 @@ static int reap_children(int signal, void *data) {
             } else if (exited == child->pid && WIFSIGNALED(child_status)) {
                 wlr_log(WLR_ERROR, "Session menu was terminated by signal %d", WTERMSIG(child_status));
             }
+        } else if (server->activation_pid == child->pid) {
+            server->activation_pid = 0;
+            if (server->activation_timer && (exited != child->pid ||
+                    !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0)) {
+                wlr_log(WLR_ERROR, "Could not publish the desktop activation environment");
+            }
         } else if (server->desktop_session_pid == child->pid) {
             server->desktop_session_pid = 0;
             if (exited == child->pid && WIFEXITED(child_status)) {
@@ -1287,6 +1328,9 @@ static int reap_children(int signal, void *data) {
         }
         wl_list_remove(&child->link);
         free(child);
+    }
+    if (server->activation_timer && !server->activation_pid) {
+        finish_activation(server);
     }
     // A panel and its desktop session can exit in the same signal batch.
     recover_panel(server);
@@ -3381,24 +3425,30 @@ int main(int argc, char *argv[]) {
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
     fflush(stdout);
     if (server.activation_environment) {
-        start_child(&server, server.activation_environment, ACTIVATION_ENVIRONMENT_CHILD);
-    }
-    if (server.desktop_session) {
-        start_child(&server, server.desktop_session, DESKTOP_SESSION_CHILD);
-        if (!server.desktop_session_pid) {
-            goto cleanup;
+        server.activation_timer = wl_event_loop_add_timer(loop, finish_activation, &server);
+        if (server.activation_timer) {
+            if (wl_event_source_timer_update(server.activation_timer, 3000) == 0) {
+                start_child(&server, server.activation_environment, ACTIVATION_ENVIRONMENT_CHILD);
+            }
+            if (!server.activation_pid) {
+                wl_event_source_remove(server.activation_timer);
+                server.activation_timer = NULL;
+            }
         }
     }
-    if (server.panel) {
-        start_child(&server, server.panel, PANEL_CHILD);
-    }
-    if (server.notifications) {
-        start_child(&server, server.notifications, NOTIFICATIONS_CHILD);
+    if (!server.activation_timer && !start_desktop_components(&server)) {
+        goto cleanup;
     }
     wl_display_run(server.display);
     status = server.desktop_session_status;
 
 cleanup:
+    if (server.activation_timer) {
+        wl_event_source_remove(server.activation_timer);
+    }
+    if (server.activation_pid) {
+        kill(server.activation_pid, SIGKILL);
+    }
     if (server.idle_lock_timer) {
         wl_event_source_remove(server.idle_lock_timer);
         server.idle_lock_timer = NULL;
