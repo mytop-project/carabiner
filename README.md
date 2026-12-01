@@ -99,8 +99,11 @@ bind only its capture protocols and SHM. It gets no output listing,
 desktop capture, seat, clipboard, or remote-input authority.
 
 The grant reads one unchanged-size primary surface up to 3840×2160, with
-no sub-surfaces, popups, viewport crops or transforms. It stops when the
-window is hidden or lost, the session locks, or the client disconnects.
+no sub-surfaces, popups, viewport crops or transforms. Sharing stops if you
+minimize the window or switch away from its workspace. It also stops when
+the window leaves all enabled displays, closes, the session locks, or the
+capture client disconnects. To share again, return to the window, focus it,
+and press **Super+Shift+S**.
 Unsupported frames close the grant before another capture is sent.
 
 Any local client in this session can create a layer overlay and request
