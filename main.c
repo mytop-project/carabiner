@@ -419,11 +419,22 @@ static void cancel_window_touches(struct window *window);
 static void release_layer_focus(struct layer *layer);
 static void finish_window_grab(struct server *server);
 
+static void cancel_layout_gestures(struct server *server) {
+    cancel_touches(server);
+    finish_window_grab(server);
+    // A resize configure can still be in flight after the grab has ended.
+    // Its anchor uses coordinates from the previous output layout.
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        window->resize_anchor_edges = WLR_EDGE_NONE;
+        window->resize_ending = false;
+    }
+}
+
 static void layout_changed(struct wl_listener *listener, void *data) {
     (void)data;
     struct server *server = wl_container_of(listener, server, layout_change);
-    cancel_touches(server);
-    finish_window_grab(server);
+    cancel_layout_gestures(server);
     check_capture_output(server);
     arrange_layers(server);
     recover_floating_windows(server);
@@ -508,8 +519,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     check_capture_output(output->server);
     if (geometry_changed) {
         // The absolute touch mapping can change without a layout move.
-        cancel_touches(output->server);
-        finish_window_grab(output->server);
+        cancel_layout_gestures(output->server);
         arrange_layers(output->server);
         recover_floating_windows(output->server);
         struct layer *focused = output->server->focused_layer;
@@ -528,8 +538,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
-    cancel_touches(output->server);
-    finish_window_grab(output->server);
+    cancel_layout_gestures(output->server);
     wl_list_remove(&output->link);
     // Evaluate the grant before desktop recovery moves its window to another display.
     check_capture_output(output->server);
