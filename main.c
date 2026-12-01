@@ -1224,6 +1224,11 @@ static int reap_children(int signal, void *data) {
             }
         } else if (server->session_menu_pid == child->pid) {
             server->session_menu_pid = 0;
+            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+                wlr_log(WLR_ERROR, "Session menu exited with status %d", WEXITSTATUS(child_status));
+            } else if (exited == child->pid && WIFSIGNALED(child_status)) {
+                wlr_log(WLR_ERROR, "Session menu was terminated by signal %d", WTERMSIG(child_status));
+            }
         } else if (server->desktop_session_pid == child->pid) {
             server->desktop_session_pid = 0;
             if (exited == child->pid && WIFEXITED(child_status)) {
