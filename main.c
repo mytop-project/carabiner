@@ -1199,6 +1199,11 @@ static int reap_children(int signal, void *data) {
         } else if (server->capture_pid == child->pid) {
             server->capture_pid = 0;
             stop_capture(server);
+            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+                wlr_log(WLR_ERROR, "Window sharing client exited with status %d", WEXITSTATUS(child_status));
+            } else if (exited == child->pid && WIFSIGNALED(child_status) && WTERMSIG(child_status) != SIGTERM) {
+                wlr_log(WLR_ERROR, "Window sharing client was terminated by signal %d", WTERMSIG(child_status));
+            }
         } else if (server->session_menu_pid == child->pid) {
             server->session_menu_pid = 0;
         } else if (server->desktop_session_pid == child->pid) {
