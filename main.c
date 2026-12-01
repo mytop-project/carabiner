@@ -23,6 +23,8 @@
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_primary_selection.h>
+#include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_session_lock_v1.h>
@@ -115,6 +117,7 @@ struct server {
     struct wl_listener new_lock, lock_surface, lock_unlock, lock_destroy, lock_client_destroy;
     struct wl_listener panel_client_destroy;
     struct wl_listener motion, absolute_motion, button, axis, frame, set_cursor, set_selection;
+    struct wl_listener set_primary_selection;
 };
 
 struct output {
@@ -761,7 +764,9 @@ static void set_locked(struct server *server, bool locked) {
     }
     if (locked) {
         // Entering a different client would otherwise publish the old selection to it.
-        wlr_seat_set_selection(server->seat, NULL, wl_display_next_serial(server->display));
+        uint32_t serial = wl_display_next_serial(server->display);
+        wlr_seat_set_selection(server->seat, NULL, serial);
+        wlr_seat_set_primary_selection(server->seat, NULL, serial);
     } else {
         restore_focus(server);
     }
@@ -1796,6 +1801,14 @@ static void set_selection(struct wl_listener *listener, void *data) {
     }
 }
 
+static void set_primary_selection(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, set_primary_selection);
+    const struct wlr_seat_request_set_primary_selection_event *event = data;
+    if (!server->locked) {
+        wlr_seat_set_primary_selection(server->seat, event->source, event->serial);
+    }
+}
+
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
     if (server->lock_manager && global == server->lock_manager->global) {
@@ -1973,6 +1986,7 @@ int main(int argc, char *argv[]) {
     if (!xdg || !decorations || !layer_shell || !wlr_compositor_create(server.display, 5, server.renderer)
             || !wlr_subcompositor_create(server.display)
             || !wlr_data_device_manager_create(server.display)
+            || !wlr_primary_selection_v1_device_manager_create(server.display)
             || !wlr_xdg_output_manager_v1_create(server.display, server.layout)) {
         goto cleanup;
     }
@@ -2004,6 +2018,7 @@ int main(int argc, char *argv[]) {
     listen(&server.cursor->events.frame, &server.frame, cursor_frame);
     listen(&server.seat->events.request_set_cursor, &server.set_cursor, set_cursor);
     listen(&server.seat->events.request_set_selection, &server.set_selection, set_selection);
+    listen(&server.seat->events.request_set_primary_selection, &server.set_primary_selection, set_primary_selection);
     listening = true;
     if (!wl_event_loop_add_signal(loop, SIGINT, stop, server.display)
             || !wl_event_loop_add_signal(loop, SIGTERM, stop, server.display)
@@ -2058,6 +2073,7 @@ cleanup:
         wl_list_remove(&server.frame.link);
         wl_list_remove(&server.set_cursor.link);
         wl_list_remove(&server.set_selection.link);
+        wl_list_remove(&server.set_primary_selection.link);
     }
     if (backend) {
         wlr_backend_destroy(backend);
