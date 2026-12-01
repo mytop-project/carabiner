@@ -1479,7 +1479,7 @@ static struct output *window_output(struct server *server, double x, double y) {
         return output;
     }
     wl_list_for_each(output, &server->outputs, link) {
-        if (output->handle->enabled) {
+        if (output->handle->enabled && wlr_output_layout_get(server->layout, output->handle)) {
             return output;
         }
     }
@@ -1731,7 +1731,7 @@ static void update_window_area(struct window *window) {
     struct server *server = window->server;
     struct wlr_output *preferred = window->fullscreen ? window->handle->requested.fullscreen_output : NULL;
     struct output *output = output_for(server, preferred);
-    if (!output || !output->handle->enabled) {
+    if (!output || !output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)) {
         output = window->fullscreen ? window_output(server, node->x, node->y)
             : usable_window_output(server, node->x, node->y);
     }
