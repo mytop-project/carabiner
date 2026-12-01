@@ -435,6 +435,9 @@ static void acknowledge_lock(struct server *server) {
 static void output_frame(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, frame);
+    if (!output->handle->enabled) {
+        return;
+    }
     update_idle_inhibition(output->server);
     struct wlr_scene_output *view = wlr_scene_get_scene_output(output->server->scene, output->handle);
     const bool track = view && output->server->locked && !output->lock_frame_presented
