@@ -2060,13 +2060,20 @@ static void layer_map(struct wl_listener *listener, void *data) {
     }
 }
 
+static void release_layer_focus(struct layer *layer) {
+    struct server *server = layer->server;
+    if (server->focused_layer != layer) return;
+    server->focused_layer = NULL;
+    if (server->locked) return;
+    wlr_seat_keyboard_end_grab(server->seat);
+    restore_focus(server);
+}
+
 static void layer_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct layer *layer = wl_container_of(listener, layer, unmap);
     arrange_layers(layer->server);
-    if (layer->server->focused_layer == layer) {
-        restore_focus(layer->server);
-    }
+    release_layer_focus(layer);
 }
 
 static void layer_commit(struct wl_listener *listener, void *data) {
@@ -2088,7 +2095,7 @@ static void layer_commit(struct wl_listener *listener, void *data) {
         focus_layer(server, exclusive);
     } else if (server->focused_layer == layer && handle->current.keyboard_interactive
             != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
-        restore_focus(server);
+        release_layer_focus(layer);
     }
 }
 
@@ -2101,9 +2108,7 @@ static void layer_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&layer->commit.link);
     wl_list_remove(&layer->new_popup.link);
     wl_list_remove(&layer->destroy.link);
-    if (layer->server->focused_layer == layer) {
-        restore_focus(layer->server);
-    }
+    release_layer_focus(layer);
     arrange_layers(layer->server);
     free(layer);
 }
