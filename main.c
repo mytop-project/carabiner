@@ -118,7 +118,7 @@ struct server {
     struct wl_list children;
     const char *display_socket, *locker, *terminal, *launcher;
     const char *panel, *panel_config, *panel_style;
-    const char *notifications, *activation_environment;
+    const char *notifications, *activation_environment, *open_home;
     pid_t locker_pid, panel_pid, notifications_pid;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
@@ -903,7 +903,7 @@ static void new_lock(struct wl_listener *listener, void *data) {
 static bool attach_lock_client(struct server *server, int fd);
 static bool attach_panel_client(struct server *server, int fd);
 
-enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, ACTIVATION_ENVIRONMENT_CHILD };
+enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD };
 
 static void start_child(struct server *server, const char *path, enum child_kind kind) {
     if (kind == PANEL_CHILD && (server->panel_pid || server->panel_client)) {
@@ -947,6 +947,8 @@ static void start_child(struct server *server, const char *path, enum child_kind
         command[2] = "WAYLAND_DISPLAY";
         command[3] = "XDG_CURRENT_DESKTOP";
         command[4] = "XDG_SESSION_TYPE";
+    } else if (kind == OPEN_HOME_CHILD) {
+        command[1] = getenv("HOME");
     }
     int error = spawn_session_client(&child->pid, command, server->display_socket,
         connection[0], connection[1]);
@@ -1830,6 +1832,12 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const uint32_t shortcut_modifiers =
         WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL;
     modifiers &= shortcut_modifiers;
+    if (shortcut == EXIT_KEY && modifiers == WLR_MODIFIER_LOGO
+            && server->open_home && !server->locked && !server->focused_layer) {
+        device->swallowed_shortcuts |= shortcut;
+        start_child(server, server->open_home, OPEN_HOME_CHILD);
+        return true;
+    }
     if (shortcut == PANEL_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
             && server->panel && !server->locked && !server->focused_layer) {
         device->swallowed_shortcuts |= shortcut;
@@ -2359,6 +2367,12 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->notifications = value;
         } else if (strcmp(name, "--activation-environment") == 0 && !server->activation_environment) {
             server->activation_environment = value;
+        } else if (strcmp(name, "--open-home") == 0 && !server->open_home) {
+            const char *home = getenv("HOME");
+            if (!home || home[0] != '/') {
+                return false;
+            }
+            server->open_home = value;
         } else {
             return false;
         }
@@ -2375,7 +2389,7 @@ int main(int argc, char *argv[]) {
     if (!parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--panel PATH --panel-config PATH [--panel-style PATH]] "
-            "[--notifications PATH] [--activation-environment PATH] [--idle-lock SECONDS]\n");
+            "[--notifications PATH] [--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH]\n");
         return EXIT_FAILURE;
     }
     wlr_log_init(WLR_INFO, NULL);
