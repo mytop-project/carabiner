@@ -3102,6 +3102,7 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
     if (argc % 2 != 1) {
         return false;
     }
+    bool idle_lock_seen = false;
     for (int i = 1; i < argc; i += 2) {
         const char *name = argv[i];
         const char *value = argv[i + 1];
@@ -3123,14 +3124,17 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             errno = 0;
             float scale = strtof(value, &end);
             if (errno || end == value || *end || !(scale >= 1.0f && scale <= 4.0f)) {
+                fprintf(stderr, "--output-scale expects a number from 1 to 4\n");
                 return false;
             }
             server->output_scale = scale;
-        } else if (strcmp(name, "--idle-lock") == 0 && !server->idle_lock_delay_ms) {
+        } else if (strcmp(name, "--idle-lock") == 0 && !idle_lock_seen) {
+            idle_lock_seen = true;
             char *end;
             errno = 0;
             long seconds = strtol(value, &end, 10);
             if (errno || end == value || *end != '\0' || seconds < 0 || seconds > INT_MAX / 1000) {
+                fprintf(stderr, "--idle-lock expects a whole number of seconds from 0 to %d\n", INT_MAX / 1000);
                 return false;
             }
             server->idle_lock_delay_ms = (int)seconds * 1000;
