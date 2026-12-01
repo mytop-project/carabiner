@@ -2152,15 +2152,8 @@ static void layer_destroy(struct wl_listener *listener, void *data) {
 static void new_layer(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_layer);
     struct wlr_layer_surface_v1 *handle = data;
-    struct output *output = output_for(server, handle->output);
-    if (!handle->output) {
-        struct wlr_output *pointed = wlr_output_layout_output_at(server->layout,
-            server->cursor->x, server->cursor->y);
-        output = output_for(server, pointed);
-        if (!output && !wl_list_empty(&server->outputs)) {
-            output = wl_container_of(server->outputs.next, output, link);
-        }
-    }
+    struct output *output = handle->output ? output_for(server, handle->output)
+        : window_output(server, server->cursor->x, server->cursor->y);
     if (!output) {
         wlr_layer_surface_v1_destroy(handle);
         return;
