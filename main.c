@@ -1525,6 +1525,16 @@ static void recover_floating_window(struct window *window) {
     }
     struct output *target = window_output(server, server->cursor->x, server->cursor->y);
     if (!target || target->usable.width <= 0 || target->usable.height <= 0) {
+        target = NULL;
+        struct output *candidate;
+        wl_list_for_each(candidate, &server->outputs, link) {
+            if (candidate->handle->enabled && candidate->usable.width > 0 && candidate->usable.height > 0) {
+                target = candidate;
+                break;
+            }
+        }
+    }
+    if (!target) {
         return;
     }
     if (server->grabbed_window == window) {
