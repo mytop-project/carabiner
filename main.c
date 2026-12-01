@@ -1223,6 +1223,7 @@ static void recover_panel(struct server *server) {
 static int reap_children(int signal, void *data) {
     (void)signal;
     struct server *server = data;
+    bool panel_exited = false;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
         int child_status;
@@ -1243,6 +1244,7 @@ static int reap_children(int signal, void *data) {
                 wlr_log(WLR_ERROR, "Locker exited while locked; press Super+Escape to retry");
             }
         } else if (server->panel_pid == child->pid) {
+            panel_exited = true;
             server->panel_pid = 0;
             if (server->panel_client) {
                 wl_client_destroy(server->panel_client);
@@ -1250,10 +1252,6 @@ static int reap_children(int signal, void *data) {
             const bool failed = exited == child->pid &&
                 (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0);
             server->panel_recovery_pending = failed && !server->panel_recovery_attempted;
-            recover_panel(server);
-            if (!server->panel_pid && !server->panel_recovery_pending) {
-                wlr_log(WLR_INFO, "Panel exited; press Super+Shift+P to relaunch it");
-            }
         } else if (server->notifications_pid == child->pid) {
             server->notifications_pid = 0;
         } else if (server->capture_pid == child->pid) {
@@ -1289,6 +1287,12 @@ static int reap_children(int signal, void *data) {
         }
         wl_list_remove(&child->link);
         free(child);
+    }
+    // A panel and its desktop session can exit in the same signal batch.
+    recover_panel(server);
+    if (panel_exited && !server->panel_pid && !server->panel_recovery_pending &&
+            (!server->desktop_session || server->desktop_session_pid)) {
+        wlr_log(WLR_INFO, "Panel exited; press Super+Shift+P to relaunch it");
     }
     return 0;
 }
@@ -3379,17 +3383,17 @@ int main(int argc, char *argv[]) {
     if (server.activation_environment) {
         start_child(&server, server.activation_environment, ACTIVATION_ENVIRONMENT_CHILD);
     }
-    if (server.panel) {
-        start_child(&server, server.panel, PANEL_CHILD);
-    }
-    if (server.notifications) {
-        start_child(&server, server.notifications, NOTIFICATIONS_CHILD);
-    }
     if (server.desktop_session) {
         start_child(&server, server.desktop_session, DESKTOP_SESSION_CHILD);
         if (!server.desktop_session_pid) {
             goto cleanup;
         }
+    }
+    if (server.panel) {
+        start_child(&server, server.panel, PANEL_CHILD);
+    }
+    if (server.notifications) {
+        start_child(&server, server.notifications, NOTIFICATIONS_CHILD);
     }
     wl_display_run(server.display);
     status = server.desktop_session_status;
