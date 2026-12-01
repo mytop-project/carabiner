@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <linux/input-event-codes.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -32,6 +33,7 @@
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
@@ -109,6 +111,8 @@ struct server {
     int idle_lock_delay_ms;
     struct wlr_seat *seat;
     struct wl_list devices;
+    struct wl_list touch_contacts;
+    uint32_t next_touch_id;
     struct wl_list mapped_windows;
     struct window *front_fullscreen;
     struct window *grabbed_window;
@@ -168,6 +172,16 @@ struct device {
     struct wl_list link;
     uint32_t swallowed_shortcuts;
     struct wl_listener key, modifiers, destroy;
+    struct wl_listener touch_down, touch_up, touch_motion, touch_cancel, touch_frame;
+};
+
+struct touch_contact {
+    struct device *device;
+    struct wlr_scene_node *node;
+    struct wl_list link;
+    struct wl_listener node_destroy, surface_unmap;
+    int32_t device_id, seat_id;
+    double clip_x, clip_y;
 };
 
 struct child_process {
@@ -321,9 +335,12 @@ static void arrange_lock_surfaces(struct server *server) {
     }
 }
 
+static void cancel_touches(struct server *server);
+
 static void layout_changed(struct wl_listener *listener, void *data) {
     (void)data;
     struct server *server = wl_container_of(listener, server, layout_change);
+    cancel_touches(server);
     arrange_layers(server);
     recover_floating_windows(server);
     sync_taskbar_windows(server);
@@ -416,6 +433,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
+    cancel_touches(output->server);
     wl_list_remove(&output->link);
     struct layer *layer, *next;
     wl_list_for_each_safe(layer, next, &output->server->layer_surfaces, link) {
@@ -702,6 +720,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
     if (move_window && !current) {
         return;
     }
+    cancel_touches(server);
     if (current) {
         set_window_activated(current, false);
         if (move_window) {
@@ -822,6 +841,7 @@ static void note_input_activity(struct server *server) {
 }
 
 static void set_locked(struct server *server, bool locked) {
+    cancel_touches(server);
     server->locked = locked;
     if (locked) {
         revoke_activation_tokens(server);
@@ -1834,6 +1854,8 @@ static void update_seat_devices(struct server *server) {
     wl_list_for_each(device, &server->devices, link) {
         if (device->handle->type == WLR_INPUT_DEVICE_POINTER) {
             capabilities |= WL_SEAT_CAPABILITY_POINTER;
+        } else if (device->handle->type == WLR_INPUT_DEVICE_TOUCH) {
+            capabilities |= WL_SEAT_CAPABILITY_TOUCH;
         } else {
             capabilities |= WL_SEAT_CAPABILITY_KEYBOARD;
             if (!keyboard) {
@@ -1981,12 +2003,17 @@ static void keyboard_modifiers(struct wl_listener *listener, void *data) {
     wlr_seat_keyboard_notify_modifiers(device->server->seat, &keyboard->modifiers);
 }
 
+static void attach_touch_device(struct device *device);
+static void detach_touch_device(struct device *device);
+
 static void device_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct device *device = wl_container_of(listener, device, destroy);
     if (device->handle->type == WLR_INPUT_DEVICE_KEYBOARD) {
         wl_list_remove(&device->key.link);
         wl_list_remove(&device->modifiers.link);
+    } else if (device->handle->type == WLR_INPUT_DEVICE_TOUCH) {
+        detach_touch_device(device);
     } else {
         finish_window_grab(device->server);
     }
@@ -1999,7 +2026,8 @@ static void device_destroy(struct wl_listener *listener, void *data) {
 static void new_input(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_input);
     struct wlr_input_device *handle = data;
-    if (handle->type != WLR_INPUT_DEVICE_KEYBOARD && handle->type != WLR_INPUT_DEVICE_POINTER) {
+    if (handle->type != WLR_INPUT_DEVICE_KEYBOARD && handle->type != WLR_INPUT_DEVICE_POINTER
+            && handle->type != WLR_INPUT_DEVICE_TOUCH) {
         return;
     }
     struct device *device = calloc(1, sizeof(*device));
@@ -2010,6 +2038,8 @@ static void new_input(struct wl_listener *listener, void *data) {
     device->handle = handle;
     if (handle->type == WLR_INPUT_DEVICE_POINTER) {
         wlr_cursor_attach_input_device(server->cursor, handle);
+    } else if (handle->type == WLR_INPUT_DEVICE_TOUCH) {
+        attach_touch_device(device);
     } else {
         struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(handle);
         struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -2032,15 +2062,14 @@ static void new_input(struct wl_listener *listener, void *data) {
     update_seat_devices(server);
 }
 
-static struct focus_target *pointer_target(struct server *server, struct wlr_surface **surface,
-        double *sx, double *sy) {
+static struct focus_target *surface_target(struct server *server, double lx, double ly,
+        struct wlr_surface **surface, struct wlr_scene_node **hit_node, double *sx, double *sy) {
     // The drag preview is display-only. Hit-test the regular layers beneath it.
     struct wlr_scene_node *node = NULL;
     int top = server->locked ? LOCK : OVERLAY;
     int bottom = server->locked ? LOCK : BACKGROUND;
     for (int layer = top; layer >= bottom && !node; layer--) {
-        node = wlr_scene_node_at(&server->layers[layer]->node,
-            server->cursor->x, server->cursor->y, sx, sy);
+        node = wlr_scene_node_at(&server->layers[layer]->node, lx, ly, sx, sy);
     }
     if (!node || node->type != WLR_SCENE_NODE_BUFFER) {
         return NULL;
@@ -2050,11 +2079,236 @@ static struct focus_target *pointer_target(struct server *server, struct wlr_sur
         return NULL;
     }
     *surface = hit->surface;
+    if (hit_node) {
+        *hit_node = node;
+    }
     struct wlr_scene_tree *tree = node->parent;
     while (tree && !tree->node.data) {
         tree = tree->node.parent;
     }
     return tree ? tree->node.data : NULL;
+}
+
+static struct focus_target *pointer_target(struct server *server, struct wlr_surface **surface,
+        double *sx, double *sy) {
+    return surface_target(server, server->cursor->x, server->cursor->y, surface, NULL, sx, sy);
+}
+
+static struct touch_contact *find_touch(struct device *device, int32_t device_id) {
+    struct touch_contact *contact;
+    wl_list_for_each(contact, &device->server->touch_contacts, link) {
+        if (contact->device == device && contact->device_id == device_id) {
+            return contact;
+        }
+    }
+    return NULL;
+}
+
+static void forget_touch(struct touch_contact *contact) {
+    wl_list_remove(&contact->node_destroy.link);
+    wl_list_remove(&contact->surface_unmap.link);
+    wl_list_remove(&contact->link);
+    free(contact);
+}
+
+static void cancel_touch(struct touch_contact *contact) {
+    struct server *server = contact->device->server;
+    struct wlr_touch_point *point = wlr_seat_touch_get_point(server->seat, contact->seat_id);
+    struct wlr_seat_client *client = point ? point->client : NULL;
+    forget_touch(contact);
+    if (client) {
+        // Wayland cancellation ends every contact for this client, including on other devices.
+        wlr_seat_touch_notify_cancel(server->seat, client);
+    }
+    struct touch_contact *current, *next;
+    wl_list_for_each_safe(current, next, &server->touch_contacts, link) {
+        if (!wlr_seat_touch_get_point(server->seat, current->seat_id)) {
+            forget_touch(current);
+        }
+    }
+}
+
+static void cancel_touches(struct server *server) {
+    while (!wl_list_empty(&server->touch_contacts)) {
+        struct touch_contact *contact = wl_container_of(server->touch_contacts.next, contact, link);
+        cancel_touch(contact);
+    }
+    if (server->seat) {
+        wlr_seat_touch_end_grab(server->seat);
+    }
+}
+
+static void touch_node_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct touch_contact *contact = wl_container_of(listener, contact, node_destroy);
+    cancel_touch(contact);
+}
+
+static void touch_surface_unmapped(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct touch_contact *contact = wl_container_of(listener, contact, surface_unmap);
+    cancel_touch(contact);
+}
+
+static bool touch_layout_coordinates(struct device *device, double x, double y,
+        double *lx, double *ly) {
+    if (!isfinite(x) || !isfinite(y)) {
+        return false;
+    }
+    wlr_cursor_absolute_to_layout_coords(device->server->cursor, device->handle, x, y, lx, ly);
+    return isfinite(*lx) && isfinite(*ly);
+}
+
+static void touch_down(struct wl_listener *listener, void *data) {
+    struct device *device = wl_container_of(listener, device, touch_down);
+    const struct wlr_touch_down_event *event = data;
+    struct server *server = device->server;
+    note_input_activity(server);
+    if (find_touch(device, event->touch_id)) {
+        return;
+    }
+    double lx, ly;
+    if (!touch_layout_coordinates(device, event->x, event->y, &lx, &ly)) {
+        return;
+    }
+    struct wlr_surface *surface = NULL;
+    struct wlr_scene_node *node = NULL;
+    double sx, sy;
+    struct focus_target *target = surface_target(server, lx, ly, &surface, &node, &sx, &sy);
+    int node_x, node_y;
+    if (!surface || !node || !wlr_scene_node_coords(node, &node_x, &node_y)) {
+        return;
+    }
+    struct wlr_seat_client *client = wlr_seat_client_for_wl_client(server->seat,
+        wl_resource_get_client(surface->resource));
+    if (!client || wl_list_empty(&client->touches)) {
+        return;
+    }
+    struct touch_contact *contact = calloc(1, sizeof(*contact));
+    if (!contact) {
+        return;
+    }
+    int32_t seat_id;
+    do {
+        seat_id = server->next_touch_id++ & INT32_MAX;
+    } while (wlr_seat_touch_get_point(server->seat, seat_id));
+    if (!wlr_seat_touch_notify_down(server->seat, surface, event->time_msec, seat_id, sx, sy)) {
+        free(contact);
+        return;
+    }
+    contact->device = device;
+    contact->device_id = event->touch_id;
+    contact->seat_id = seat_id;
+    contact->node = node;
+    // Hit testing includes a scene-surface clip offset that raw node coordinates omit.
+    contact->clip_x = sx - (lx - node_x);
+    contact->clip_y = sy - (ly - node_y);
+    wl_list_insert(&server->touch_contacts, &contact->link);
+    listen(&node->events.destroy, &contact->node_destroy, touch_node_destroyed);
+    listen(&surface->events.unmap, &contact->surface_unmap, touch_surface_unmapped);
+
+    if (server->locked) {
+        focus_lock_surface(server, wlr_surface_get_root_surface(surface));
+    } else if (target && target->window) {
+        focus_window(server, target->window);
+    } else if (target && target->layer && !exclusive_layer(server)
+            && target->layer->handle->current.keyboard_interactive
+                == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
+        focus_layer(server, target->layer);
+    }
+}
+
+static void touch_up(struct wl_listener *listener, void *data) {
+    struct device *device = wl_container_of(listener, device, touch_up);
+    const struct wlr_touch_up_event *event = data;
+    note_input_activity(device->server);
+    struct touch_contact *contact = find_touch(device, event->touch_id);
+    if (contact) {
+        int x, y;
+        if (!wlr_scene_node_coords(contact->node, &x, &y)) {
+            cancel_touch(contact);
+        } else {
+            if (wlr_seat_touch_get_point(device->server->seat, contact->seat_id)) {
+                wlr_seat_touch_notify_up(device->server->seat, event->time_msec, contact->seat_id);
+            }
+            forget_touch(contact);
+        }
+    }
+}
+
+static void touch_motion(struct wl_listener *listener, void *data) {
+    struct device *device = wl_container_of(listener, device, touch_motion);
+    const struct wlr_touch_motion_event *event = data;
+    note_input_activity(device->server);
+    struct touch_contact *contact = find_touch(device, event->touch_id);
+    if (!contact) {
+        return;
+    }
+    if (!wlr_seat_touch_get_point(device->server->seat, contact->seat_id)) {
+        forget_touch(contact);
+        return;
+    }
+    int node_x, node_y;
+    double lx, ly;
+    if (!wlr_scene_node_coords(contact->node, &node_x, &node_y)
+            || !touch_layout_coordinates(device, event->x, event->y, &lx, &ly)) {
+        cancel_touch(contact);
+        return;
+    }
+    wlr_seat_touch_notify_motion(device->server->seat, event->time_msec, contact->seat_id,
+        lx - node_x + contact->clip_x, ly - node_y + contact->clip_y);
+}
+
+static void cancel_device_touches(struct device *device) {
+    struct touch_contact *contact;
+    // Cancelling a client may also remove contacts from other devices, so rescan.
+    for (;;) {
+        struct touch_contact *owned = NULL;
+        wl_list_for_each(contact, &device->server->touch_contacts, link) {
+            if (contact->device == device) {
+                owned = contact;
+                break;
+            }
+        }
+        if (!owned) {
+            return;
+        }
+        cancel_touch(owned);
+    }
+}
+
+static void touch_cancel(struct wl_listener *listener, void *data) {
+    struct device *device = wl_container_of(listener, device, touch_cancel);
+    const struct wlr_touch_cancel_event *event = data;
+    struct touch_contact *contact = find_touch(device, event->touch_id);
+    if (contact) {
+        cancel_touch(contact);
+    }
+}
+
+static void touch_frame(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct device *device = wl_container_of(listener, device, touch_frame);
+    wlr_seat_touch_notify_frame(device->server->seat);
+}
+
+static void attach_touch_device(struct device *device) {
+    struct wlr_touch *touch = wlr_touch_from_input_device(device->handle);
+    wlr_cursor_attach_input_device(device->server->cursor, device->handle);
+    listen(&touch->events.down, &device->touch_down, touch_down);
+    listen(&touch->events.up, &device->touch_up, touch_up);
+    listen(&touch->events.motion, &device->touch_motion, touch_motion);
+    listen(&touch->events.cancel, &device->touch_cancel, touch_cancel);
+    listen(&touch->events.frame, &device->touch_frame, touch_frame);
+}
+
+static void detach_touch_device(struct device *device) {
+    cancel_device_touches(device);
+    wl_list_remove(&device->touch_down.link);
+    wl_list_remove(&device->touch_up.link);
+    wl_list_remove(&device->touch_motion.link);
+    wl_list_remove(&device->touch_cancel.link);
+    wl_list_remove(&device->touch_frame.link);
 }
 
 static int clamp_window_size(double size, int minimum, int maximum) {
@@ -2464,6 +2718,7 @@ int main(int argc, char *argv[]) {
     int status = EXIT_FAILURE;
     bool listening = false;
     wl_list_init(&server.devices);
+    wl_list_init(&server.touch_contacts);
     wl_list_init(&server.mapped_windows);
     wl_list_init(&server.outputs);
     wl_list_init(&server.layer_surfaces);
@@ -2621,6 +2876,7 @@ cleanup:
     if (server.desktop_session_pid) {
         kill(server.desktop_session_pid, SIGTERM);
     }
+    cancel_touches(&server);
     wl_display_destroy_clients(server.display);
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server.children, link) {
