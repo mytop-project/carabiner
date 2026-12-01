@@ -240,6 +240,7 @@ struct layer {
 };
 
 struct popup {
+    struct server *server;
     struct wlr_xdg_popup *handle;
     struct wl_listener commit, destroy;
 };
@@ -2161,6 +2162,23 @@ static void popup_commit(struct wl_listener *listener, void *data) {
     (void)data;
     struct popup *popup = wl_container_of(listener, popup, commit);
     if (popup->handle->base->initial_commit) {
+        struct server *server = popup->server;
+        struct wlr_surface *root = popup_root_surface(popup->handle->parent);
+        struct wlr_xdg_surface *xdg = root ? wlr_xdg_surface_try_from_wlr_surface(root) : NULL;
+        if (xdg && xdg->role == WLR_XDG_SURFACE_ROLE_TOPLEVEL && xdg->data) {
+            struct wlr_scene_tree *tree = xdg->data;
+            int x, y;
+            if (wlr_scene_node_coords(&tree->node, &x, &y)) {
+                struct output *output = window_output(server, x, y);
+                if (output) {
+                    struct wlr_box box;
+                    wlr_output_layout_get_box(server->layout, output->handle, &box);
+                    box.x = layout_coordinate((double)box.x - x + xdg->geometry.x);
+                    box.y = layout_coordinate((double)box.y - y + xdg->geometry.y);
+                    wlr_xdg_popup_unconstrain_from_box(popup->handle, &box);
+                }
+            }
+        }
         wlr_xdg_surface_schedule_configure(popup->handle->base);
     }
 }
@@ -2174,7 +2192,7 @@ static void popup_destroy(struct wl_listener *listener, void *data) {
     free(popup);
 }
 
-static void attach_popup(struct wlr_xdg_popup *handle, struct wlr_scene_tree *parent) {
+static void attach_popup(struct server *server, struct wlr_xdg_popup *handle, struct wlr_scene_tree *parent) {
     struct popup *popup = calloc(1, sizeof(*popup));
     if (!popup) {
         wl_resource_post_no_memory(handle->resource);
@@ -2186,13 +2204,14 @@ static void attach_popup(struct wlr_xdg_popup *handle, struct wlr_scene_tree *pa
         free(popup);
         return;
     }
+    popup->server = server;
     popup->handle = handle;
     listen(&handle->base->surface->events.commit, &popup->commit, popup_commit);
     listen(&handle->events.destroy, &popup->destroy, popup_destroy);
 }
 
 static void new_popup(struct wl_listener *listener, void *data) {
-    (void)listener;
+    struct server *server = wl_container_of(listener, server, new_popup);
     struct wlr_xdg_popup *handle = data;
     // Layer-shell clients create the popup with no xdg parent and attach it in get_popup.
     if (!handle->parent) {
@@ -2204,12 +2223,12 @@ static void new_popup(struct wl_listener *listener, void *data) {
             XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT, "Popup requires an xdg-shell parent");
         return;
     }
-    attach_popup(handle, parent->data);
+    attach_popup(server, handle, parent->data);
 }
 
 static void layer_popup(struct wl_listener *listener, void *data) {
     struct layer *layer = wl_container_of(listener, layer, new_popup);
-    attach_popup(data, layer->scene->tree);
+    attach_popup(layer->server, data, layer->scene->tree);
 }
 
 static void layer_map(struct wl_listener *listener, void *data) {
