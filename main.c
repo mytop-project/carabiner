@@ -20,6 +20,7 @@
 #include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output.h>
@@ -93,6 +94,7 @@ struct server {
     struct wlr_scene_tree *layers[SCENE_LAYER_COUNT];
     struct wlr_cursor *cursor;
     struct wlr_xcursor_manager *cursor_theme;
+    struct wlr_idle_notifier_v1 *idle_notifier;
     struct wlr_seat *seat;
     struct wl_list devices;
     struct wl_list mapped_windows;
@@ -1783,6 +1785,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
 
 static void keyboard_key(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, key);
+    wlr_idle_notifier_v1_notify_activity(device->server->idle_notifier, device->server->seat);
     struct wlr_keyboard_key_event *event = data;
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
     if (keyboard_shortcut(device, keyboard, event)) {
@@ -1945,6 +1948,7 @@ static void pointer_motion(struct server *server, uint32_t time) {
 
 static void cursor_motion(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, motion);
+    wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
     struct wlr_pointer_motion_event *event = data;
     wlr_cursor_move(server->cursor, &event->pointer->base, event->delta_x, event->delta_y);
     pointer_motion(server, event->time_msec);
@@ -1952,6 +1956,7 @@ static void cursor_motion(struct wl_listener *listener, void *data) {
 
 static void cursor_absolute_motion(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, absolute_motion);
+    wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
     struct wlr_pointer_motion_absolute_event *event = data;
     wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
     pointer_motion(server, event->time_msec);
@@ -1959,6 +1964,7 @@ static void cursor_absolute_motion(struct wl_listener *listener, void *data) {
 
 static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
+    wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
     struct wlr_pointer_button_event *event = data;
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED &&
             !wlr_seat_pointer_has_grab(server->seat)) {
@@ -1990,6 +1996,7 @@ static void cursor_button(struct wl_listener *listener, void *data) {
 
 static void cursor_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, axis);
+    wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
     struct wlr_pointer_axis_event *event = data;
     wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
         event->delta, event->delta_discrete, event->source, event->relative_direction);
@@ -2248,7 +2255,8 @@ int main(int argc, char *argv[]) {
     server.cursor = wlr_cursor_create();
     server.cursor_theme = wlr_xcursor_manager_create(NULL, 24);
     server.seat = wlr_seat_create(server.display, "seat0");
-    if (!server.scene_layout || !server.cursor || !server.cursor_theme || !server.seat) {
+    server.idle_notifier = wlr_idle_notifier_v1_create(server.display);
+    if (!server.scene_layout || !server.cursor || !server.cursor_theme || !server.seat || !server.idle_notifier) {
         goto cleanup;
     }
     wlr_cursor_attach_output_layout(server.cursor, server.layout);
