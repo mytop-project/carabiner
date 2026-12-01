@@ -352,7 +352,8 @@ static void arrange_layers(struct server *server) {
                             || (int)layer_of(layer) != z) {
                         continue;
                     }
-                    bool reserves_space = layer->handle->current.exclusive_zone > 0;
+                    bool mapped = layer->handle->surface->mapped;
+                    bool reserves_space = mapped && layer->handle->current.exclusive_zone > 0;
                     if (reserves_space == (pass == 0)) {
                         wlr_scene_node_set_enabled(&layer->scene->tree->node, output->handle->enabled);
                         if (!output->handle->enabled) {
@@ -363,7 +364,11 @@ static void arrange_layers(struct server *server) {
                             }
                             continue;
                         }
-                        wlr_scene_layer_surface_v1_configure(layer->scene, &full, &output->usable);
+                        // Unmapped layers still need an initial configure, but
+                        // their exclusive zones only take effect when visible.
+                        struct wlr_box usable = output->usable;
+                        wlr_scene_layer_surface_v1_configure(layer->scene, &full,
+                            mapped ? &output->usable : &usable);
                     }
                 }
             }
