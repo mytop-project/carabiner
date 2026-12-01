@@ -1,7 +1,12 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
@@ -17,6 +22,7 @@
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_shell.h>
@@ -33,7 +39,7 @@ struct focus_target {
 };
 
 enum scene_layer {
-    BACKGROUND, BOTTOM, WINDOWS, TOP, OVERLAY, SCENE_LAYER_COUNT,
+    BACKGROUND, BOTTOM, WINDOWS, TOP, OVERLAY, LOCK, SCENE_LAYER_COUNT,
 };
 
 struct server {
@@ -51,9 +57,15 @@ struct server {
     struct wl_list mapped_windows;
     struct wl_list outputs;
     struct wl_list layer_surfaces;
+    struct wl_list lock_surfaces;
     struct layer *focused_layer;
+    struct wlr_session_lock_manager_v1 *lock_manager;
+    struct wl_client *lock_client;
+    struct wlr_session_lock_v1 *lock;
+    bool locked, lock_acknowledged, untracked_output;
     struct wl_listener new_output, new_input, new_toplevel, new_popup;
     struct wl_listener new_layer, layout_change;
+    struct wl_listener new_lock, lock_surface, lock_unlock, lock_destroy, lock_client_destroy;
     struct wl_listener motion, absolute_motion, button, axis, frame, set_cursor, set_selection;
 };
 
@@ -62,7 +74,9 @@ struct output {
     struct wlr_output *handle;
     struct wlr_box usable;
     struct wl_list link;
-    struct wl_listener frame, request_state, destroy;
+    uint32_t lock_frame_seq;
+    bool lock_frame_pending, lock_frame_presented, deferred_enable;
+    struct wl_listener frame, present, request_state, destroy;
 };
 
 struct device {
@@ -94,6 +108,15 @@ struct layer {
 struct popup {
     struct wlr_xdg_popup *handle;
     struct wl_listener commit, destroy;
+};
+
+struct lock_surface {
+    struct server *server;
+    struct wlr_session_lock_surface_v1 *handle;
+    struct wlr_scene_tree *tree;
+    uint32_t width, height;
+    struct wl_list link;
+    struct wl_listener map, unmap, destroy;
 };
 
 static void listen(struct wl_signal *signal, struct wl_listener *listener,
@@ -146,29 +169,110 @@ static void arrange_layers(struct server *server) {
     }
 }
 
+static void arrange_lock_surfaces(struct server *server) {
+    struct lock_surface *surface;
+    wl_list_for_each(surface, &server->lock_surfaces, link) {
+        struct output *output = output_for(server, surface->handle->output);
+        if (!output || !output->handle->enabled) {
+            wlr_scene_node_set_enabled(&surface->tree->node, false);
+            continue;
+        }
+        struct wlr_box bounds;
+        wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+        if (bounds.width <= 0 || bounds.height <= 0) {
+            wlr_scene_node_set_enabled(&surface->tree->node, false);
+            continue;
+        }
+        wlr_scene_node_set_position(&surface->tree->node, bounds.x, bounds.y);
+        const struct wlr_box clip = {.width = bounds.width, .height = bounds.height};
+        wlr_scene_subsurface_tree_set_clip(&surface->tree->node, &clip);
+        wlr_scene_node_set_enabled(&surface->tree->node, true);
+        if (surface->width != (uint32_t)bounds.width || surface->height != (uint32_t)bounds.height) {
+            surface->width = bounds.width;
+            surface->height = bounds.height;
+            wlr_session_lock_surface_v1_configure(surface->handle, surface->width, surface->height);
+        }
+    }
+}
+
 static void layout_changed(struct wl_listener *listener, void *data) {
     (void)data;
     struct server *server = wl_container_of(listener, server, layout_change);
     arrange_layers(server);
+    arrange_lock_surfaces(server);
+}
+
+static void acknowledge_lock(struct server *server) {
+    if (!server->lock || server->lock_acknowledged || server->untracked_output) {
+        return;
+    }
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->handle->enabled && !output->lock_frame_presented) {
+            return;
+        }
+    }
+    server->lock_acknowledged = true;
+    wlr_session_lock_v1_send_locked(server->lock);
 }
 
 static void output_frame(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, frame);
     struct wlr_scene_output *view = wlr_scene_get_scene_output(output->server->scene, output->handle);
+    const bool track = view && output->server->locked && !output->lock_frame_presented
+        && !output->lock_frame_pending && wlr_scene_output_needs_frame(view);
+    if (track) {
+        output->lock_frame_pending = true;
+        output->lock_frame_seq = output->handle->commit_seq + 1;
+    }
     if (view && wlr_scene_output_commit(view, NULL)) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         wlr_scene_output_send_frame_done(view, &now);
+    } else if (track) {
+        output->lock_frame_pending = false;
+        wlr_output_schedule_frame(output->handle);
+    }
+}
+
+static void output_present(struct wl_listener *listener, void *data) {
+    struct output *output = wl_container_of(listener, output, present);
+    const struct wlr_output_event_present *event = data;
+    if (!output->server->locked || !output->lock_frame_pending
+            || event->commit_seq != output->lock_frame_seq) {
+        return;
+    }
+    output->lock_frame_pending = false;
+    if (event->presented) {
+        output->lock_frame_presented = true;
+        acknowledge_lock(output->server);
+    } else {
+        wlr_output_schedule_frame(output->handle);
     }
 }
 
 static void output_request_state(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, request_state);
     const struct wlr_output_event_request_state *event = data;
+    if (output->server->locked && (output->deferred_enable
+            || ((event->state->committed & WLR_OUTPUT_STATE_ENABLED)
+                && event->state->enabled != output->handle->enabled))) {
+        output->deferred_enable |= event->state->enabled;
+        return;
+    }
     if (!wlr_output_commit_state(output->handle, event->state)) {
         wlr_log(WLR_ERROR, "Could not apply requested state for %s", output->handle->name);
+        return;
     }
+    if (!output->handle->enabled) {
+        output->lock_frame_pending = false;
+        output->lock_frame_presented = false;
+    } else if (output->server->locked && !output->lock_frame_presented) {
+        wlr_output_schedule_frame(output->handle);
+    }
+    arrange_lock_surfaces(output->server);
+    acknowledge_lock(output->server);
 }
 
 static void output_destroy(struct wl_listener *listener, void *data) {
@@ -182,8 +286,10 @@ static void output_destroy(struct wl_listener *listener, void *data) {
         }
     }
     wl_list_remove(&output->frame.link);
+    wl_list_remove(&output->present.link);
     wl_list_remove(&output->request_state.link);
     wl_list_remove(&output->destroy.link);
+    acknowledge_lock(output->server);
     free(output);
 }
 
@@ -192,20 +298,22 @@ static void new_output(struct wl_listener *listener, void *data) {
     struct wlr_output *handle = data;
     struct output *output = calloc(1, sizeof(*output));
     if (!output || !wlr_output_init_render(handle, server->allocator, server->renderer)) {
+        server->untracked_output |= handle->enabled;
         free(output);
         wlr_log(WLR_ERROR, "Could not initialize %s", handle->name);
         return;
     }
     struct wlr_output_state state;
     wlr_output_state_init(&state);
-    wlr_output_state_set_enabled(&state, true);
+    wlr_output_state_set_enabled(&state, !server->locked);
     struct wlr_output_mode *mode = wlr_output_preferred_mode(handle);
-    if (mode) {
+    if (mode && !server->locked) {
         wlr_output_state_set_mode(&state, mode);
     }
     bool enabled = wlr_output_commit_state(handle, &state);
     wlr_output_state_finish(&state);
     if (!enabled) {
+        server->untracked_output |= handle->enabled;
         free(output);
         wlr_log(WLR_ERROR, "Could not enable %s", handle->name);
         return;
@@ -217,6 +325,14 @@ static void new_output(struct wl_listener *listener, void *data) {
         if (view) {
             wlr_scene_output_destroy(view);
         }
+        // The output was enabled before the scene could attach. Withhold the lock
+        // acknowledgement unless it can be disabled again.
+        wlr_output_state_init(&state);
+        wlr_output_state_set_enabled(&state, false);
+        if (!wlr_output_commit_state(handle, &state)) {
+            server->untracked_output = true;
+        }
+        wlr_output_state_finish(&state);
         free(output);
         wlr_log(WLR_ERROR, "Could not attach %s to the scene", handle->name);
         return;
@@ -224,14 +340,23 @@ static void new_output(struct wl_listener *listener, void *data) {
     wlr_scene_output_layout_add_output(server->scene_layout, layout_output, view);
     output->server = server;
     output->handle = handle;
+    output->deferred_enable = server->locked;
     wl_list_insert(server->outputs.prev, &output->link);
     listen(&handle->events.frame, &output->frame, output_frame);
+    listen(&handle->events.present, &output->present, output_present);
     listen(&handle->events.request_state, &output->request_state, output_request_state);
     listen(&handle->events.destroy, &output->destroy, output_destroy);
     arrange_layers(server);
+    arrange_lock_surfaces(server);
+    if (server->locked) {
+        wlr_output_schedule_frame(handle);
+    }
 }
 
 static void keyboard_enter(struct server *server, struct wlr_surface *surface) {
+    if (server->locked && !wlr_session_lock_surface_v1_try_from_wlr_surface(surface)) {
+        return;
+    }
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
     if (keyboard) {
         wlr_seat_keyboard_notify_enter(server->seat, surface,
@@ -280,6 +405,9 @@ static void focus_window(struct server *server, struct window *window) {
 }
 
 static void restore_focus(struct server *server) {
+    if (server->locked) {
+        return;
+    }
     struct layer *exclusive = exclusive_layer(server);
     if (exclusive) {
         focus_layer(server, exclusive);
@@ -290,6 +418,163 @@ static void restore_focus(struct server *server) {
         server->focused_layer = NULL;
         wlr_seat_keyboard_notify_clear_focus(server->seat);
     }
+}
+
+static void focus_lock_surface(struct server *server, struct wlr_surface *preferred) {
+    struct lock_surface *surface;
+    struct wlr_surface *candidate = NULL;
+    wl_list_for_each(surface, &server->lock_surfaces, link) {
+        struct wlr_surface *handle = surface->handle->surface;
+        struct output *output = output_for(server, surface->handle->output);
+        if (handle->mapped && output && output->handle->enabled) {
+            if (handle == preferred) {
+                keyboard_enter(server, handle);
+                return;
+            }
+            if (!candidate) {
+                candidate = handle;
+            }
+        }
+    }
+    if (candidate) {
+        keyboard_enter(server, candidate);
+    } else {
+        wlr_seat_keyboard_notify_clear_focus(server->seat);
+    }
+}
+
+static void lock_surface_map(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct lock_surface *surface = wl_container_of(listener, surface, map);
+    focus_lock_surface(surface->server, surface->server->seat->keyboard_state.focused_surface);
+}
+
+static void lock_surface_unmap(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct lock_surface *surface = wl_container_of(listener, surface, unmap);
+    if (surface->server->locked) {
+        focus_lock_surface(surface->server, surface->server->seat->keyboard_state.focused_surface);
+    }
+}
+
+static void lock_surface_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct lock_surface *surface = wl_container_of(listener, surface, destroy);
+    wl_list_remove(&surface->map.link);
+    wl_list_remove(&surface->unmap.link);
+    wl_list_remove(&surface->destroy.link);
+    wl_list_remove(&surface->link);
+    wlr_scene_node_destroy(&surface->tree->node);
+    free(surface);
+}
+
+static void new_lock_surface(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, lock_surface);
+    struct wlr_session_lock_surface_v1 *handle = data;
+    struct lock_surface *surface = calloc(1, sizeof(*surface));
+    if (!surface) {
+        wl_resource_post_no_memory(handle->resource);
+        return;
+    }
+    surface->tree = wlr_scene_tree_create(server->layers[LOCK]);
+    if (!surface->tree) {
+        free(surface);
+        wl_resource_post_no_memory(handle->resource);
+        return;
+    }
+    if (!wlr_scene_subsurface_tree_create(surface->tree, handle->surface)) {
+        wlr_scene_node_destroy(&surface->tree->node);
+        free(surface);
+        wl_resource_post_no_memory(handle->resource);
+        return;
+    }
+    surface->server = server;
+    surface->handle = handle;
+    wl_list_insert(&server->lock_surfaces, &surface->link);
+    listen(&handle->surface->events.map, &surface->map, lock_surface_map);
+    listen(&handle->surface->events.unmap, &surface->unmap, lock_surface_unmap);
+    listen(&handle->events.destroy, &surface->destroy, lock_surface_destroy);
+    arrange_lock_surfaces(server);
+}
+
+static void set_locked(struct server *server, bool locked) {
+    server->locked = locked;
+    wlr_seat_pointer_end_grab(server->seat);
+    wlr_seat_keyboard_end_grab(server->seat);
+    wlr_seat_pointer_clear_focus(server->seat);
+    wlr_seat_keyboard_clear_focus(server->seat);
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+    for (size_t i = 0; i < LOCK; i++) {
+        wlr_scene_node_set_enabled(&server->layers[i]->node, !locked);
+    }
+    wlr_scene_node_set_enabled(&server->layers[LOCK]->node, locked);
+
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        output->lock_frame_pending = false;
+        output->lock_frame_presented = false;
+        if (!locked && output->deferred_enable) {
+            struct wlr_output_state state;
+            wlr_output_state_init(&state);
+            wlr_output_state_set_enabled(&state, true);
+            struct wlr_output_mode *mode = wlr_output_preferred_mode(output->handle);
+            if (mode) {
+                wlr_output_state_set_mode(&state, mode);
+            }
+            if (wlr_output_commit_state(output->handle, &state)) {
+                output->deferred_enable = false;
+            } else {
+                wlr_log(WLR_ERROR, "Could not enable %s after unlock", output->handle->name);
+            }
+            wlr_output_state_finish(&state);
+        }
+        if (output->handle->enabled) {
+            wlr_output_schedule_frame(output->handle);
+        }
+    }
+    if (locked) {
+        // Entering a different client would otherwise publish the old selection to it.
+        wlr_seat_set_selection(server->seat, NULL, wl_display_next_serial(server->display));
+    } else {
+        restore_focus(server);
+    }
+}
+
+static void lock_unlocked(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, lock_unlock);
+    set_locked(server, false);
+}
+
+static void lock_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, lock_destroy);
+    wl_list_remove(&server->lock_surface.link);
+    wl_list_remove(&server->lock_unlock.link);
+    wl_list_remove(&server->lock_destroy.link);
+    server->lock = NULL;
+    if (server->locked) {
+        wlr_seat_pointer_clear_focus(server->seat);
+        wlr_seat_keyboard_clear_focus(server->seat);
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+        wlr_log(WLR_ERROR, "Lock client ended without unlocking; the desktop remains hidden");
+    }
+}
+
+static void new_lock(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_lock);
+    struct wlr_session_lock_v1 *lock = data;
+    if (server->lock || wl_resource_get_client(lock->resource) != server->lock_client) {
+        wlr_session_lock_v1_destroy(lock);
+        return;
+    }
+    server->lock = lock;
+    server->lock_acknowledged = false;
+    listen(&lock->events.new_surface, &server->lock_surface, new_lock_surface);
+    listen(&lock->events.unlock, &server->lock_unlock, lock_unlocked);
+    listen(&lock->events.destroy, &server->lock_destroy, lock_destroyed);
+    set_locked(server, true);
+    acknowledge_lock(server);
 }
 
 static void window_map(struct wl_listener *listener, void *data) {
@@ -548,7 +833,9 @@ static void update_seat_devices(struct server *server) {
     wlr_seat_set_keyboard(server->seat, keyboard);
     wlr_seat_set_capabilities(server->seat, capabilities);
     if (keyboard && !old_keyboard) {
-        if (server->focused_layer) {
+        if (server->locked) {
+            focus_lock_surface(server, NULL);
+        } else if (server->focused_layer) {
             focus_layer(server, server->focused_layer);
         } else {
             restore_focus(server);
@@ -675,7 +962,11 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         struct wlr_surface *surface = NULL;
         double sx, sy;
         struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
-        if (target && target->window) {
+        if (server->locked) {
+            if (surface) {
+                focus_lock_surface(server, wlr_surface_get_root_surface(surface));
+            }
+        } else if (target && target->window) {
             focus_window(server, target->window);
         } else if (target && target->layer && !exclusive_layer(server)
                 && target->layer->handle->current.keyboard_interactive
@@ -706,7 +997,8 @@ static void cursor_frame(struct wl_listener *listener, void *data) {
 static void set_cursor(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, set_cursor);
     struct wlr_seat_pointer_request_set_cursor_event *event = data;
-    if (server->seat->pointer_state.focused_client == event->seat_client) {
+    if ((!server->locked || event->seat_client->client == server->lock_client)
+            && server->seat->pointer_state.focused_client == event->seat_client) {
         wlr_cursor_set_surface(server->cursor, event->surface, event->hotspot_x, event->hotspot_y);
     }
 }
@@ -714,7 +1006,47 @@ static void set_cursor(struct wl_listener *listener, void *data) {
 static void set_selection(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, set_selection);
     struct wlr_seat_request_set_selection_event *event = data;
-    wlr_seat_set_selection(server->seat, event->source, event->serial);
+    if (!server->locked) {
+        wlr_seat_set_selection(server->seat, event->source, event->serial);
+    }
+}
+
+static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
+    const struct server *server = data;
+    return global != server->lock_manager->global || client == server->lock_client;
+}
+
+static void lock_client_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, lock_client_destroy);
+    server->lock_client = NULL;
+    wl_list_remove(&server->lock_client_destroy.link);
+}
+
+static bool install_session_lock(struct server *server, int fd) {
+    struct sockaddr_storage peer;
+    socklen_t peer_size = sizeof(peer);
+    int type;
+    socklen_t type_size = sizeof(type);
+    if (getpeername(fd, (struct sockaddr *)&peer, &peer_size) < 0 || peer.ss_family != AF_UNIX
+            || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) < 0 || type != SOCK_STREAM
+            || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        wlr_log(WLR_ERROR, "--lock-fd needs a connected Unix stream socket");
+        return false;
+    }
+    server->lock_manager = wlr_session_lock_manager_v1_create(server->display);
+    if (!server->lock_manager) {
+        return false;
+    }
+    listen(&server->lock_manager->events.new_lock, &server->new_lock, new_lock);
+    wl_display_set_global_filter(server->display, filter_global, server);
+    server->lock_client = wl_client_create(server->display, fd);
+    if (!server->lock_client) {
+        return false;
+    }
+    server->lock_client_destroy.notify = lock_client_destroyed;
+    wl_client_add_destroy_listener(server->lock_client, &server->lock_client_destroy);
+    return true;
 }
 
 static int stop(int signal, void *data) {
@@ -723,7 +1055,20 @@ static int stop(int signal, void *data) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char *argv[]) {
+    int lock_fd = -1;
+    if (argc == 3 && strcmp(argv[1], "--lock-fd") == 0) {
+        char *end;
+        errno = 0;
+        long fd = strtol(argv[2], &end, 10);
+        if (errno == 0 && end != argv[2] && *end == '\0' && fd >= 3 && fd <= INT_MAX) {
+            lock_fd = fd;
+        }
+    }
+    if (argc != 1 && lock_fd < 0) {
+        fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD]\n");
+        return EXIT_FAILURE;
+    }
     wlr_log_init(WLR_INFO, NULL);
     struct server server = {0};
     int status = EXIT_FAILURE;
@@ -732,6 +1077,7 @@ int main(void) {
     wl_list_init(&server.mapped_windows);
     wl_list_init(&server.outputs);
     wl_list_init(&server.layer_surfaces);
+    wl_list_init(&server.lock_surfaces);
     server.display = wl_display_create();
     if (!server.display) {
         return status;
@@ -757,6 +1103,7 @@ int main(void) {
             goto cleanup;
         }
     }
+    wlr_scene_node_set_enabled(&server.layers[LOCK]->node, false);
     server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
     server.cursor = wlr_cursor_create();
     server.cursor_theme = wlr_xcursor_manager_create(NULL, 24);
@@ -771,6 +1118,9 @@ int main(void) {
     if (!xdg || !layer_shell || !wlr_compositor_create(server.display, 5, server.renderer)
             || !wlr_subcompositor_create(server.display)
             || !wlr_data_device_manager_create(server.display)) {
+        goto cleanup;
+    }
+    if (lock_fd >= 0 && !install_session_lock(&server, lock_fd)) {
         goto cleanup;
     }
 
@@ -806,6 +1156,10 @@ cleanup:
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
     wl_display_destroy_clients(server.display);
+    if (server.lock_manager) {
+        wl_display_set_global_filter(server.display, NULL, NULL);
+        wl_list_remove(&server.new_lock.link);
+    }
     if (listening) {
         wl_list_remove(&server.new_output.link);
         wl_list_remove(&server.new_input.link);

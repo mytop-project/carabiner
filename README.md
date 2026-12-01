@@ -54,5 +54,26 @@ requires authenticated filtering of privileged globals. Fibrewall and the
 container engine own enforcement and workload lifecycle outside this display
 server.
 
+## Session lock
+
+A session supervisor can opt into `ext-session-lock-v1` by passing
+`--lock-fd FD` with a connected Unix stream endpoint inherited by the
+compositor. It passes the other endpoint to its trusted locker as
+`WAYLAND_SOCKET`. Only that exact Wayland client can discover and claim
+the lock global. The compositor leaves it disabled on normal standalone
+starts.
+
+The compositor hides regular windows and panels, cancels grabs, clears
+the seat clipboard, and routes keyboard and pointer focus to the locker.
+An output without a lock surface is blanked. The compositor acknowledges
+the lock after each enabled output reports a locked presentation and
+defers enabling new outputs until unlock. If the locker goes away without
+unlocking, the desktop stays hidden. The supervisor must end that session
+to recover from a lost locker connection.
+
+The locker is responsible for authenticating the user. The native session
+launcher still needs to start and retain this private locker connection.
+These paths have received static review only.
+
 See [tracker #919](https://github.com/mytop-project/tracker/issues/919) and the
 [wlroots API reference](https://wlroots.pages.freedesktop.org/wlroots/).
