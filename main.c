@@ -2158,27 +2158,45 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     listen(&handle->events.set_app_id, &window->app_id_changed, window_app_id_changed);
 }
 
+static void fit_popup_to_display(struct popup *popup) {
+    struct server *server = popup->server;
+    struct wlr_surface *root = popup_root_surface(popup->handle->parent);
+    if (!root) return;
+
+    struct wlr_xdg_surface *xdg = wlr_xdg_surface_try_from_wlr_surface(root);
+    int x, y;
+    int geometry_x = 0, geometry_y = 0;
+    struct output *output = NULL;
+    if (xdg && xdg->role == WLR_XDG_SURFACE_ROLE_TOPLEVEL && xdg->data) {
+        struct wlr_scene_tree *tree = xdg->data;
+        if (!wlr_scene_node_coords(&tree->node, &x, &y)) return;
+        output = window_output(server, x, y);
+        geometry_x = xdg->geometry.x;
+        geometry_y = xdg->geometry.y;
+    } else {
+        struct layer *layer;
+        wl_list_for_each(layer, &server->layer_surfaces, link) {
+            if (layer->handle->surface == root) {
+                if (!wlr_scene_node_coords(&layer->scene->tree->node, &x, &y)) return;
+                output = layer->output;
+                break;
+            }
+        }
+    }
+    if (!output || !output->handle->enabled) return;
+    struct wlr_box box;
+    wlr_output_layout_get_box(server->layout, output->handle, &box);
+    if (box.width <= 0 || box.height <= 0) return;
+    box.x = layout_coordinate((double)box.x - x + geometry_x);
+    box.y = layout_coordinate((double)box.y - y + geometry_y);
+    wlr_xdg_popup_unconstrain_from_box(popup->handle, &box);
+}
+
 static void popup_commit(struct wl_listener *listener, void *data) {
     (void)data;
     struct popup *popup = wl_container_of(listener, popup, commit);
     if (popup->handle->base->initial_commit) {
-        struct server *server = popup->server;
-        struct wlr_surface *root = popup_root_surface(popup->handle->parent);
-        struct wlr_xdg_surface *xdg = root ? wlr_xdg_surface_try_from_wlr_surface(root) : NULL;
-        if (xdg && xdg->role == WLR_XDG_SURFACE_ROLE_TOPLEVEL && xdg->data) {
-            struct wlr_scene_tree *tree = xdg->data;
-            int x, y;
-            if (wlr_scene_node_coords(&tree->node, &x, &y)) {
-                struct output *output = window_output(server, x, y);
-                if (output) {
-                    struct wlr_box box;
-                    wlr_output_layout_get_box(server->layout, output->handle, &box);
-                    box.x = layout_coordinate((double)box.x - x + xdg->geometry.x);
-                    box.y = layout_coordinate((double)box.y - y + xdg->geometry.y);
-                    wlr_xdg_popup_unconstrain_from_box(popup->handle, &box);
-                }
-            }
-        }
+        fit_popup_to_display(popup);
         wlr_xdg_surface_schedule_configure(popup->handle->base);
     }
 }
