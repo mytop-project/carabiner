@@ -29,6 +29,7 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
@@ -2049,6 +2050,7 @@ int main(int argc, char *argv[]) {
     struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 4);
     if (!xdg || !decorations || !layer_shell || !wlr_compositor_create(server.display, 5, server.renderer)
             || !wlr_subcompositor_create(server.display)
+            || !wlr_viewporter_create(server.display)
             || !wlr_data_device_manager_create(server.display)
             || !wlr_primary_selection_v1_device_manager_create(server.display)
             || !wlr_xdg_output_manager_v1_create(server.display, server.layout)) {
