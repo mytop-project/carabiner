@@ -1107,7 +1107,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
         free(child);
         return;
     }
-    char *command[6] = {(char *)path, NULL};
+    char *command[7] = {(char *)path, NULL};
     if (kind == PANEL_CHILD && server->panel_config) {
         command[1] = "--config";
         command[2] = (char *)server->panel_config;
@@ -1120,6 +1120,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
         command[2] = "WAYLAND_DISPLAY";
         command[3] = "XDG_CURRENT_DESKTOP";
         command[4] = "XDG_SESSION_TYPE";
+        command[5] = "XDG_SESSION_DESKTOP";
     } else if (kind == OPEN_HOME_CHILD) {
         command[1] = getenv("HOME");
     }
