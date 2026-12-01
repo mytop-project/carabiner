@@ -325,6 +325,18 @@ static void check_capture_output(struct server *server) {
 static void maximize_window(struct window *window, bool maximize);
 static void position_window(struct window *window, int x, int y);
 
+static struct wlr_surface *popup_root_surface(struct wlr_surface *surface) {
+    while (surface) {
+        surface = wlr_surface_get_root_surface(surface);
+        struct wlr_xdg_surface *xdg = wlr_xdg_surface_try_from_wlr_surface(surface);
+        if (!xdg || xdg->role != WLR_XDG_SURFACE_ROLE_POPUP || !xdg->popup) {
+            return surface;
+        }
+        surface = xdg->popup->parent;
+    }
+    return NULL;
+}
+
 static void arrange_layers(struct server *server) {
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
@@ -344,7 +356,7 @@ static void arrange_layers(struct server *server) {
                         wlr_scene_node_set_enabled(&layer->scene->tree->node, output->handle->enabled);
                         if (!output->handle->enabled) {
                             struct wlr_surface *pointer = server->seat->pointer_state.focused_surface;
-                            if (pointer && wlr_surface_get_root_surface(pointer) == layer->handle->surface) {
+                            if (popup_root_surface(pointer) == layer->handle->surface) {
                                 wlr_seat_pointer_end_grab(server->seat);
                                 wlr_seat_pointer_clear_focus(server->seat);
                             }
