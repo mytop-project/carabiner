@@ -23,6 +23,7 @@
 #include <wlr/types/wlr_idle_inhibit_v1.h>
 #include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_keyboard.h>
+#include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
@@ -87,6 +88,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
 }
 
 struct server {
+    float output_scale;
     struct wl_display *display;
     struct wlr_renderer *renderer;
     struct wlr_allocator *allocator;
@@ -441,6 +443,9 @@ static void new_output(struct wl_listener *listener, void *data) {
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     wlr_output_state_set_enabled(&state, !server->locked);
+    if (!server->locked) {
+        wlr_output_state_set_scale(&state, server->output_scale);
+    }
     struct wlr_output_mode *mode = wlr_output_preferred_mode(handle);
     if (mode && !server->locked) {
         wlr_output_state_set_mode(&state, mode);
@@ -842,6 +847,7 @@ static void set_locked(struct server *server, bool locked) {
             struct wlr_output_state state;
             wlr_output_state_init(&state);
             wlr_output_state_set_enabled(&state, true);
+            wlr_output_state_set_scale(&state, server->output_scale);
             struct wlr_output_mode *mode = wlr_output_preferred_mode(output->handle);
             if (mode) {
                 wlr_output_state_set_mode(&state, mode);
@@ -2370,6 +2376,14 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             *lock_fd = fd;
+        } else if (strcmp(name, "--output-scale") == 0 && !server->output_scale) {
+            char *end;
+            errno = 0;
+            float scale = strtof(value, &end);
+            if (errno || end == value || *end || !(scale >= 1.0f && scale <= 4.0f)) {
+                return false;
+            }
+            server->output_scale = scale;
         } else if (strcmp(name, "--idle-lock") == 0 && !server->idle_lock_delay_ms) {
             char *end;
             errno = 0;
@@ -2426,9 +2440,12 @@ int main(int argc, char *argv[]) {
     if (!parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--panel PATH --panel-config PATH [--panel-style PATH]] "
-            "[--notifications PATH] [--desktop-session PATH] "
+            "[--notifications PATH] [--desktop-session PATH] [--output-scale FACTOR] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH]\n");
         return EXIT_FAILURE;
+    }
+    if (!server.output_scale) {
+        server.output_scale = 1.0f;
     }
     wlr_log_init(WLR_INFO, NULL);
     int status = EXIT_FAILURE;
@@ -2488,6 +2505,7 @@ int main(int argc, char *argv[]) {
             || !wlr_compositor_create(server.display, 5, server.renderer)
             || !wlr_subcompositor_create(server.display)
             || !wlr_viewporter_create(server.display)
+            || !wlr_fractional_scale_manager_v1_create(server.display, 1)
             || !wlr_data_device_manager_create(server.display)
             || !wlr_primary_selection_v1_device_manager_create(server.display)
             || !wlr_xdg_output_manager_v1_create(server.display, server.layout)) {
