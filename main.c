@@ -473,6 +473,7 @@ int main(void) {
     wlr_log_init(WLR_INFO, NULL);
     struct server server = {0};
     int status = EXIT_FAILURE;
+    bool listening = false;
     wl_list_init(&server.devices);
     wl_list_init(&server.mapped_windows);
     server.display = wl_display_create();
@@ -521,6 +522,7 @@ int main(void) {
     listen(&server.cursor->events.frame, &server.frame, cursor_frame);
     listen(&server.seat->events.request_set_cursor, &server.set_cursor, set_cursor);
     listen(&server.seat->events.request_set_selection, &server.set_selection, set_selection);
+    listening = true;
     if (!wl_event_loop_add_signal(loop, SIGINT, stop, server.display)
             || !wl_event_loop_add_signal(loop, SIGTERM, stop, server.display)) {
         goto cleanup;
@@ -539,6 +541,19 @@ cleanup:
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
     wl_display_destroy_clients(server.display);
+    if (listening) {
+        wl_list_remove(&server.new_output.link);
+        wl_list_remove(&server.new_input.link);
+        wl_list_remove(&server.new_toplevel.link);
+        wl_list_remove(&server.new_popup.link);
+        wl_list_remove(&server.motion.link);
+        wl_list_remove(&server.absolute_motion.link);
+        wl_list_remove(&server.button.link);
+        wl_list_remove(&server.axis.link);
+        wl_list_remove(&server.frame.link);
+        wl_list_remove(&server.set_cursor.link);
+        wl_list_remove(&server.set_selection.link);
+    }
     if (backend) {
         wlr_backend_destroy(backend);
     }
