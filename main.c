@@ -1721,10 +1721,18 @@ static void recover_floating_window(struct window *window) {
         tracked->usable.width > 0 && tracked->usable.height > 0;
     struct output *target = stays_on_output ? tracked
         : usable_window_output(server, server->cursor->x, server->cursor->y);
-    if (!target) {
-        return;
+    struct wlr_box area;
+    if (target) {
+        area = target->usable;
+    } else {
+        // If panels reserve every usable area, keep an existing window on its
+        // display and bring a stranded window back into the visible layout.
+        if (tracked && tracked->handle->enabled) return;
+        target = window_output(server, server->cursor->x, server->cursor->y);
+        if (!target) return;
+        wlr_output_layout_get_box(server->layout, target->handle, &area);
     }
-    const struct wlr_box area = target->usable;
+    if (area.width <= 0 || area.height <= 0) return;
     int x = area.x, y = area.y;
     if (stays_on_output) {
         if (wlr_box_contains_point(&area, node->x, node->y)) {
