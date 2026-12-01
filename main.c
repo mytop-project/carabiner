@@ -1980,6 +1980,7 @@ static void new_layer(struct wl_listener *listener, void *data) {
 static void update_seat_devices(struct server *server) {
     uint32_t capabilities = 0;
     struct wlr_keyboard *keyboard = NULL;
+    struct wlr_keyboard *old_keyboard = wlr_seat_get_keyboard(server->seat);
     struct device *device;
     wl_list_for_each(device, &server->devices, link) {
         if (device->handle->type == WLR_INPUT_DEVICE_POINTER) {
@@ -1988,13 +1989,15 @@ static void update_seat_devices(struct server *server) {
             capabilities |= WL_SEAT_CAPABILITY_TOUCH;
         } else {
             capabilities |= WL_SEAT_CAPABILITY_KEYBOARD;
-            if (!keyboard) {
-                keyboard = wlr_keyboard_from_input_device(device->handle);
+            struct wlr_keyboard *candidate = wlr_keyboard_from_input_device(device->handle);
+            if (!keyboard || candidate == old_keyboard) {
+                keyboard = candidate;
             }
         }
     }
-    struct wlr_keyboard *old_keyboard = wlr_seat_get_keyboard(server->seat);
-    wlr_seat_set_keyboard(server->seat, keyboard);
+    if (keyboard != old_keyboard) {
+        wlr_seat_set_keyboard(server->seat, keyboard);
+    }
     wlr_seat_set_capabilities(server->seat, capabilities);
     if (keyboard && !old_keyboard) {
         if (server->locked) {
