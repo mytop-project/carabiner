@@ -291,19 +291,23 @@ static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
 static void stop_capture(struct server *server);
 
-static bool capture_window_on_output(const struct window *window) {
-    struct server *server = window->server;
+static bool window_intersects_output(const struct window *window, const struct output *output) {
+    if (!output->handle->enabled) return false;
+    struct wlr_box bounds;
+    wlr_output_layout_get_box(window->server->layout, output->handle, &bounds);
     const struct wlr_box geometry = window->handle->base->geometry;
     const int64_t x = window->tree->node.x;
     const int64_t y = window->tree->node.y;
+    return bounds.width > 0 && bounds.height > 0 && geometry.width > 0 && geometry.height > 0
+        && x < (int64_t)bounds.x + bounds.width && x + geometry.width > bounds.x
+        && y < (int64_t)bounds.y + bounds.height && y + geometry.height > bounds.y;
+}
+
+static bool capture_window_on_output(const struct window *window) {
+    struct server *server = window->server;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
-        if (!output->handle->enabled) continue;
-        struct wlr_box bounds;
-        wlr_output_layout_get_box(server->layout, output->handle, &bounds);
-        if (bounds.width > 0 && bounds.height > 0 && geometry.width > 0 && geometry.height > 0
-                && x < (int64_t)bounds.x + bounds.width && x + geometry.width > bounds.x
-                && y < (int64_t)bounds.y + bounds.height && y + geometry.height > bounds.y) {
+        if (window_intersects_output(window, output)) {
             return true;
         }
     }
@@ -1431,19 +1435,26 @@ static void sync_taskbar_output(struct window *window) {
     if (!window->task) {
         return;
     }
-    const struct wlr_scene_node *node = &window->tree->node;
-    struct output *target = window_output(window->server, node->x, node->y);
     struct wlr_foreign_toplevel_handle_v1_output *entry, *next;
-    bool attached = false;
     wl_list_for_each_safe(entry, next, &window->task->outputs, link) {
-        if (target && entry->output == target->handle) {
-            attached = true;
-        } else {
+        struct output *output = output_for(window->server, entry->output);
+        if (!output || !window_intersects_output(window, output)) {
             wlr_foreign_toplevel_handle_v1_output_leave(window->task, entry->output);
         }
     }
-    if (target && !attached) {
-        wlr_foreign_toplevel_handle_v1_output_enter(window->task, target->handle);
+    struct output *output;
+    wl_list_for_each(output, &window->server->outputs, link) {
+        if (!window_intersects_output(window, output)) continue;
+        bool attached = false;
+        wl_list_for_each(entry, &window->task->outputs, link) {
+            if (entry->output == output->handle) {
+                attached = true;
+                break;
+            }
+        }
+        if (!attached) {
+            wlr_foreign_toplevel_handle_v1_output_enter(window->task, output->handle);
+        }
     }
 }
 
@@ -1788,6 +1799,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
     if (window->server->capture_window == window) {
         check_capture_output(window->server);
     }
+    sync_taskbar_output(window);
 }
 
 static void window_destroy(struct wl_listener *listener, void *data) {
