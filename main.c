@@ -1611,7 +1611,7 @@ static void recover_floating_window(struct window *window) {
     struct wlr_scene_node *node = &window->tree->node;
     struct wlr_output *current = wlr_output_layout_output_at(server->layout, node->x, node->y);
     struct output *tracked = output_for(server, current);
-    if (tracked && tracked->handle->enabled) {
+    if (tracked && tracked->handle->enabled && tracked->usable.width > 0 && tracked->usable.height > 0) {
         return;
     }
     struct output *target = usable_window_output(server, server->cursor->x, server->cursor->y);
