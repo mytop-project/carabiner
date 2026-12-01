@@ -341,6 +341,10 @@ static void arrange_layers(struct server *server) {
                     }
                     bool reserves_space = layer->handle->current.exclusive_zone > 0;
                     if (reserves_space == (pass == 0)) {
+                        wlr_scene_node_set_enabled(&layer->scene->tree->node, output->handle->enabled);
+                        if (!output->handle->enabled) {
+                            continue;
+                        }
                         wlr_scene_layer_surface_v1_configure(layer->scene, &full, &output->usable);
                     }
                 }
