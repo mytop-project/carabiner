@@ -820,8 +820,16 @@ static void revoke_activation_tokens(struct server *server) {
     }
 }
 
-static void select_workspace(struct server *server, unsigned workspace, bool move_window) {
-    if (server->locked || server->focused_layer || workspace >= WORKSPACE_COUNT
+static bool panel_owns_on_demand_focus(const struct server *server) {
+    const struct layer *focused = server->focused_layer;
+    return focused && server->panel_client &&
+        focused->handle->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND &&
+        wl_resource_get_client(focused->handle->resource) == server->panel_client;
+}
+
+static void select_workspace(struct server *server, unsigned workspace, bool move_window, bool from_panel) {
+    if (server->locked || (server->focused_layer && !(from_panel && panel_owns_on_demand_focus(server))) ||
+            workspace >= WORKSPACE_COUNT
             || workspace == server->workspace) {
         return;
     }
@@ -844,6 +852,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
     workspace_server_set_active(server->workspaces, workspace);
     wlr_seat_pointer_end_grab(server->seat);
     wlr_seat_keyboard_end_grab(server->seat);
+    server->focused_layer = NULL;
     wlr_seat_pointer_clear_focus(server->seat);
     wlr_seat_keyboard_clear_focus(server->seat);
     struct window *window;
@@ -856,7 +865,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
 }
 
 static void activate_panel_workspace(void *data, unsigned workspace) {
-    select_workspace(data, workspace, false);
+    select_workspace(data, workspace, false, true);
 }
 
 static void focus_lock_surface(struct server *server, struct wlr_surface *preferred) {
@@ -1485,10 +1494,7 @@ static bool task_in_scope(const struct window *window) {
 
 static bool taskbar_can_control(struct window *window) {
     struct server *server = window->server;
-    struct layer *focused = server->focused_layer;
-    return task_in_scope(window) && (!focused ||
-        (focused->handle->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
-            && wl_resource_get_client(focused->handle->resource) == server->panel_client));
+    return task_in_scope(window) && (!server->focused_layer || panel_owns_on_demand_focus(server));
 }
 
 static void activate_task(struct window *window) {
@@ -2378,7 +2384,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             && (modifiers == WLR_MODIFIER_LOGO || modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT))) {
         device->swallowed_shortcuts |= shortcut;
         wlr_seat_set_keyboard(server->seat, keyboard);
-        select_workspace(server, event->keycode - KEY_1, modifiers & WLR_MODIFIER_SHIFT);
+        select_workspace(server, event->keycode - KEY_1, modifiers & WLR_MODIFIER_SHIFT, false);
         return true;
     }
     const bool switch_backward = shortcut == SWITCH_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
