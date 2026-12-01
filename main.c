@@ -2467,6 +2467,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const uint32_t shortcut_modifiers =
         WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL;
     modifiers &= shortcut_modifiers;
+    const bool can_navigate = !server->focused_layer || panel_owns_on_demand_focus(server);
     if (shortcut == CAPTURE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
             && server->capture && !server->locked && (!server->focused_layer || server->capture_window)) {
         device->swallowed_shortcuts |= shortcut;
@@ -2474,7 +2475,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         return true;
     }
     if (shortcut == EXIT_KEY && modifiers == WLR_MODIFIER_LOGO
-            && server->open_home && !server->locked && !server->focused_layer) {
+            && server->open_home && !server->locked && can_navigate) {
         device->swallowed_shortcuts |= shortcut;
         start_child(server, server->open_home, OPEN_HOME_CHILD);
         return true;
@@ -2502,7 +2503,6 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         }
         return true;
     }
-    const bool can_navigate = !server->focused_layer || panel_owns_on_demand_focus(server);
     const bool move_to_workspace = modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
     if (shortcut >= WORKSPACE_KEY && shortcut < CAPTURE_KEY && !server->locked && can_navigate
             && (modifiers == WLR_MODIFIER_LOGO || (move_to_workspace && !server->focused_layer))) {
