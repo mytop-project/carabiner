@@ -118,6 +118,7 @@ struct server {
     struct wl_listener panel_client_destroy;
     struct wl_listener motion, absolute_motion, button, axis, frame, set_cursor, set_selection;
     struct wl_listener set_primary_selection;
+    struct wl_listener request_start_drag;
 };
 
 struct output {
@@ -1809,6 +1810,18 @@ static void set_primary_selection(struct wl_listener *listener, void *data) {
     }
 }
 
+static void request_start_drag(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, request_start_drag);
+    const struct wlr_seat_request_start_drag_event *event = data;
+    if (!server->locked && !server->grabbed_window && !wlr_seat_pointer_has_grab(server->seat)
+            && event->origin
+            && wlr_seat_validate_pointer_grab_serial(server->seat, event->origin, event->serial)) {
+        wlr_seat_start_pointer_drag(server->seat, event->drag, event->serial);
+    } else {
+        wlr_data_source_destroy(event->drag->source);
+    }
+}
+
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
     if (server->lock_manager && global == server->lock_manager->global) {
@@ -2019,6 +2032,7 @@ int main(int argc, char *argv[]) {
     listen(&server.seat->events.request_set_cursor, &server.set_cursor, set_cursor);
     listen(&server.seat->events.request_set_selection, &server.set_selection, set_selection);
     listen(&server.seat->events.request_set_primary_selection, &server.set_primary_selection, set_primary_selection);
+    listen(&server.seat->events.request_start_drag, &server.request_start_drag, request_start_drag);
     listening = true;
     if (!wl_event_loop_add_signal(loop, SIGINT, stop, server.display)
             || !wl_event_loop_add_signal(loop, SIGTERM, stop, server.display)
@@ -2074,6 +2088,7 @@ cleanup:
         wl_list_remove(&server.set_cursor.link);
         wl_list_remove(&server.set_selection.link);
         wl_list_remove(&server.set_primary_selection.link);
+        wl_list_remove(&server.request_start_drag.link);
     }
     if (backend) {
         wlr_backend_destroy(backend);
