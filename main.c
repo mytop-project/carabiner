@@ -122,6 +122,7 @@ struct server {
     struct wl_list children;
     const char *display_socket, *locker, *terminal, *launcher;
     const char *panel, *panel_config, *panel_style;
+    bool panel_requires_config;
     const char *desktop_session;
     const char *notifications, *activation_environment, *open_home;
     pid_t locker_pid, panel_pid, notifications_pid;
@@ -947,7 +948,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
         return;
     }
     char *command[6] = {(char *)path, NULL};
-    if (kind == PANEL_CHILD) {
+    if (kind == PANEL_CHILD && server->panel_config) {
         command[1] = "--config";
         command[2] = (char *)server->panel_config;
         if (server->panel_style) {
@@ -1087,7 +1088,7 @@ static int reap_children(int signal, void *data) {
             if (server->panel_client) {
                 wl_client_destroy(server->panel_client);
             }
-            wlr_log(WLR_INFO, "Waybar exited; press Super+Shift+P to relaunch the panel");
+            wlr_log(WLR_INFO, "Panel exited; press Super+Shift+P to relaunch it");
         } else if (server->notifications_pid == child->pid) {
             server->notifications_pid = 0;
         } else if (server->desktop_session_pid == child->pid) {
@@ -2417,6 +2418,9 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->launcher = value;
         } else if (strcmp(name, "--panel") == 0 && !server->panel) {
             server->panel = value;
+            server->panel_requires_config = true;
+        } else if (strcmp(name, "--shell-panel") == 0 && !server->panel) {
+            server->panel = value;
         } else if (strcmp(name, "--notifications") == 0 && !server->notifications) {
             server->notifications = value;
         } else if (strcmp(name, "--desktop-session") == 0 && !server->desktop_session) {
@@ -2435,8 +2439,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
     }
     return (*lock_fd < 0 || !server->locker)
         && (!server->idle_lock_delay_ms || server->locker)
-        && (!!server->panel == !!server->panel_config)
-        && (!server->panel_style || server->panel);
+        && (server->panel_requires_config == !!server->panel_config)
+        && (!server->panel_style || server->panel_config);
 }
 
 int main(int argc, char *argv[]) {
@@ -2444,7 +2448,7 @@ int main(int argc, char *argv[]) {
     int lock_fd = -1;
     if (!parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
-            "[--launcher PATH] [--panel PATH --panel-config PATH [--panel-style PATH]] "
+            "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--output-scale FACTOR] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH]\n");
         return EXIT_FAILURE;

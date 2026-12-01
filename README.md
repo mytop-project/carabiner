@@ -61,6 +61,10 @@ If Waybar exits, the compositor revokes the private connection and
 keeps the keyboard shortcuts and applications available. Super+Up maximizes
 the focused window or restores its previous size.
 
+Use `--shell-panel /absolute/path/to/panel` to give another panel the same
+private Wayland connection. The compositor launches it without arguments.
+The panel must open its Wayland connection using `WAYLAND_SOCKET`.
+
 Windowcast owns capture transport and remote control. Its Wayland adapter uses
 foreign-toplevel discovery, image capture source and image-copy capture, and
 virtual pointer and keyboard. This server does not advertise the capture or
