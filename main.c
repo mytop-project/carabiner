@@ -581,9 +581,9 @@ static void new_output(struct wl_listener *listener, void *data) {
     if (mode && !server->locked) {
         wlr_output_state_set_mode(&state, mode);
     }
-    bool enabled = wlr_output_commit_state(handle, &state);
+    bool committed = wlr_output_commit_state(handle, &state);
     wlr_output_state_finish(&state);
-    if (!enabled) {
+    if (!committed) {
         server->untracked_output |= handle->enabled;
         free(output);
         wlr_log(WLR_ERROR, "Could not enable %s", handle->name);
@@ -600,14 +600,15 @@ static void new_output(struct wl_listener *listener, void *data) {
         if (view) {
             wlr_scene_output_destroy(view);
         }
-        // The output was enabled before the scene could attach. Withhold the lock
-        // acknowledgement unless it can be disabled again.
-        wlr_output_state_init(&state);
-        wlr_output_state_set_enabled(&state, false);
-        if (!wlr_output_commit_state(handle, &state)) {
-            server->untracked_output = true;
+        // An output that was already disabled during lock cannot show desktop
+        // content. Only attempt another commit if startup actually enabled it.
+        if (handle->enabled) {
+            wlr_output_state_init(&state);
+            wlr_output_state_set_enabled(&state, false);
+            wlr_output_commit_state(handle, &state);
+            wlr_output_state_finish(&state);
         }
-        wlr_output_state_finish(&state);
+        server->untracked_output |= handle->enabled;
         free(output);
         wlr_log(WLR_ERROR, "Could not attach %s to the scene", handle->name);
         return;
