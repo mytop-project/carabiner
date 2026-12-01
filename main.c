@@ -95,6 +95,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
 
 struct server {
     float output_scale;
+    const char *touch_output;
     struct wl_display *display;
     struct wlr_renderer *renderer;
     struct wlr_allocator *allocator;
@@ -2164,6 +2165,9 @@ static bool touch_layout_coordinates(struct device *device, double x, double y,
         }
     } else {
         const char *name = wlr_touch_from_input_device(device->handle)->output_name;
+        if (!name || !*name) {
+            name = server->touch_output;
+        }
         if (name && *name) {
             struct output *output;
             wl_list_for_each(output, &server->outputs, link) {
@@ -2663,6 +2667,11 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             *lock_fd = fd;
+        } else if (strcmp(name, "--touch-output") == 0 && !server->touch_output) {
+            if (!*value) {
+                return false;
+            }
+            server->touch_output = value;
         } else if (strcmp(name, "--output-scale") == 0 && !server->output_scale) {
             char *end;
             errno = 0;
@@ -2730,7 +2739,7 @@ int main(int argc, char *argv[]) {
     if (!parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
-            "[--notifications PATH] [--desktop-session PATH] [--output-scale FACTOR] "
+            "[--notifications PATH] [--desktop-session PATH] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH]\n");
         return EXIT_FAILURE;
     }

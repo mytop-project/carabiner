@@ -33,6 +33,10 @@ The nested example starts from an existing Wayland session. Direct DRM
 operation needs a usable seat and graphics device. For a display-less run,
 wlroots accepts `WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1`.
 
+On a direct session, `--touch-output NAME` ties touch devices without an
+output association to a named display such as `eDP-1`. Their input waits
+until that display is connected and enabled.
+
 ## Session and integration boundaries
 
 The current compositor has basic window placement and click-to-focus. The
