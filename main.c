@@ -56,7 +56,7 @@ enum scene_layer {
 enum shortcut_key {
     LOCK_KEY = 1 << 0, TERMINAL_KEY = 1 << 1, LAUNCHER_KEY = 1 << 2, EXIT_KEY = 1 << 3,
     SWITCH_KEY = 1 << 4, CLOSE_KEY = 1 << 5,
-    MINIMIZE_KEY = 1 << 6, WORKSPACE_KEY = 1 << 7,
+    MINIMIZE_KEY = 1 << 6, PANEL_KEY = 1 << 7, WORKSPACE_KEY = 1 << 8,
 };
 
 #define WORKSPACE_COUNT 5
@@ -73,6 +73,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_TAB: return SWITCH_KEY;
     case KEY_Q: return CLOSE_KEY;
     case KEY_M: return MINIMIZE_KEY;
+    case KEY_P: return PANEL_KEY;
     default: return 0;
     }
 }
@@ -818,6 +819,9 @@ static bool attach_panel_client(struct server *server, int fd);
 enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD };
 
 static void start_child(struct server *server, const char *path, enum child_kind kind) {
+    if (kind == PANEL_CHILD && (server->panel_pid || server->panel_client)) {
+        return;
+    }
     const bool locker = kind == LOCKER_CHILD;
     const bool private_panel = kind == PANEL_CHILD && server->workspaces;
     if (locker && (server->locker_pid || server->lock_client || server->lock)) {
@@ -898,7 +902,7 @@ static int reap_children(int signal, void *data) {
             if (server->panel_client) {
                 wl_client_destroy(server->panel_client);
             }
-            wlr_log(WLR_INFO, "Waybar exited; the compositor will continue without the panel");
+            wlr_log(WLR_INFO, "Waybar exited; press Super+Shift+P to relaunch the panel");
         }
         wl_list_remove(&child->link);
         free(child);
@@ -1511,6 +1515,12 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const uint32_t shortcut_modifiers =
         WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL;
     modifiers &= shortcut_modifiers;
+    if (shortcut == PANEL_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
+            && server->panel && !server->locked && !server->focused_layer) {
+        device->swallowed_shortcuts |= shortcut;
+        start_child(server, server->panel, PANEL_CHILD);
+        return true;
+    }
     if (shortcut == MINIMIZE_KEY && !server->locked && !server->focused_layer
             && (modifiers == WLR_MODIFIER_LOGO || modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT))) {
         device->swallowed_shortcuts |= shortcut;
