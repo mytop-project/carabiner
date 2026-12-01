@@ -459,7 +459,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 static void output_present(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, present);
     const struct wlr_output_event_present *event = data;
-    if (!output->server->locked || !output->lock_frame_pending
+    if (!output->handle->enabled || !output->server->locked || !output->lock_frame_pending
             || event->commit_seq != output->lock_frame_seq) {
         return;
     }
