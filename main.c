@@ -417,11 +417,13 @@ static void arrange_lock_surfaces(struct server *server) {
 static void cancel_touches(struct server *server);
 static void cancel_window_touches(struct window *window);
 static void release_layer_focus(struct layer *layer);
+static void finish_window_grab(struct server *server);
 
 static void layout_changed(struct wl_listener *listener, void *data) {
     (void)data;
     struct server *server = wl_container_of(listener, server, layout_change);
     cancel_touches(server);
+    finish_window_grab(server);
     check_capture_output(server);
     arrange_layers(server);
     recover_floating_windows(server);
@@ -507,6 +509,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     if (geometry_changed) {
         // The absolute touch mapping can change without a layout move.
         cancel_touches(output->server);
+        finish_window_grab(output->server);
         arrange_layers(output->server);
         recover_floating_windows(output->server);
         struct layer *focused = output->server->focused_layer;
@@ -526,6 +529,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
     cancel_touches(output->server);
+    finish_window_grab(output->server);
     wl_list_remove(&output->link);
     // Evaluate the grant before desktop recovery moves its window to another display.
     check_capture_output(output->server);
