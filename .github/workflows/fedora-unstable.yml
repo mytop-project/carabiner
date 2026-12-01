@@ -1,0 +1,58 @@
+name: Fedora Unstable packages
+on:
+  push:
+    branches: [unstable]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rpm:
+    if: github.ref == 'refs/heads/unstable'
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf -y install git gcc make meson ninja-build rpm-build createrepo_c curl tar gzip +            'pkgconfig(libdrm)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' +            'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xkbcommon)'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: compositor
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: mytop-project/droidtop
+          ref: unstable
+          persist-credentials: false
+          path: desktop
+          sparse-checkout: |
+            desktop-linux
+      - name: Build the native session RPMs
+        run: |
+          set -eu
+          top="$RUNNER_TEMP/mytop-rpmbuild"
+          mkdir -p "$top/SOURCES" repository
+          git -C compositor archive --prefix=compositor/ -o "$top/SOURCES/compositor.tar.gz" HEAD
+          git -C desktop archive --prefix=desktop/ -o "$top/SOURCES/desktop-session.tar.gz" HEAD LICENSE desktop-linux
+          curl --fail --silent --show-error --location --retry 3 \
+            https://gitlab.freedesktop.org/wlroots/wlroots/-/raw/0.19.3/protocol/wlr-layer-shell-unstable-v1.xml \
+            -o "$top/SOURCES/wlr-layer-shell-unstable-v1.xml"
+          rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
+            compositor/packaging/mytop-desktop.spec
+          cp "$top"/RPMS/*/mytop-compositor-[0-9]*.rpm "$top"/RPMS/*/mytop-desktop-session-[0-9]*.rpm repository/
+          printf 'mytop-compositor %s\ndroidtop %s\n' "$(git -C compositor rev-parse HEAD)" \
+            "$(git -C desktop rev-parse HEAD)" > repository/source-revisions.txt
+          createrepo_c repository
+      - name: Check install and session registration
+        run: |
+          set -eu
+          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-desktop-session
+          mytop-compositor --help
+          test -x /usr/bin/mytop-session
+          test -r /usr/share/wayland-sessions/mytop-native-lxqt.desktop
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mytop-fedora-44-x86_64-unstable
+          path: repository/
+          if-no-files-found: error
