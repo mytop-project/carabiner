@@ -701,6 +701,9 @@ static void focus_window(struct server *server, struct window *window) {
     if (exclusive) {
         focus_layer(server, exclusive);
     } else {
+        if (server->focused_layer) {
+            wlr_seat_keyboard_end_grab(server->seat);
+        }
         server->focused_layer = NULL;
         keyboard_enter(server, window->handle->base->surface);
     }
@@ -1489,13 +1492,8 @@ static bool taskbar_can_control(struct window *window) {
 }
 
 static void activate_task(struct window *window) {
-    struct server *server = window->server;
-    if (server->focused_layer) {
-        // The managed panel's menu must give up its keyboard grab before activation.
-        wlr_seat_keyboard_end_grab(server->seat);
-    }
     restore_window(window);
-    focus_window(server, window);
+    focus_window(window->server, window);
 }
 
 static void task_activate(struct wl_listener *listener, void *data) {
