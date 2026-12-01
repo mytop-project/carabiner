@@ -207,6 +207,7 @@ static enum scene_layer layer_of(const struct layer *layer) {
 }
 
 static void update_window_area(struct window *window);
+static void recover_floating_windows(struct server *server);
 
 static void arrange_layers(struct server *server) {
     struct output *output;
@@ -268,6 +269,7 @@ static void layout_changed(struct wl_listener *listener, void *data) {
     (void)data;
     struct server *server = wl_container_of(listener, server, layout_change);
     arrange_layers(server);
+    recover_floating_windows(server);
     arrange_lock_surfaces(server);
 }
 
@@ -359,6 +361,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&output->request_state.link);
     wl_list_remove(&output->destroy.link);
     arrange_layers(output->server);
+    recover_floating_windows(output->server);
     acknowledge_lock(output->server);
     free(output);
 }
@@ -421,6 +424,7 @@ static void new_output(struct wl_listener *listener, void *data) {
     listen(&handle->events.request_state, &output->request_state, output_request_state);
     listen(&handle->events.destroy, &output->destroy, output_destroy);
     arrange_layers(server);
+    recover_floating_windows(server);
     arrange_lock_surfaces(server);
     if (server->locked) {
         wlr_output_schedule_frame(handle);
@@ -899,6 +903,33 @@ static struct output *window_output(struct server *server, double x, double y) {
         }
     }
     return NULL;
+}
+
+static void recover_floating_window(struct window *window) {
+    struct server *server = window->server;
+    struct wlr_scene_node *node = &window->tree->node;
+    struct wlr_output *current = wlr_output_layout_output_at(server->layout, node->x, node->y);
+    if (current && current->enabled && output_for(server, current)) {
+        return;
+    }
+    struct output *target = window_output(server, server->cursor->x, server->cursor->y);
+    if (!target || target->usable.width <= 0 || target->usable.height <= 0) {
+        return;
+    }
+    if (server->grabbed_window == window) {
+        finish_window_grab(server);
+    }
+    window->resize_anchor_edges = WLR_EDGE_NONE;
+    wlr_scene_node_set_position(node, target->usable.x, target->usable.y);
+}
+
+static void recover_floating_windows(struct server *server) {
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (!window->maximized && !window->fullscreen) {
+            recover_floating_window(window);
+        }
+    }
 }
 
 static void update_window_area(struct window *window) {
