@@ -341,6 +341,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&output->present.link);
     wl_list_remove(&output->request_state.link);
     wl_list_remove(&output->destroy.link);
+    arrange_layers(output->server);
     acknowledge_lock(output->server);
     free(output);
 }
