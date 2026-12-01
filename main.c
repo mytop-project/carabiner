@@ -2185,6 +2185,14 @@ static void new_input(struct wl_listener *listener, void *data) {
         struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
         struct xkb_keymap *keymap = context
             ? xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+        if (context && !keymap) {
+            const struct xkb_rule_names fallback = {
+                .rules = "evdev", .model = "pc105", .layout = "us",
+                .variant = "", .options = "",
+            };
+            wlr_log(WLR_ERROR, "Invalid XKB settings for %s; trying the US layout", handle->name);
+            keymap = xkb_keymap_new_from_names(context, &fallback, XKB_KEYMAP_COMPILE_NO_FLAGS);
+        }
         bool configured = keymap && wlr_keyboard_set_keymap(keyboard, keymap);
         xkb_keymap_unref(keymap);
         xkb_context_unref(context);

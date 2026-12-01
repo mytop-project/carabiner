@@ -5,6 +5,11 @@ repeat rate in keys per second (default 25, range 0–100). Zero disables repeat
 Set `MYTOP_KEYBOARD_REPEAT_DELAY_MS` to change the initial delay (default 600,
 range 0–5000). Restart the session to apply the settings.
 
+Set `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT`, and `XKB_DEFAULT_OPTIONS` in the
+session environment to configure the keymap. If compilation fails, the compositor
+tries a US layout so the keyboard remains usable. Desktop shortcuts follow the
+physical key positions shown for a US keyboard.
+
 A standalone Wayland compositor component built with C, Meson, and wlroots
 0.19. It has no Android, container engine, shell toolkit, or Compose dependency.
 The compositor is built and installed independently. The Linux login entries
