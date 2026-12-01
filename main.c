@@ -1514,18 +1514,34 @@ static void toggle_capture(struct server *server) {
     wlr_log(WLR_INFO, "Sharing focused window; press Super+Shift+S to stop");
 }
 
-static struct output *window_output(struct server *server, double x, double y) {
-    struct wlr_output *handle = wlr_output_layout_output_at(server->layout, x, y);
-    struct output *output = output_for(server, handle);
-    if (output && output->handle->enabled) {
-        return output;
-    }
+static struct output *nearest_output(struct server *server, double x, double y, bool usable) {
+    struct output *nearest = NULL;
+    double shortest = 0;
+    struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
-        if (output->handle->enabled && wlr_output_layout_get(server->layout, output->handle)) {
-            return output;
+        if (!output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)) continue;
+        struct wlr_box box = output->usable;
+        if (!usable) wlr_output_layout_get_box(server->layout, output->handle, &box);
+        if (box.width <= 0 || box.height <= 0) continue;
+        if (wlr_box_contains_point(&box, x, y)) return output;
+        const double right = (double)box.x + box.width;
+        const double bottom = (double)box.y + box.height;
+        double dx = 0, dy = 0;
+        if (x < box.x) dx = box.x - x;
+        else if (x > right) dx = x - right;
+        if (y < box.y) dy = box.y - y;
+        else if (y > bottom) dy = y - bottom;
+        const double distance = dx * dx + dy * dy;
+        if (!nearest || distance < shortest) {
+            nearest = output;
+            shortest = distance;
         }
     }
-    return NULL;
+    return nearest;
+}
+
+static struct output *window_output(struct server *server, double x, double y) {
+    return nearest_output(server, x, y, false);
 }
 
 static bool task_in_scope(const struct window *window) {
@@ -1697,12 +1713,7 @@ static struct output *usable_window_output(struct server *server, double x, doub
     if (output && output->usable.width > 0 && output->usable.height > 0) {
         return output;
     }
-    wl_list_for_each(output, &server->outputs, link) {
-        if (output->handle->enabled && output->usable.width > 0 && output->usable.height > 0) {
-            return output;
-        }
-    }
-    return NULL;
+    return nearest_output(server, x, y, true);
 }
 
 static int display_relative_offset(int position, int origin, int available, int size) {
@@ -1720,7 +1731,7 @@ static void recover_floating_window(struct window *window) {
     bool stays_on_output = tracked && tracked->handle->enabled &&
         tracked->usable.width > 0 && tracked->usable.height > 0;
     struct output *target = stays_on_output ? tracked
-        : usable_window_output(server, server->cursor->x, server->cursor->y);
+        : usable_window_output(server, node->x, node->y);
     struct wlr_box area;
     if (target) {
         area = target->usable;
@@ -1728,7 +1739,7 @@ static void recover_floating_window(struct window *window) {
         // If panels reserve every usable area, keep an existing window on its
         // display and bring a stranded window back into the visible layout.
         if (tracked && tracked->handle->enabled) return;
-        target = window_output(server, server->cursor->x, server->cursor->y);
+        target = window_output(server, node->x, node->y);
         if (!target) return;
         wlr_output_layout_get_box(server->layout, target->handle, &area);
     }
