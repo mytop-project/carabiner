@@ -1714,9 +1714,9 @@ static void move_window_to_display(struct window *window, bool backwards) {
 static void restore_floating_window(struct window *window) {
     struct wlr_box restore = window->restored;
     struct server *server = window->server;
-    struct wlr_output *previous = wlr_output_layout_output_at(server->layout, restore.x, restore.y);
-    if (!previous || !previous->enabled) {
-        struct output *output = window_output(server, window->tree->node.x, window->tree->node.y);
+    struct output *previous = output_for(server, wlr_output_layout_output_at(server->layout, restore.x, restore.y));
+    if (!previous || !previous->handle->enabled || previous->usable.width <= 0 || previous->usable.height <= 0) {
+        struct output *output = usable_window_output(server, window->tree->node.x, window->tree->node.y);
         if (output) {
             restore.x = output->usable.x;
             restore.y = output->usable.y;
