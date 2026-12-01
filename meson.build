@@ -5,6 +5,7 @@ wayland_protocols = dependency('wayland-protocols', version: '>=1.39')
 wlroots = dependency('wlroots-0.19', version: ['>=0.19.0', '<0.20.0'])
 xkbcommon = dependency('xkbcommon')
 libdrm = dependency('libdrm')
+pixman = dependency('pixman-1')
 scanner = find_program('wayland-scanner')
 cc = meson.get_compiler('c')
 
@@ -82,7 +83,7 @@ executable(
   ['main.c', 'session_process.c', 'workspace_server.c', 'window_capture.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code] + protocol_headers,
-  dependencies: [wayland_server, wlroots, xkbcommon, libdrm],
+  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'],
   install: true,
 )
