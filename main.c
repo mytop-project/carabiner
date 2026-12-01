@@ -134,7 +134,7 @@ struct server {
     const char *display_socket, *locker, *terminal, *launcher;
     const char *panel, *panel_config, *panel_style;
     bool panel_requires_config;
-    const char *desktop_session;
+    const char *desktop_session, *session_menu;
     const char *notifications, *activation_environment, *open_home;
     const char *capture_command;
     struct window_capture *capture;
@@ -2112,6 +2112,9 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         program = server->terminal;
     } else if (shortcut == LAUNCHER_KEY && modifiers == WLR_MODIFIER_LOGO && server->launcher) {
         program = server->launcher;
+    } else if (shortcut == EXIT_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
+            && server->session_menu) {
+        program = server->session_menu;
     } else if (shortcut != EXIT_KEY || modifiers != (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
             || !(server->terminal || server->launcher)) {
         return false;
@@ -2887,6 +2890,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->capture_command = value;
         } else if (strcmp(name, "--desktop-session") == 0 && !server->desktop_session) {
             server->desktop_session = value;
+        } else if (strcmp(name, "--session-menu") == 0 && !server->session_menu) {
+            server->session_menu = value;
         } else if (strcmp(name, "--activation-environment") == 0 && !server->activation_environment) {
             server->activation_environment = value;
         } else if (strcmp(name, "--open-home") == 0 && !server->open_home) {
@@ -2911,7 +2916,7 @@ int main(int argc, char *argv[]) {
     if (!parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
-            "[--notifications PATH] [--desktop-session PATH] [--output-scale FACTOR] [--touch-output NAME] "
+            "[--notifications PATH] [--desktop-session PATH] [--session-menu PATH] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]\n");
         return EXIT_FAILURE;
     }
