@@ -1263,23 +1263,26 @@ static void capture_ended(void *data) {
     stop_capture(data);
 }
 
-static void toggle_capture(struct server *server) {
-    if (server->capture_window || server->capture_pid) {
-        stop_capture(server);
-        return;
-    }
+static struct window *keyboard_focused_window(struct server *server) {
     struct wlr_surface *focus = server->seat->keyboard_state.focused_surface;
-    struct window *target = NULL;
     if (focus) {
         struct wlr_surface *root = wlr_surface_get_root_surface(focus);
         struct window *window;
         wl_list_for_each(window, &server->mapped_windows, mapped_link) {
             if (window_visible(window) && window->handle->base->surface == root) {
-                target = window;
-                break;
+                return window;
             }
         }
     }
+    return NULL;
+}
+
+static void toggle_capture(struct server *server) {
+    if (server->capture_window || server->capture_pid) {
+        stop_capture(server);
+        return;
+    }
+    struct window *target = keyboard_focused_window(server);
     if (!target || !window_capture_capable(target->handle)) {
         wlr_log(WLR_INFO, "Focus a supported window before sharing it");
         return;
@@ -2155,7 +2158,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         if (modifiers & WLR_MODIFIER_SHIFT) {
             restore_minimized_window(server);
         } else {
-            struct window *window = next_workspace_window(server, &server->mapped_windows);
+            struct window *window = keyboard_focused_window(server);
             if (window) {
                 minimize_window(window);
             }
@@ -2175,7 +2178,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const bool fullscreen = shortcut == FULLSCREEN_KEY && modifiers == WLR_MODIFIER_LOGO;
     if ((switch_window || close_window || maximize || fullscreen) && !server->locked && !server->focused_layer) {
         device->swallowed_shortcuts |= shortcut;
-        struct window *current = next_workspace_window(server, &server->mapped_windows);
+        struct window *current = switch_window ? next_workspace_window(server, &server->mapped_windows)
+            : keyboard_focused_window(server);
         if (!current) {
             return true;
         }
