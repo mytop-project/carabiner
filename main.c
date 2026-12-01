@@ -805,7 +805,16 @@ static void maximize_window(struct window *window, bool maximize) {
             window->maximized_area = (struct wlr_box){0};
             update_maximized_window(window);
         } else {
-            const struct wlr_box restore = window->restored;
+            struct wlr_box restore = window->restored;
+            struct server *server = window->server;
+            struct wlr_output *previous = wlr_output_layout_output_at(server->layout, restore.x, restore.y);
+            if (!previous || !previous->enabled) {
+                struct output *output = window_output(server, window->tree->node.x, window->tree->node.y);
+                if (output) {
+                    restore.x = output->usable.x;
+                    restore.y = output->usable.y;
+                }
+            }
             wlr_scene_node_set_position(&window->tree->node, restore.x, restore.y);
             wlr_xdg_toplevel_set_size(window->handle, restore.width, restore.height);
         }
