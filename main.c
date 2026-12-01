@@ -505,6 +505,14 @@ static void restore_focus(struct server *server) {
     }
 }
 
+static void update_window_suspension(struct window *window) {
+    const struct server *server = window->server;
+    bool suspended = server->locked || window->workspace != server->workspace;
+    if (window->handle->scheduled.suspended != suspended) {
+        wlr_xdg_toplevel_set_suspended(window->handle, suspended);
+    }
+}
+
 static void select_workspace(struct server *server, unsigned workspace, bool move_window) {
     if (server->locked || server->focused_layer || workspace >= WORKSPACE_COUNT
             || workspace == server->workspace) {
@@ -529,6 +537,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
         wlr_scene_node_set_enabled(&window->tree->node, window->workspace == workspace);
+        update_window_suspension(window);
     }
     restore_focus(server);
 }
@@ -625,6 +634,10 @@ static void set_locked(struct server *server, bool locked) {
         wlr_scene_node_set_enabled(&server->layers[i]->node, !locked);
     }
     wlr_scene_node_set_enabled(&server->layers[LOCK]->node, locked);
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        update_window_suspension(window);
+    }
 
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
@@ -871,6 +884,7 @@ static void window_map(struct wl_listener *listener, void *data) {
     struct server *server = window->server;
     window->workspace = server->workspace;
     wlr_scene_node_set_enabled(&window->tree->node, true);
+    update_window_suspension(window);
     struct output *output = window_output(server, server->cursor->x, server->cursor->y);
     if (output) {
         box = output->usable;
@@ -1559,7 +1573,7 @@ int main(int argc, char *argv[]) {
     }
     wlr_cursor_attach_output_layout(server.cursor, server.layout);
     wlr_cursor_set_xcursor(server.cursor, server.cursor_theme, "default");
-    struct wlr_xdg_shell *xdg = wlr_xdg_shell_create(server.display, 3);
+    struct wlr_xdg_shell *xdg = wlr_xdg_shell_create(server.display, 6);
     struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 4);
     if (!xdg || !layer_shell || !wlr_compositor_create(server.display, 5, server.renderer)
             || !wlr_subcompositor_create(server.display)
