@@ -97,6 +97,8 @@ struct server {
     struct wlr_xcursor_manager *cursor_theme;
     struct wlr_idle_notifier_v1 *idle_notifier;
     struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
+    struct wl_listener new_idle_inhibitor;
+    bool idle_inhibited;
     struct wl_event_source *idle_lock_timer;
     int idle_lock_delay_ms;
     struct wlr_seat *seat;
@@ -200,6 +202,12 @@ struct popup {
 struct window_decoration {
     struct wlr_xdg_toplevel_decoration_v1 *handle;
     struct wl_listener request_mode, commit, destroy;
+};
+
+struct idle_inhibitor_watch {
+    struct server *server;
+    struct wlr_idle_inhibitor_v1 *handle;
+    struct wl_listener destroy;
 };
 
 struct lock_surface {
@@ -951,11 +959,14 @@ static void start_child(struct server *server, const char *path, enum child_kind
     wl_list_insert(&server->children, &child->link);
 }
 
-static bool update_idle_inhibition(struct server *server) {
+static bool update_idle_inhibition_except(struct server *server, const struct wlr_idle_inhibitor_v1 *except) {
     bool inhibited = false;
     if (!server->locked) {
         struct wlr_idle_inhibitor_v1 *inhibitor;
         wl_list_for_each(inhibitor, &server->idle_inhibit->inhibitors, link) {
+            if (inhibitor == except) {
+                continue;
+            }
             struct wlr_surface *surface = inhibitor->surface;
             struct wlr_surface_output *surface_output;
             if (!surface->mapped) {
@@ -972,13 +983,47 @@ static bool update_idle_inhibition(struct server *server) {
             }
         }
     }
-    wlr_idle_notifier_v1_set_inhibited(server->idle_notifier, inhibited);
+    if (inhibited != server->idle_inhibited) {
+        server->idle_inhibited = inhibited;
+        wlr_idle_notifier_v1_set_inhibited(server->idle_notifier, inhibited);
+        if (!inhibited && !server->locked) {
+            reset_idle_lock(server);
+        }
+    }
     return inhibited;
+}
+
+static bool update_idle_inhibition(struct server *server) {
+    return update_idle_inhibition_except(server, NULL);
+}
+
+static void idle_inhibitor_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct idle_inhibitor_watch *watch = wl_container_of(listener, watch, destroy);
+    // wlroots emits destroy before unlinking the inhibitor.
+    update_idle_inhibition_except(watch->server, watch->handle);
+    wl_list_remove(&watch->destroy.link);
+    free(watch);
+}
+
+static void new_idle_inhibitor(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_idle_inhibitor);
+    struct wlr_idle_inhibitor_v1 *inhibitor = data;
+    struct idle_inhibitor_watch *watch = calloc(1, sizeof(*watch));
+    if (!watch) {
+        wl_resource_post_no_memory(inhibitor->resource);
+        return;
+    }
+    watch->server = server;
+    watch->handle = inhibitor;
+    listen(&inhibitor->events.destroy, &watch->destroy, idle_inhibitor_destroy);
+    update_idle_inhibition(server);
 }
 
 static int lock_on_idle(void *data) {
     struct server *server = data;
-    if (update_idle_inhibition(server)) {
+    bool was_inhibited = server->idle_inhibited;
+    if (update_idle_inhibition(server) || was_inhibited) {
         reset_idle_lock(server);
         return 0;
     }
@@ -2368,6 +2413,7 @@ int main(int argc, char *argv[]) {
     listen(&backend->events.new_output, &server.new_output, new_output);
     listen(&backend->events.new_input, &server.new_input, new_input);
     listen(&xdg->events.new_toplevel, &server.new_toplevel, new_toplevel);
+    listen(&server.idle_inhibit->events.new_inhibitor, &server.new_idle_inhibitor, new_idle_inhibitor);
     listen(&decorations->events.new_toplevel_decoration, &server.new_decoration, new_decoration);
     listen(&xdg->events.new_popup, &server.new_popup, new_popup);
     listen(&layer_shell->events.new_surface, &server.new_layer, new_layer);
@@ -2446,6 +2492,7 @@ cleanup:
         wl_list_remove(&server.new_output.link);
         wl_list_remove(&server.new_input.link);
         wl_list_remove(&server.new_toplevel.link);
+        wl_list_remove(&server.new_idle_inhibitor.link);
         wl_list_remove(&server.new_decoration.link);
         wl_list_remove(&server.new_popup.link);
         wl_list_remove(&server.new_layer.link);
