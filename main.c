@@ -1876,7 +1876,7 @@ static void window_map(struct wl_listener *listener, void *data) {
     wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
     double x = parent_window ? parent_window->tree->node.x : server->cursor->x;
     double y = parent_window ? parent_window->tree->node.y : server->cursor->y;
-    struct output *output = window_output(server, x, y);
+    struct output *output = usable_window_output(server, x, y);
     if (output) {
         box = output->usable;
     } else {
