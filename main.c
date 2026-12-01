@@ -2926,12 +2926,13 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
 int main(int argc, char *argv[]) {
     struct server server = {0};
     int lock_fd = -1;
-    if (!parse_options(&server, &lock_fd, argc, argv)) {
-        fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
+    bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
+    if (help || !parse_options(&server, &lock_fd, argc, argv)) {
+        fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--session-menu PATH] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]\n");
-        return EXIT_FAILURE;
+        return help ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (!server.output_scale) {
         server.output_scale = 1.0f;
