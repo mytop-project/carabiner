@@ -1885,8 +1885,10 @@ static void window_map(struct wl_listener *listener, void *data) {
     int offset = 24 + (wl_list_length(&server->mapped_windows) % 8) * 24;
     int x_offset = offset < box.width / 4 ? offset : box.width / 4;
     int y_offset = offset < box.height / 4 ? offset : box.height / 4;
+    const struct wlr_box geometry = window->handle->base->geometry;
     position_window(window,
-        box.x + (x_offset > 0 ? x_offset : 0), box.y + (y_offset > 0 ? y_offset : 0));
+        box.x + display_relative_offset(x_offset, 0, box.width, geometry.width),
+        box.y + display_relative_offset(y_offset, 0, box.height, geometry.height));
     if (window->handle->requested.maximized) {
         maximize_window(window, true);
     }
