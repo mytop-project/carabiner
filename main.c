@@ -1312,6 +1312,7 @@ static int reap_children(int signal, void *data) {
         } else if (server->notifications_pid == child->pid) {
             server->notifications_pid = 0;
         } else if (server->capture_pid == child->pid) {
+            const bool grant_revoked = server->capture_window == NULL;
             server->capture_pid = 0;
             if (server->capture_stop_timer) {
                 wl_event_source_remove(server->capture_stop_timer);
@@ -1320,8 +1321,11 @@ static int reap_children(int signal, void *data) {
             stop_capture(server);
             if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
                 wlr_log(WLR_ERROR, "Window sharing client exited with status %d", WEXITSTATUS(child_status));
-            } else if (exited == child->pid && WIFSIGNALED(child_status) && WTERMSIG(child_status) != SIGTERM) {
-                wlr_log(WLR_ERROR, "Window sharing client was terminated by signal %d", WTERMSIG(child_status));
+            } else if (exited == child->pid && WIFSIGNALED(child_status)) {
+                const int signal_number = WTERMSIG(child_status);
+                if (!grant_revoked || (signal_number != SIGTERM && signal_number != SIGKILL)) {
+                    wlr_log(WLR_ERROR, "Window sharing client was terminated by signal %d", signal_number);
+                }
             }
         } else if (server->session_menu_pid == child->pid) {
             server->session_menu_pid = 0;
