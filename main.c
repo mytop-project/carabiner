@@ -95,6 +95,8 @@ struct server {
     struct wlr_cursor *cursor;
     struct wlr_xcursor_manager *cursor_theme;
     struct wlr_idle_notifier_v1 *idle_notifier;
+    struct wl_event_source *idle_lock_timer;
+    int idle_lock_delay_ms;
     struct wlr_seat *seat;
     struct wl_list devices;
     struct wl_list mapped_windows;
@@ -768,8 +770,23 @@ static void new_lock_surface(struct wl_listener *listener, void *data) {
     arrange_lock_surfaces(server);
 }
 
+static void reset_idle_lock(struct server *server) {
+    if (server->idle_lock_timer && wl_event_source_timer_update(server->idle_lock_timer,
+            server->locked ? 0 : server->idle_lock_delay_ms) < 0) {
+        wlr_log(WLR_ERROR, "Could not update the idle lock timer");
+    }
+}
+
+static void note_input_activity(struct server *server) {
+    wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+    if (!server->locked) {
+        reset_idle_lock(server);
+    }
+}
+
 static void set_locked(struct server *server, bool locked) {
     server->locked = locked;
+    reset_idle_lock(server);
     finish_window_grab(server);
     wlr_seat_pointer_end_grab(server->seat);
     wlr_seat_keyboard_end_grab(server->seat);
@@ -926,6 +943,14 @@ static void start_child(struct server *server, const char *path, enum child_kind
         server->notifications_pid = child->pid;
     }
     wl_list_insert(&server->children, &child->link);
+}
+
+static int lock_on_idle(void *data) {
+    struct server *server = data;
+    if (!server->locked && server->locker) {
+        start_child(server, server->locker, LOCKER_CHILD);
+    }
+    return 0;
 }
 
 static int reap_children(int signal, void *data) {
@@ -1785,7 +1810,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
 
 static void keyboard_key(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, key);
-    wlr_idle_notifier_v1_notify_activity(device->server->idle_notifier, device->server->seat);
+    note_input_activity(device->server);
     struct wlr_keyboard_key_event *event = data;
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
     if (keyboard_shortcut(device, keyboard, event)) {
@@ -1948,7 +1973,7 @@ static void pointer_motion(struct server *server, uint32_t time) {
 
 static void cursor_motion(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, motion);
-    wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+    note_input_activity(server);
     struct wlr_pointer_motion_event *event = data;
     wlr_cursor_move(server->cursor, &event->pointer->base, event->delta_x, event->delta_y);
     pointer_motion(server, event->time_msec);
@@ -1956,7 +1981,7 @@ static void cursor_motion(struct wl_listener *listener, void *data) {
 
 static void cursor_absolute_motion(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, absolute_motion);
-    wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+    note_input_activity(server);
     struct wlr_pointer_motion_absolute_event *event = data;
     wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
     pointer_motion(server, event->time_msec);
@@ -1964,7 +1989,7 @@ static void cursor_absolute_motion(struct wl_listener *listener, void *data) {
 
 static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
-    wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+    note_input_activity(server);
     struct wlr_pointer_button_event *event = data;
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED &&
             !wlr_seat_pointer_has_grab(server->seat)) {
@@ -1996,7 +2021,7 @@ static void cursor_button(struct wl_listener *listener, void *data) {
 
 static void cursor_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, axis);
-    wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+    note_input_activity(server);
     struct wlr_pointer_axis_event *event = data;
     wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
         event->delta, event->delta_discrete, event->source, event->relative_direction);
@@ -2174,6 +2199,14 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             *lock_fd = fd;
+        } else if (strcmp(name, "--idle-lock") == 0 && !server->idle_lock_delay_ms) {
+            char *end;
+            errno = 0;
+            long seconds = strtol(value, &end, 10);
+            if (errno || end == value || *end != '\0' || seconds < 0 || seconds > INT_MAX / 1000) {
+                return false;
+            }
+            server->idle_lock_delay_ms = (int)seconds * 1000;
         } else if (strcmp(name, "--panel-config") == 0 && !server->panel_config) {
             if (value[0] != '/' || access(value, R_OK) != 0) {
                 return false;
@@ -2203,6 +2236,7 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
         }
     }
     return (*lock_fd < 0 || !server->locker)
+        && (!server->idle_lock_delay_ms || server->locker)
         && (!!server->panel == !!server->panel_config)
         && (!server->panel_style || server->panel);
 }
@@ -2213,7 +2247,7 @@ int main(int argc, char *argv[]) {
     if (!parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--panel PATH --panel-config PATH [--panel-style PATH]] "
-            "[--notifications PATH] [--activation-environment PATH]\n");
+            "[--notifications PATH] [--activation-environment PATH] [--idle-lock SECONDS]\n");
         return EXIT_FAILURE;
     }
     wlr_log_init(WLR_INFO, NULL);
@@ -2322,6 +2356,13 @@ int main(int argc, char *argv[]) {
     if (!server.display_socket || !wlr_backend_start(backend)) {
         goto cleanup;
     }
+    if (server.idle_lock_delay_ms) {
+        server.idle_lock_timer = wl_event_loop_add_timer(loop, lock_on_idle, &server);
+        if (!server.idle_lock_timer) {
+            goto cleanup;
+        }
+        reset_idle_lock(&server);
+    }
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
     fflush(stdout);
     if (server.activation_environment) {
@@ -2337,6 +2378,10 @@ int main(int argc, char *argv[]) {
     status = EXIT_SUCCESS;
 
 cleanup:
+    if (server.idle_lock_timer) {
+        wl_event_source_remove(server.idle_lock_timer);
+        server.idle_lock_timer = NULL;
+    }
     if (status != EXIT_SUCCESS) {
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
