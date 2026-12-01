@@ -9,7 +9,7 @@
 
 extern char **environ;
 
-int spawn_session_client(pid_t *pid, const char *path, const char *display,
+int spawn_session_client(pid_t *pid, char *const command[], const char *display,
         int compositor_fd, int client_fd) {
     char display_variable[128];
     int n = snprintf(display_variable, sizeof(display_variable), "WAYLAND_DISPLAY=%s", display);
@@ -30,7 +30,7 @@ int spawn_session_client(pid_t *pid, const char *path, const char *display,
         // A nested compositor and its apps connect to different servers.
         const char *entry = environ[i];
         if (strncmp(entry, "WAYLAND_DISPLAY=", 16) && strncmp(entry, "WAYLAND_SOCKET=", 15)
-                && strncmp(entry, "DISPLAY=", 8)) {
+                && strncmp(entry, "DISPLAY=", 8) && strncmp(entry, "SWAYSOCK=", 9)) {
             environment[used++] = environ[i];
         }
     }
@@ -67,8 +67,7 @@ int spawn_session_client(pid_t *pid, const char *path, const char *display,
                 result = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
             }
             if (!result) {
-                char *const command[] = {(char *)path, NULL};
-                result = posix_spawn(pid, path, &files, &attr, command, environment);
+                result = posix_spawn(pid, command[0], &files, &attr, command, environment);
             }
             posix_spawnattr_destroy(&attr);
         }

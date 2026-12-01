@@ -42,6 +42,14 @@ LXQt. Taskbar window discovery and control still need a trusted integration.
 Droidtop's embedded desktop additionally
 needs the existing host bridge operations or negotiated replacements.
 
+The native session can start Waybar with
+`--panel /usr/bin/waybar --panel-config /path/to/native-waybar.json`
+and an optional `--panel-style` path. The panel connects on the compositor's
+public socket and discovers monitor geometry with xdg-output. The bundled
+configuration uses layer shell for panel placement and has no window
+management or Sway IPC modules. If Waybar exits, the compositor keeps
+running so the keyboard shortcuts and applications remain available.
+
 Windowcast owns capture transport and remote control. Its Wayland adapter uses
 foreign-toplevel discovery, image capture source and image-copy capture, and
 virtual pointer and keyboard. This server does not advertise those privileged

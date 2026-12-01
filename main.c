@@ -28,6 +28,7 @@
 #include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xcursor_manager.h>
+#include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/box.h>
 #include <wlr/util/log.h>
@@ -89,7 +90,8 @@ struct server {
     struct wl_list lock_surfaces;
     struct wl_list children;
     const char *display_socket, *locker, *terminal, *launcher;
-    pid_t locker_pid;
+    const char *panel, *panel_config, *panel_style;
+    pid_t locker_pid, panel_pid;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
     struct wl_client *lock_client;
@@ -668,7 +670,10 @@ static void new_lock(struct wl_listener *listener, void *data) {
 
 static bool attach_lock_client(struct server *server, int fd);
 
-static void start_child(struct server *server, const char *path, bool locker) {
+enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD };
+
+static void start_child(struct server *server, const char *path, enum child_kind kind) {
+    const bool locker = kind == LOCKER_CHILD;
     if (locker && (server->locker_pid || server->lock_client || server->lock)) {
         return;
     }
@@ -691,7 +696,16 @@ static void start_child(struct server *server, const char *path, bool locker) {
         free(child);
         return;
     }
-    int error = spawn_session_client(&child->pid, path, server->display_socket,
+    char *command[6] = {(char *)path, NULL};
+    if (kind == PANEL_CHILD) {
+        command[1] = "--config";
+        command[2] = (char *)server->panel_config;
+        if (server->panel_style) {
+            command[3] = "--style";
+            command[4] = (char *)server->panel_style;
+        }
+    }
+    int error = spawn_session_client(&child->pid, command, server->display_socket,
         connection[0], connection[1]);
     if (locker) {
         close(connection[1]);
@@ -706,6 +720,8 @@ static void start_child(struct server *server, const char *path, bool locker) {
     }
     if (locker) {
         server->locker_pid = child->pid;
+    } else if (kind == PANEL_CHILD) {
+        server->panel_pid = child->pid;
     }
     wl_list_insert(&server->children, &child->link);
 }
@@ -728,6 +744,9 @@ static int reap_children(int signal, void *data) {
             if (server->locked) {
                 wlr_log(WLR_ERROR, "Locker exited while locked; press Super+Escape to retry");
             }
+        } else if (server->panel_pid == child->pid) {
+            server->panel_pid = 0;
+            wlr_log(WLR_INFO, "Waybar exited; the compositor will continue without the panel");
         }
         wl_list_remove(&child->link);
         free(child);
@@ -1082,7 +1101,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     }
     device->swallowed_shortcuts |= shortcut;
     if (program) {
-        start_child(server, program, shortcut == LOCK_KEY);
+        start_child(server, program, shortcut == LOCK_KEY ? LOCKER_CHILD : APP_CHILD);
     } else {
         wl_display_terminate(server->display);
     }
@@ -1326,6 +1345,16 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             *lock_fd = fd;
+        } else if (strcmp(name, "--panel-config") == 0 && !server->panel_config) {
+            if (value[0] != '/' || access(value, R_OK) != 0) {
+                return false;
+            }
+            server->panel_config = value;
+        } else if (strcmp(name, "--panel-style") == 0 && !server->panel_style) {
+            if (value[0] != '/' || access(value, R_OK) != 0) {
+                return false;
+            }
+            server->panel_style = value;
         } else if (value[0] != '/' || access(value, X_OK) != 0) {
             return false;
         } else if (strcmp(name, "--locker") == 0 && !server->locker) {
@@ -1334,18 +1363,23 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->terminal = value;
         } else if (strcmp(name, "--launcher") == 0 && !server->launcher) {
             server->launcher = value;
+        } else if (strcmp(name, "--panel") == 0 && !server->panel) {
+            server->panel = value;
         } else {
             return false;
         }
     }
-    return *lock_fd < 0 || !server->locker;
+    return (*lock_fd < 0 || !server->locker)
+        && (!!server->panel == !!server->panel_config)
+        && (!server->panel_style || server->panel);
 }
 
 int main(int argc, char *argv[]) {
     struct server server = {0};
     int lock_fd = -1;
     if (!parse_options(&server, &lock_fd, argc, argv)) {
-        fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] [--launcher PATH]\n");
+        fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
+            "[--launcher PATH] [--panel PATH --panel-config PATH [--panel-style PATH]]\n");
         return EXIT_FAILURE;
     }
     wlr_log_init(WLR_INFO, NULL);
@@ -1396,7 +1430,8 @@ int main(int argc, char *argv[]) {
     struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 4);
     if (!xdg || !layer_shell || !wlr_compositor_create(server.display, 5, server.renderer)
             || !wlr_subcompositor_create(server.display)
-            || !wlr_data_device_manager_create(server.display)) {
+            || !wlr_data_device_manager_create(server.display)
+            || !wlr_xdg_output_manager_v1_create(server.display, server.layout)) {
         goto cleanup;
     }
     if ((lock_fd >= 0 || server.locker) && !install_session_lock(&server, lock_fd)) {
@@ -1428,6 +1463,9 @@ int main(int argc, char *argv[]) {
     }
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
     fflush(stdout);
+    if (server.panel) {
+        start_child(&server, server.panel, PANEL_CHILD);
+    }
     wl_display_run(server.display);
     status = EXIT_SUCCESS;
 
@@ -1437,6 +1475,9 @@ cleanup:
     }
     if (server.locker_pid) {
         kill(server.locker_pid, SIGTERM);
+    }
+    if (server.panel_pid) {
+        kill(server.panel_pid, SIGTERM);
     }
     wl_display_destroy_clients(server.display);
     struct child_process *child, *next;
