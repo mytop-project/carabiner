@@ -97,7 +97,9 @@ Windowcast owns capture transport and remote control. To allow a local
 one-window grant, start the compositor with `--capture-client` pointing to
 an absolute trusted launcher that opens the inherited `WAYLAND_SOCKET`.
 Focus a window and press **Super+Shift+S** to start or stop sharing.
-A red border marks the shared window locally and stays out of the video.
+A red border marks the window with an active capture grant and stays out of
+the video. The production Droidtop Agent logs separately when its listener
+is ready for trusted devices.
 The dedicated connection can discover only the selected window and can
 bind only its capture protocols and SHM. It gets no output listing,
 desktop capture, seat, clipboard, or remote-input authority.

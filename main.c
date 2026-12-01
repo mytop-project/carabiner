@@ -1520,7 +1520,7 @@ static void toggle_capture(struct server *server) {
     server->capture_window = target;
     server->capture_pid = child->pid;
     wl_list_insert(&server->children, &child->link);
-    wlr_log(WLR_INFO, "Sharing focused window; press Super+Shift+S to stop");
+    wlr_log(WLR_INFO, "Capture access granted for the focused window; press Super+Shift+S to revoke it");
 }
 
 static struct output *nearest_output(struct server *server, double x, double y, bool usable) {
