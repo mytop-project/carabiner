@@ -2961,6 +2961,12 @@ static void cursor_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, axis);
     note_input_activity(server);
     struct wlr_pointer_axis_event *event = data;
+    // Workspace switches clear pointer focus even if the cursor stays still.
+    if (!server->seat->pointer_state.focused_surface &&
+            server->seat->pointer_state.button_count == 0 &&
+            !wlr_seat_pointer_has_grab(server->seat)) {
+        pointer_motion(server, event->time_msec);
+    }
     wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
         event->delta, event->delta_discrete, event->source, event->relative_direction);
 }
