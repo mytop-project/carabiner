@@ -35,6 +35,7 @@
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_xcursor_manager.h>
+#include <wlr/types/wlr_xdg_activation_v1.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_foreign_registry.h>
 #include <wlr/types/wlr_xdg_foreign_v2.h>
@@ -129,6 +130,8 @@ struct server {
     bool locked, lock_acknowledged, untracked_output;
     struct wl_listener new_output, new_input, new_toplevel, new_popup;
     struct wl_listener new_decoration;
+    struct wlr_xdg_activation_v1 *activation;
+    struct wl_listener new_activation_token, request_activation;
     struct wl_listener new_layer, layout_change;
     struct wl_listener new_lock, lock_surface, lock_unlock, lock_destroy, lock_client_destroy;
     struct wl_listener panel_client_destroy;
@@ -670,6 +673,13 @@ static void restore_minimized_window(struct server *server) {
     }
 }
 
+static void revoke_activation_tokens(struct server *server) {
+    struct wlr_xdg_activation_token_v1 *token;
+    wl_list_for_each(token, &server->activation->tokens, link) {
+        token->data = NULL;
+    }
+}
+
 static void select_workspace(struct server *server, unsigned workspace, bool move_window) {
     if (server->locked || server->focused_layer || workspace >= WORKSPACE_COUNT
             || workspace == server->workspace) {
@@ -686,6 +696,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
         }
     }
     server->workspace = workspace;
+    revoke_activation_tokens(server);
     finish_window_grab(server);
     raise_fullscreen(server, NULL);
     workspace_server_set_active(server->workspaces, workspace);
@@ -799,6 +810,9 @@ static void note_input_activity(struct server *server) {
 
 static void set_locked(struct server *server, bool locked) {
     server->locked = locked;
+    if (locked) {
+        revoke_activation_tokens(server);
+    }
     update_idle_inhibition(server);
     reset_idle_lock(server);
     finish_window_grab(server);
@@ -2118,6 +2132,40 @@ static bool client_controls_cursor(const struct server *server, const struct wlr
         && server->seat->pointer_state.focused_client == client;
 }
 
+static void new_activation_token(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_activation_token);
+    struct wlr_xdg_activation_token_v1 *token = data;
+    if (server->locked || token->seat != server->seat || !token->surface) {
+        return;
+    }
+    struct wlr_surface *keyboard = server->seat->keyboard_state.focused_surface;
+    struct wlr_surface *pointer = server->seat->pointer_state.focused_surface;
+    if (token->surface != keyboard && token->surface != pointer) {
+        return;
+    }
+    struct wl_client *client = wl_resource_get_client(token->surface->resource);
+    struct wlr_seat_client *seat_client = wlr_seat_client_for_wl_client(server->seat, client);
+    if (seat_client && wlr_seat_client_validate_event_serial(seat_client, token->serial)) {
+        token->data = server;
+    }
+}
+
+static void request_activation(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, request_activation);
+    const struct wlr_xdg_activation_v1_request_activate_event *event = data;
+    if (server->locked || exclusive_layer(server) || event->token->data != server || !event->surface->mapped) {
+        return;
+    }
+    struct wlr_xdg_toplevel *toplevel = wlr_xdg_toplevel_try_from_wlr_surface(event->surface);
+    struct wlr_scene_tree *contents = toplevel ? toplevel->base->data : NULL;
+    const struct focus_target *target = contents ? contents->node.parent->node.data : NULL;
+    struct window *window = target ? target->window : NULL;
+    if (window && window->workspace == server->workspace) {
+        restore_window(window);
+        focus_window(server, window);
+    }
+}
+
 static void set_cursor(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, set_cursor);
     struct wlr_seat_pointer_request_set_cursor_event *event = data;
@@ -2378,11 +2426,12 @@ int main(int argc, char *argv[]) {
     wlr_cursor_attach_output_layout(server.cursor, server.layout);
     wlr_cursor_set_xcursor(server.cursor, server.cursor_theme, "default");
     struct wlr_xdg_shell *xdg = wlr_xdg_shell_create(server.display, 6);
+    server.activation = wlr_xdg_activation_v1_create(server.display);
     struct wlr_cursor_shape_manager_v1 *cursor_shape = wlr_cursor_shape_manager_v1_create(server.display, 1);
     struct wlr_xdg_foreign_registry *foreign_registry = wlr_xdg_foreign_registry_create(server.display);
     struct wlr_xdg_decoration_manager_v1 *decorations = wlr_xdg_decoration_manager_v1_create(server.display);
     struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 4);
-    if (!xdg || !cursor_shape || !decorations || !layer_shell || !foreign_registry
+    if (!xdg || !server.activation || !cursor_shape || !decorations || !layer_shell || !foreign_registry
             || !wlr_xdg_foreign_v2_create(server.display, foreign_registry)
             || !wlr_compositor_create(server.display, 5, server.renderer)
             || !wlr_subcompositor_create(server.display)
@@ -2413,6 +2462,9 @@ int main(int argc, char *argv[]) {
     listen(&backend->events.new_output, &server.new_output, new_output);
     listen(&backend->events.new_input, &server.new_input, new_input);
     listen(&xdg->events.new_toplevel, &server.new_toplevel, new_toplevel);
+    server.activation->token_timeout_msec = 5000;
+    listen(&server.activation->events.new_token, &server.new_activation_token, new_activation_token);
+    listen(&server.activation->events.request_activate, &server.request_activation, request_activation);
     listen(&server.idle_inhibit->events.new_inhibitor, &server.new_idle_inhibitor, new_idle_inhibitor);
     listen(&decorations->events.new_toplevel_decoration, &server.new_decoration, new_decoration);
     listen(&xdg->events.new_popup, &server.new_popup, new_popup);
@@ -2492,6 +2544,8 @@ cleanup:
         wl_list_remove(&server.new_output.link);
         wl_list_remove(&server.new_input.link);
         wl_list_remove(&server.new_toplevel.link);
+        wl_list_remove(&server.new_activation_token.link);
+        wl_list_remove(&server.request_activation.link);
         wl_list_remove(&server.new_idle_inhibitor.link);
         wl_list_remove(&server.new_decoration.link);
         wl_list_remove(&server.new_popup.link);
