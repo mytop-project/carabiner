@@ -948,6 +948,7 @@ static void set_locked(struct server *server, bool locked) {
         update_window_suspension(window);
     }
 
+    bool enabled_output = false;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
         output->lock_frame_pending = false;
@@ -963,6 +964,7 @@ static void set_locked(struct server *server, bool locked) {
             }
             if (wlr_output_commit_state(output->handle, &state)) {
                 output->deferred_enable = false;
+                enabled_output = true;
             } else {
                 wlr_log(WLR_ERROR, "Could not enable %s after unlock", output->handle->name);
             }
@@ -978,6 +980,11 @@ static void set_locked(struct server *server, bool locked) {
         wlr_seat_set_selection(server->seat, NULL, serial);
         wlr_seat_set_primary_selection(server->seat, NULL, serial);
     } else {
+        if (enabled_output) {
+            arrange_layers(server);
+            recover_floating_windows(server);
+            sync_taskbar_windows(server);
+        }
         restore_focus(server);
         recover_panel(server);
     }
