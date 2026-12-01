@@ -1,0 +1,7 @@
+[mytop-unstable]
+name=Mytop Unstable for Fedora
+baseurl=https://mytop-project.github.io/mytop-compositor/unstable/$releasever/$basearch/
+enabled=0
+gpgcheck=0
+repo_gpgcheck=0
+skip_if_unavailable=0
