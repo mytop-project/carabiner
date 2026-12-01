@@ -1593,6 +1593,19 @@ static void sync_taskbar_windows(struct server *server) {
     }
 }
 
+static struct output *usable_window_output(struct server *server, double x, double y) {
+    struct output *output = window_output(server, x, y);
+    if (output && output->usable.width > 0 && output->usable.height > 0) {
+        return output;
+    }
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->handle->enabled && output->usable.width > 0 && output->usable.height > 0) {
+            return output;
+        }
+    }
+    return NULL;
+}
+
 static void recover_floating_window(struct window *window) {
     struct server *server = window->server;
     struct wlr_scene_node *node = &window->tree->node;
@@ -1601,17 +1614,7 @@ static void recover_floating_window(struct window *window) {
     if (tracked && tracked->handle->enabled) {
         return;
     }
-    struct output *target = window_output(server, server->cursor->x, server->cursor->y);
-    if (!target || target->usable.width <= 0 || target->usable.height <= 0) {
-        target = NULL;
-        struct output *candidate;
-        wl_list_for_each(candidate, &server->outputs, link) {
-            if (candidate->handle->enabled && candidate->usable.width > 0 && candidate->usable.height > 0) {
-                target = candidate;
-                break;
-            }
-        }
-    }
+    struct output *target = usable_window_output(server, server->cursor->x, server->cursor->y);
     if (!target) {
         return;
     }
@@ -1655,7 +1658,8 @@ static void update_window_area(struct window *window) {
     struct wlr_output *preferred = window->fullscreen ? window->handle->requested.fullscreen_output : NULL;
     struct output *output = output_for(server, preferred);
     if (!output || !output->handle->enabled) {
-        output = window_output(server, node->x, node->y);
+        output = window->fullscreen ? window_output(server, node->x, node->y)
+            : usable_window_output(server, node->x, node->y);
     }
     if (output) configure_window_on_output(window, output);
 }
