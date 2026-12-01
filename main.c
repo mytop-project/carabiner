@@ -104,7 +104,8 @@ struct server {
     struct wl_list children;
     const char *display_socket, *locker, *terminal, *launcher;
     const char *panel, *panel_config, *panel_style;
-    pid_t locker_pid, panel_pid;
+    const char *notifications;
+    pid_t locker_pid, panel_pid, notifications_pid;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
     struct wl_client *lock_client;
@@ -816,7 +817,7 @@ static void new_lock(struct wl_listener *listener, void *data) {
 static bool attach_lock_client(struct server *server, int fd);
 static bool attach_panel_client(struct server *server, int fd);
 
-enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD };
+enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD };
 
 static void start_child(struct server *server, const char *path, enum child_kind kind) {
     if (kind == PANEL_CHILD && (server->panel_pid || server->panel_client)) {
@@ -875,6 +876,8 @@ static void start_child(struct server *server, const char *path, enum child_kind
         server->locker_pid = child->pid;
     } else if (kind == PANEL_CHILD) {
         server->panel_pid = child->pid;
+    } else if (kind == NOTIFICATIONS_CHILD) {
+        server->notifications_pid = child->pid;
     }
     wl_list_insert(&server->children, &child->link);
 }
@@ -903,6 +906,8 @@ static int reap_children(int signal, void *data) {
                 wl_client_destroy(server->panel_client);
             }
             wlr_log(WLR_INFO, "Waybar exited; press Super+Shift+P to relaunch the panel");
+        } else if (server->notifications_pid == child->pid) {
+            server->notifications_pid = 0;
         }
         wl_list_remove(&child->link);
         free(child);
@@ -1975,6 +1980,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->launcher = value;
         } else if (strcmp(name, "--panel") == 0 && !server->panel) {
             server->panel = value;
+        } else if (strcmp(name, "--notifications") == 0 && !server->notifications) {
+            server->notifications = value;
         } else {
             return false;
         }
@@ -1989,7 +1996,8 @@ int main(int argc, char *argv[]) {
     int lock_fd = -1;
     if (!parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
-            "[--launcher PATH] [--panel PATH --panel-config PATH [--panel-style PATH]]\n");
+            "[--launcher PATH] [--panel PATH --panel-config PATH [--panel-style PATH]] "
+            "[--notifications PATH]\n");
         return EXIT_FAILURE;
     }
     wlr_log_init(WLR_INFO, NULL);
@@ -2092,6 +2100,9 @@ int main(int argc, char *argv[]) {
     if (server.panel) {
         start_child(&server, server.panel, PANEL_CHILD);
     }
+    if (server.notifications) {
+        start_child(&server, server.notifications, NOTIFICATIONS_CHILD);
+    }
     wl_display_run(server.display);
     status = EXIT_SUCCESS;
 
@@ -2104,6 +2115,9 @@ cleanup:
     }
     if (server.panel_pid) {
         kill(server.panel_pid, SIGTERM);
+    }
+    if (server.notifications_pid) {
+        kill(server.notifications_pid, SIGTERM);
     }
     wl_display_destroy_clients(server.display);
     struct child_process *child, *next;
