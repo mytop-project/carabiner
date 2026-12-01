@@ -460,6 +460,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     arrange_layers(output->server);
     recover_floating_windows(output->server);
     sync_taskbar_windows(output->server);
+    arrange_lock_surfaces(output->server);
     acknowledge_lock(output->server);
     free(output);
 }
@@ -1417,7 +1418,8 @@ static void recover_floating_window(struct window *window) {
     struct server *server = window->server;
     struct wlr_scene_node *node = &window->tree->node;
     struct wlr_output *current = wlr_output_layout_output_at(server->layout, node->x, node->y);
-    if (current && current->enabled && output_for(server, current)) {
+    struct output *tracked = output_for(server, current);
+    if (tracked && tracked->handle->enabled) {
         return;
     }
     struct output *target = window_output(server, server->cursor->x, server->cursor->y);
@@ -1444,8 +1446,8 @@ static void update_window_area(struct window *window) {
     struct wlr_scene_node *node = &window->tree->node;
     struct server *server = window->server;
     struct wlr_output *preferred = window->fullscreen ? window->handle->requested.fullscreen_output : NULL;
-    struct output *output = preferred && preferred->enabled ? output_for(server, preferred) : NULL;
-    if (!output) {
+    struct output *output = output_for(server, preferred);
+    if (!output || !output->handle->enabled) {
         output = window_output(server, node->x, node->y);
     }
     if (!output) {
