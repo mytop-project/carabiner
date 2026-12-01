@@ -242,7 +242,7 @@ struct layer {
 struct popup {
     struct server *server;
     struct wlr_xdg_popup *handle;
-    struct wl_listener commit, destroy;
+    struct wl_listener commit, reposition, destroy;
 };
 
 struct window_decoration {
@@ -2201,11 +2201,18 @@ static void popup_commit(struct wl_listener *listener, void *data) {
     }
 }
 
+static void popup_reposition(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct popup *popup = wl_container_of(listener, popup, reposition);
+    fit_popup_to_display(popup);
+}
+
 static void popup_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct popup *popup = wl_container_of(listener, popup, destroy);
     popup->handle->base->data = NULL;
     wl_list_remove(&popup->commit.link);
+    wl_list_remove(&popup->reposition.link);
     wl_list_remove(&popup->destroy.link);
     free(popup);
 }
@@ -2225,6 +2232,7 @@ static void attach_popup(struct server *server, struct wlr_xdg_popup *handle, st
     popup->server = server;
     popup->handle = handle;
     listen(&handle->base->surface->events.commit, &popup->commit, popup_commit);
+    listen(&handle->events.reposition, &popup->reposition, popup_reposition);
     listen(&handle->events.destroy, &popup->destroy, popup_destroy);
 }
 
