@@ -33,6 +33,8 @@
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
+#include <wlr/types/wlr_xdg_foreign_registry.h>
+#include <wlr/types/wlr_xdg_foreign_v2.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/box.h>
@@ -1304,10 +1306,16 @@ static void window_map(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, map);
     struct wlr_box box;
     struct server *server = window->server;
-    window->workspace = server->workspace;
+    struct wlr_xdg_toplevel *parent = window->handle->parent;
+    struct wlr_scene_tree *parent_contents = parent ? parent->base->data : NULL;
+    const struct focus_target *parent_target = parent_contents ? parent_contents->node.parent->node.data : NULL;
+    struct window *parent_window = parent_target ? parent_target->window : NULL;
+    window->workspace = parent_window ? parent_window->workspace : server->workspace;
     window->minimized = false;
-    wlr_scene_node_set_enabled(&window->tree->node, true);
-    struct output *output = window_output(server, server->cursor->x, server->cursor->y);
+    wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
+    double x = parent_window ? parent_window->tree->node.x : server->cursor->x;
+    double y = parent_window ? parent_window->tree->node.y : server->cursor->y;
+    struct output *output = window_output(server, x, y);
     if (output) {
         box = output->usable;
     } else {
@@ -1324,7 +1332,11 @@ static void window_map(struct wl_listener *listener, void *data) {
     if (window->handle->requested.fullscreen) {
         fullscreen_window(window);
     }
-    focus_window(server, window);
+    if (window_visible(window)) {
+        focus_window(server, window);
+    } else {
+        wl_list_insert(&server->mapped_windows, &window->mapped_link);
+    }
     update_window_suspension(window);
 }
 
@@ -2227,9 +2239,12 @@ int main(int argc, char *argv[]) {
     wlr_cursor_attach_output_layout(server.cursor, server.layout);
     wlr_cursor_set_xcursor(server.cursor, server.cursor_theme, "default");
     struct wlr_xdg_shell *xdg = wlr_xdg_shell_create(server.display, 6);
+    struct wlr_xdg_foreign_registry *foreign_registry = wlr_xdg_foreign_registry_create(server.display);
     struct wlr_xdg_decoration_manager_v1 *decorations = wlr_xdg_decoration_manager_v1_create(server.display);
     struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 4);
-    if (!xdg || !decorations || !layer_shell || !wlr_compositor_create(server.display, 5, server.renderer)
+    if (!xdg || !decorations || !layer_shell || !foreign_registry
+            || !wlr_xdg_foreign_v2_create(server.display, foreign_registry)
+            || !wlr_compositor_create(server.display, 5, server.renderer)
             || !wlr_subcompositor_create(server.display)
             || !wlr_viewporter_create(server.display)
             || !wlr_data_device_manager_create(server.display)
