@@ -2543,10 +2543,11 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     note_input_activity(device->server);
     struct wlr_keyboard_key_event *event = data;
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+    // Shortcuts can change focus, so the new client needs this keyboard's state.
+    wlr_seat_set_keyboard(device->server->seat, keyboard);
     if (keyboard_shortcut(device, keyboard, event)) {
         return;
     }
-    wlr_seat_set_keyboard(device->server->seat, keyboard);
     wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
 }
 
