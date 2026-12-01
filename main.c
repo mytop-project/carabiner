@@ -147,7 +147,7 @@ struct server {
     pid_t locker_pid, panel_pid, notifications_pid;
     pid_t capture_pid;
     pid_t desktop_session_pid, session_menu_pid;
-    bool desktop_session_failed;
+    int desktop_session_status;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
     struct wl_client *lock_client;
@@ -1208,10 +1208,17 @@ static int reap_children(int signal, void *data) {
             server->session_menu_pid = 0;
         } else if (server->desktop_session_pid == child->pid) {
             server->desktop_session_pid = 0;
-            server->desktop_session_failed = exited != child->pid
-                || !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0;
-            if (server->desktop_session_failed) {
-                wlr_log(WLR_ERROR, "Desktop session exited unsuccessfully");
+            if (exited == child->pid && WIFEXITED(child_status)) {
+                server->desktop_session_status = WEXITSTATUS(child_status);
+                if (server->desktop_session_status != 0) {
+                    wlr_log(WLR_ERROR, "Desktop session exited with status %d", server->desktop_session_status);
+                }
+            } else if (exited == child->pid && WIFSIGNALED(child_status)) {
+                server->desktop_session_status = 128 + WTERMSIG(child_status);
+                wlr_log(WLR_ERROR, "Desktop session was terminated by signal %d", WTERMSIG(child_status));
+            } else {
+                server->desktop_session_status = EXIT_FAILURE;
+                wlr_log(WLR_ERROR, "Could not determine the desktop session exit status");
             }
             wl_display_terminate(server->display);
         }
@@ -3237,14 +3244,14 @@ int main(int argc, char *argv[]) {
         }
     }
     wl_display_run(server.display);
-    status = server.desktop_session_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+    status = server.desktop_session_status;
 
 cleanup:
     if (server.idle_lock_timer) {
         wl_event_source_remove(server.idle_lock_timer);
         server.idle_lock_timer = NULL;
     }
-    if (status != EXIT_SUCCESS && !server.desktop_session_failed) {
+    if (status != EXIT_SUCCESS && server.desktop_session_status == 0) {
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
     if (server.locker_pid) {
