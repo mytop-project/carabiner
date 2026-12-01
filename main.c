@@ -28,6 +28,7 @@
 #include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xcursor_manager.h>
+#include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/box.h>
@@ -109,6 +110,7 @@ struct server {
     struct wlr_session_lock_v1 *lock;
     bool locked, lock_acknowledged, untracked_output;
     struct wl_listener new_output, new_input, new_toplevel, new_popup;
+    struct wl_listener new_decoration;
     struct wl_listener new_layer, layout_change;
     struct wl_listener new_lock, lock_surface, lock_unlock, lock_destroy, lock_client_destroy;
     struct wl_listener panel_client_destroy;
@@ -169,6 +171,11 @@ struct layer {
 struct popup {
     struct wlr_xdg_popup *handle;
     struct wl_listener commit, destroy;
+};
+
+struct window_decoration {
+    struct wlr_xdg_toplevel_decoration_v1 *handle;
+    struct wl_listener request_mode, commit, destroy;
 };
 
 struct lock_surface {
@@ -1209,6 +1216,51 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     free(window);
 }
 
+static void choose_decoration_mode(struct window_decoration *decoration) {
+    if (decoration->handle->toplevel->base->initialized) {
+        wlr_xdg_toplevel_decoration_v1_set_mode(
+            decoration->handle, WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    }
+}
+
+static void decoration_request_mode(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window_decoration *decoration = wl_container_of(listener, decoration, request_mode);
+    choose_decoration_mode(decoration);
+}
+
+static void decoration_commit(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window_decoration *decoration = wl_container_of(listener, decoration, commit);
+    if (decoration->handle->toplevel->base->initial_commit) {
+        choose_decoration_mode(decoration);
+    }
+}
+
+static void decoration_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window_decoration *decoration = wl_container_of(listener, decoration, destroy);
+    wl_list_remove(&decoration->request_mode.link);
+    wl_list_remove(&decoration->commit.link);
+    wl_list_remove(&decoration->destroy.link);
+    free(decoration);
+}
+
+static void new_decoration(struct wl_listener *listener, void *data) {
+    (void)listener;
+    struct wlr_xdg_toplevel_decoration_v1 *handle = data;
+    struct window_decoration *decoration = calloc(1, sizeof(*decoration));
+    if (!decoration) {
+        wl_resource_post_no_memory(handle->resource);
+        return;
+    }
+    decoration->handle = handle;
+    listen(&handle->events.request_mode, &decoration->request_mode, decoration_request_mode);
+    listen(&handle->toplevel->base->surface->events.commit, &decoration->commit, decoration_commit);
+    listen(&handle->events.destroy, &decoration->destroy, decoration_destroy);
+    choose_decoration_mode(decoration);
+}
+
 static void new_toplevel(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_toplevel);
     struct wlr_xdg_toplevel *handle = data;
@@ -1916,8 +1968,9 @@ int main(int argc, char *argv[]) {
     wlr_cursor_attach_output_layout(server.cursor, server.layout);
     wlr_cursor_set_xcursor(server.cursor, server.cursor_theme, "default");
     struct wlr_xdg_shell *xdg = wlr_xdg_shell_create(server.display, 6);
+    struct wlr_xdg_decoration_manager_v1 *decorations = wlr_xdg_decoration_manager_v1_create(server.display);
     struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 4);
-    if (!xdg || !layer_shell || !wlr_compositor_create(server.display, 5, server.renderer)
+    if (!xdg || !decorations || !layer_shell || !wlr_compositor_create(server.display, 5, server.renderer)
             || !wlr_subcompositor_create(server.display)
             || !wlr_data_device_manager_create(server.display)
             || !wlr_xdg_output_manager_v1_create(server.display, server.layout)) {
@@ -1940,6 +1993,7 @@ int main(int argc, char *argv[]) {
     listen(&backend->events.new_output, &server.new_output, new_output);
     listen(&backend->events.new_input, &server.new_input, new_input);
     listen(&xdg->events.new_toplevel, &server.new_toplevel, new_toplevel);
+    listen(&decorations->events.new_toplevel_decoration, &server.new_decoration, new_decoration);
     listen(&xdg->events.new_popup, &server.new_popup, new_popup);
     listen(&layer_shell->events.new_surface, &server.new_layer, new_layer);
     listen(&server.layout->events.change, &server.layout_change, layout_changed);
@@ -1993,6 +2047,7 @@ cleanup:
         wl_list_remove(&server.new_output.link);
         wl_list_remove(&server.new_input.link);
         wl_list_remove(&server.new_toplevel.link);
+        wl_list_remove(&server.new_decoration.link);
         wl_list_remove(&server.new_popup.link);
         wl_list_remove(&server.new_layer.link);
         wl_list_remove(&server.layout_change.link);
