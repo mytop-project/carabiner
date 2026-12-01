@@ -1582,6 +1582,13 @@ static void update_window_area(struct window *window) {
     if (output) configure_window_on_output(window, output);
 }
 
+static int display_relative_offset(int position, int origin, int available, int size) {
+    const int64_t offset = (int64_t)position - origin;
+    const int limit = available - (size > 0 ? size : 1);
+    if (offset <= 0 || limit <= 0) return 0;
+    return offset < limit ? (int)offset : limit;
+}
+
 static void move_window_to_next_display(struct window *window) {
     if (window->fullscreen) return;
     struct server *server = window->server;
@@ -1605,12 +1612,23 @@ static void move_window_to_next_display(struct window *window) {
     if (!target) return;
     if (server->grabbed_window == window) finish_window_grab(server);
     window->resize_anchor_edges = WLR_EDGE_NONE;
+    struct wlr_box floating = window->maximized ? window->restored : window->handle->base->geometry;
+    if (!window->maximized) {
+        floating.x = node->x;
+        floating.y = node->y;
+    }
+    int x = target->usable.x;
+    int y = target->usable.y;
+    if (current) {
+        x += display_relative_offset(floating.x, current->usable.x, target->usable.width, floating.width);
+        y += display_relative_offset(floating.y, current->usable.y, target->usable.height, floating.height);
+    }
     if (window->maximized) {
-        window->restored.x = target->usable.x;
-        window->restored.y = target->usable.y;
+        window->restored.x = x;
+        window->restored.y = y;
         configure_window_on_output(window, target);
     } else {
-        position_window(window, target->usable.x, target->usable.y);
+        position_window(window, x, y);
     }
 }
 
