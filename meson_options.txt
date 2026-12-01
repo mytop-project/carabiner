@@ -1,0 +1,5 @@
+option(
+  'wlroots_source_dir',
+  type: 'string',
+  description: 'Path to matching wlroots source when the layer-shell protocol header is not installed',
+)

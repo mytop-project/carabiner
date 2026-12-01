@@ -8,7 +8,9 @@ boundary.
 It uses wlroots backend discovery for direct DRM/KMS and nested Wayland. It can
 also start with wlroots' headless backend. It enables outputs, draws xdg-shell
 windows and popups, forwards pointer and keyboard input, and provides the normal
-Wayland seat clipboard within a session. It prints its new `WAYLAND_DISPLAY`
+Wayland seat clipboard within a session. Layer-shell surfaces support panel
+and launcher placement, per-output exclusive zones, keyboard focus, and
+popups attached with `get_popup`. It prints its new `WAYLAND_DISPLAY`
 on standard output after the backend starts. A nested client can use that
 socket independently of the parent display.
 
@@ -16,10 +18,12 @@ socket independently of the parent display.
 
 The build needs Meson, Ninja, a C compiler, pkg-config, and the Wayland server,
 Wayland protocols, wlroots 0.19, and xkbcommon development packages. It generates
-the xdg-shell server header with `wayland-scanner`.
+protocol server headers with `wayland-scanner`. When the wlroots package omits
+the layer-shell protocol header, point Meson at a matching wlroots source
+checkout for its XML.
 
 ```sh
-meson setup /tmp/mytop-compositor-build native/compositor
+meson setup /tmp/mytop-compositor-build native/compositor -Dwlroots_source_dir=/path/to/wlroots
 meson compile -C /tmp/mytop-compositor-build
 WLR_BACKENDS=wayland /tmp/mytop-compositor-build/mytop-compositor
 ```
@@ -31,9 +35,11 @@ wlroots accepts `WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1`.
 ## Session and integration boundaries
 
 The current compositor has basic window placement and click-to-focus. The
-native desktop session should keep its provisional backend until the new
-compositor supports layer shell and exclusive zones, a usable window and
-workspace workflow, and session lock. Droidtop's embedded desktop additionally
+native desktop session should keep its provisional backend until the layer-shell
+panel and launcher work end to end alongside a usable window and workspace
+workflow and session lock. The layer-shell path has not been verified with
+LXQt. Taskbar window discovery and control still need a trusted integration.
+Droidtop's embedded desktop additionally
 needs the existing host bridge operations or negotiated replacements.
 
 Windowcast owns capture transport and remote control. Its Wayland adapter uses
@@ -41,9 +47,12 @@ foreign-toplevel discovery, image capture source and image-copy capture, and
 virtual pointer and keyboard. This server does not advertise those privileged
 globals. A future integration must bind discovery, capture, clipboard transfer
 and input to authorized clients and scopes, and revoke grants when a session
-ends. The standard seat clipboard here serves a single session without
-compartment isolation. Fibrewall and the container engine own the enforcement
-and workload lifecycle outside this display server.
+ends. Any local client in this session can create a layer overlay and request
+exclusive keyboard focus. The seat clipboard is also session-wide. Use this
+configuration only for mutually trusted clients. A cross-compartment display
+requires authenticated filtering of privileged globals. Fibrewall and the
+container engine own enforcement and workload lifecycle outside this display
+server.
 
 See [tracker #919](https://github.com/mytop-project/tracker/issues/919) and the
 [wlroots API reference](https://wlroots.pages.freedesktop.org/wlroots/).
