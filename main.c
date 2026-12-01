@@ -53,7 +53,7 @@ enum scene_layer {
 enum shortcut_key {
     LOCK_KEY = 1 << 0, TERMINAL_KEY = 1 << 1, LAUNCHER_KEY = 1 << 2, EXIT_KEY = 1 << 3,
     SWITCH_KEY = 1 << 4, CLOSE_KEY = 1 << 5,
-    WORKSPACE_KEY = 1 << 6,
+    MINIMIZE_KEY = 1 << 6, WORKSPACE_KEY = 1 << 7,
 };
 
 #define WORKSPACE_COUNT 5
@@ -69,6 +69,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_E: return EXIT_KEY;
     case KEY_TAB: return SWITCH_KEY;
     case KEY_Q: return CLOSE_KEY;
+    case KEY_M: return MINIMIZE_KEY;
     default: return 0;
     }
 }
@@ -149,9 +150,10 @@ struct window {
     struct wlr_box resize_anchor;
     uint32_t resize_anchor_edges, resize_final_serial;
     bool resize_ending;
-    bool maximized, fullscreen;
+    bool maximized, fullscreen, minimized;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
     struct wl_listener request_resize;
+    struct wl_listener request_minimize;
 };
 
 struct layer {
@@ -473,7 +475,7 @@ static void focus_layer(struct server *server, struct layer *layer) {
 static struct window *next_workspace_window(struct server *server, struct wl_list *after) {
     for (struct wl_list *link = after->next; link != &server->mapped_windows; link = link->next) {
         struct window *window = wl_container_of(link, window, mapped_link);
-        if (window->workspace == server->workspace) {
+        if (window->workspace == server->workspace && !window->minimized) {
             return window;
         }
     }
@@ -530,9 +532,13 @@ static void restore_focus(struct server *server) {
     }
 }
 
+static bool window_visible(const struct window *window) {
+    return window->workspace == window->server->workspace && !window->minimized;
+}
+
 static void update_window_suspension(struct window *window) {
     const struct server *server = window->server;
-    bool suspended = server->locked || window->workspace != server->workspace;
+    bool suspended = server->locked || !window_visible(window);
     if (window->handle->scheduled.suspended != suspended) {
         wlr_xdg_toplevel_set_suspended(window->handle, suspended);
     }
@@ -546,6 +552,48 @@ static void finish_window_grab(struct server *server) {
     }
     server->grabbed_window = NULL;
     server->resize_edges = WLR_EDGE_NONE;
+}
+
+static void minimize_window(struct window *window) {
+    struct server *server = window->server;
+    if (server->locked || !window_visible(window) || !window->handle->base->surface->mapped) {
+        return;
+    }
+    bool was_focused = next_workspace_window(server, &server->mapped_windows) == window;
+    if (server->grabbed_window == window) {
+        finish_window_grab(server);
+    }
+    if (server->front_fullscreen == window) {
+        raise_fullscreen(server, NULL);
+    }
+    window->minimized = true;
+    wl_list_remove(&window->mapped_link);
+    wl_list_insert(&server->mapped_windows, &window->mapped_link);
+    wlr_scene_node_set_enabled(&window->tree->node, false);
+    wlr_xdg_toplevel_set_activated(window->handle, false);
+    update_window_suspension(window);
+    struct wlr_surface *pointer = server->seat->pointer_state.focused_surface;
+    if (pointer && wlr_surface_get_root_surface(pointer) == window->handle->base->surface) {
+        wlr_seat_pointer_end_grab(server->seat);
+        wlr_seat_pointer_clear_focus(server->seat);
+    }
+    if (was_focused && !server->focused_layer) {
+        wlr_seat_keyboard_end_grab(server->seat);
+        restore_focus(server);
+    }
+}
+
+static void restore_minimized_window(struct server *server) {
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->workspace == server->workspace && window->minimized) {
+            window->minimized = false;
+            wlr_scene_node_set_enabled(&window->tree->node, true);
+            update_window_suspension(window);
+            focus_window(server, window);
+            return;
+        }
+    }
 }
 
 static void select_workspace(struct server *server, unsigned workspace, bool move_window) {
@@ -573,7 +621,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
     wlr_seat_keyboard_clear_focus(server->seat);
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        wlr_scene_node_set_enabled(&window->tree->node, window->workspace == workspace);
+        wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
         update_window_suspension(window);
     }
     restore_focus(server);
@@ -999,6 +1047,12 @@ static void request_move(struct wl_listener *listener, void *data) {
     begin_window_grab(window, event->seat, event->serial);
 }
 
+static void request_minimize(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_minimize);
+    minimize_window(window);
+}
+
 static void request_resize(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, request_resize);
     const struct wlr_xdg_toplevel_resize_event *event = data;
@@ -1027,6 +1081,7 @@ static void window_map(struct wl_listener *listener, void *data) {
     struct wlr_box box;
     struct server *server = window->server;
     window->workspace = server->workspace;
+    window->minimized = false;
     wlr_scene_node_set_enabled(&window->tree->node, true);
     update_window_suspension(window);
     struct output *output = window_output(server, server->cursor->x, server->cursor->y);
@@ -1077,7 +1132,8 @@ static void window_commit(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, commit);
     if (window->handle->base->initial_commit) {
         wlr_xdg_toplevel_set_wm_capabilities(window->handle,
-            WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
+            WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
+                | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE);
         wlr_xdg_toplevel_set_size(window->handle, 0, 0);
     }
     if (window->resize_anchor_edges && window->handle->base->surface->mapped) {
@@ -1117,6 +1173,7 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&window->request_fullscreen.link);
     wl_list_remove(&window->request_move.link);
     wl_list_remove(&window->request_resize.link);
+    wl_list_remove(&window->request_minimize.link);
     wlr_scene_node_destroy(&window->tree->node);
     free(window);
 }
@@ -1157,6 +1214,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     listen(&handle->events.request_fullscreen, &window->request_fullscreen, request_fullscreen);
     listen(&handle->events.request_move, &window->request_move, request_move);
     listen(&handle->events.request_resize, &window->request_resize, request_resize);
+    listen(&handle->events.request_minimize, &window->request_minimize, request_minimize);
 }
 
 static void popup_commit(struct wl_listener *listener, void *data) {
@@ -1362,6 +1420,20 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const uint32_t shortcut_modifiers =
         WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL;
     modifiers &= shortcut_modifiers;
+    if (shortcut == MINIMIZE_KEY && !server->locked && !server->focused_layer
+            && (modifiers == WLR_MODIFIER_LOGO || modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT))) {
+        device->swallowed_shortcuts |= shortcut;
+        wlr_seat_set_keyboard(server->seat, keyboard);
+        if (modifiers & WLR_MODIFIER_SHIFT) {
+            restore_minimized_window(server);
+        } else {
+            struct window *window = next_workspace_window(server, &server->mapped_windows);
+            if (window) {
+                minimize_window(window);
+            }
+        }
+        return true;
+    }
     if (shortcut >= WORKSPACE_KEY && !server->locked && !server->focused_layer
             && (modifiers == WLR_MODIFIER_LOGO || modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT))) {
         device->swallowed_shortcuts |= shortcut;
