@@ -744,13 +744,26 @@ static void window_map(struct wl_listener *listener, void *data) {
     wlr_scene_node_set_enabled(&window->tree->node, true);
     struct wlr_output *handle = wlr_output_layout_output_at(server->layout, server->cursor->x, server->cursor->y);
     struct output *output = output_for(server, handle);
+    if (!output || !output->handle->enabled) {
+        output = NULL;
+        struct output *candidate;
+        wl_list_for_each(candidate, &server->outputs, link) {
+            if (candidate->handle->enabled) {
+                output = candidate;
+                break;
+            }
+        }
+    }
     if (output) {
         box = output->usable;
     } else {
-        wlr_output_layout_get_box(server->layout, handle, &box);
+        wlr_output_layout_get_box(server->layout, NULL, &box);
     }
     int offset = 24 + (wl_list_length(&server->mapped_windows) % 8) * 24;
-    wlr_scene_node_set_position(&window->tree->node, box.x + offset, box.y + offset);
+    int x_offset = offset < box.width / 4 ? offset : box.width / 4;
+    int y_offset = offset < box.height / 4 ? offset : box.height / 4;
+    wlr_scene_node_set_position(&window->tree->node,
+        box.x + (x_offset > 0 ? x_offset : 0), box.y + (y_offset > 0 ? y_offset : 0));
     focus_window(server, window);
 }
 
