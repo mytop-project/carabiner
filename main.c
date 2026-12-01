@@ -106,7 +106,7 @@ struct server {
     struct wl_list children;
     const char *display_socket, *locker, *terminal, *launcher;
     const char *panel, *panel_config, *panel_style;
-    const char *notifications;
+    const char *notifications, *activation_environment;
     pid_t locker_pid, panel_pid, notifications_pid;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
@@ -852,7 +852,7 @@ static void new_lock(struct wl_listener *listener, void *data) {
 static bool attach_lock_client(struct server *server, int fd);
 static bool attach_panel_client(struct server *server, int fd);
 
-enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD };
+enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, ACTIVATION_ENVIRONMENT_CHILD };
 
 static void start_child(struct server *server, const char *path, enum child_kind kind) {
     if (kind == PANEL_CHILD && (server->panel_pid || server->panel_client)) {
@@ -891,6 +891,11 @@ static void start_child(struct server *server, const char *path, enum child_kind
             command[3] = "--style";
             command[4] = (char *)server->panel_style;
         }
+    } else if (kind == ACTIVATION_ENVIRONMENT_CHILD) {
+        command[1] = "--systemd";
+        command[2] = "WAYLAND_DISPLAY";
+        command[3] = "XDG_CURRENT_DESKTOP";
+        command[4] = "XDG_SESSION_TYPE";
     }
     int error = spawn_session_client(&child->pid, command, server->display_socket,
         connection[0], connection[1]);
@@ -2157,6 +2162,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->panel = value;
         } else if (strcmp(name, "--notifications") == 0 && !server->notifications) {
             server->notifications = value;
+        } else if (strcmp(name, "--activation-environment") == 0 && !server->activation_environment) {
+            server->activation_environment = value;
         } else {
             return false;
         }
@@ -2172,7 +2179,7 @@ int main(int argc, char *argv[]) {
     if (!parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--panel PATH --panel-config PATH [--panel-style PATH]] "
-            "[--notifications PATH]\n");
+            "[--notifications PATH] [--activation-environment PATH]\n");
         return EXIT_FAILURE;
     }
     wlr_log_init(WLR_INFO, NULL);
@@ -2277,6 +2284,9 @@ int main(int argc, char *argv[]) {
     }
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
     fflush(stdout);
+    if (server.activation_environment) {
+        start_child(&server, server.activation_environment, ACTIVATION_ENVIRONMENT_CHILD);
+    }
     if (server.panel) {
         start_child(&server, server.panel, PANEL_CHILD);
     }
