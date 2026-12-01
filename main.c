@@ -192,6 +192,7 @@ struct device {
     struct wlr_input_device *handle;
     struct wl_list link;
     uint32_t swallowed_shortcuts;
+    bool touch_output_unavailable;
     struct wl_listener key, modifiers, destroy;
     struct wl_listener touch_down, touch_up, touch_motion, touch_cancel, touch_frame;
 };
@@ -2811,12 +2812,17 @@ static bool touch_layout_coordinates(struct device *device, double x, double y,
             struct output *output;
             wl_list_for_each(output, &server->outputs, link) {
                 if (output->handle->enabled && strcmp(output->handle->name, name) == 0) {
+                    device->touch_output_unavailable = false;
                     struct wlr_box box;
                     wlr_output_layout_get_box(server->layout, output->handle, &box);
                     *lx = box.x + (x == 1 ? box.width - 0.5 : x * box.width);
                     *ly = box.y + (y == 1 ? box.height - 0.5 : y * box.height);
                     return box.width > 0 && box.height > 0;
                 }
+            }
+            if (!device->touch_output_unavailable) {
+                device->touch_output_unavailable = true;
+                wlr_log(WLR_INFO, "Touch input is waiting for enabled display %s", name);
             }
             return false;
         }
