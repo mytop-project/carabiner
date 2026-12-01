@@ -10,6 +10,9 @@ session environment to configure the keymap. If compilation fails, the composito
 tries a US layout so the keyboard remains usable. Desktop shortcuts follow the
 physical key positions shown for a US keyboard.
 
+Set `XCURSOR_THEME` to an installed cursor theme and `XCURSOR_SIZE` to the
+desired cursor size (default 24) in the session environment.
+
 A standalone Wayland compositor component built with C, Meson, and wlroots
 0.19. It has no Android, container engine, shell toolkit, or Compose dependency.
 The compositor is built and installed independently. The Linux login entries

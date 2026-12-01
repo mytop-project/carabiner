@@ -2807,7 +2807,7 @@ static int stop(int signal, void *data) {
     return 0;
 }
 
-static int repeat_setting(const char *name, int fallback, int maximum) {
+static int integer_setting(const char *name, int fallback, int minimum, int maximum) {
     const char *value = getenv(name);
     if (!value || !*value) {
         return fallback;
@@ -2815,8 +2815,8 @@ static int repeat_setting(const char *name, int fallback, int maximum) {
     char *end;
     errno = 0;
     long number = strtol(value, &end, 10);
-    if (errno || end == value || *end || number < 0 || number > maximum) {
-        wlr_log(WLR_ERROR, "Ignoring %s: expected an integer from 0 to %d", name, maximum);
+    if (errno || end == value || *end || number < minimum || number > maximum) {
+        wlr_log(WLR_ERROR, "Ignoring %s: expected an integer from %d to %d", name, minimum, maximum);
         return fallback;
     }
     return (int)number;
@@ -2919,8 +2919,8 @@ int main(int argc, char *argv[]) {
         server.output_scale = 1.0f;
     }
     wlr_log_init(WLR_INFO, NULL);
-    server.keyboard_repeat_rate = repeat_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 100);
-    server.keyboard_repeat_delay = repeat_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 5000);
+    server.keyboard_repeat_rate = integer_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 0, 100);
+    server.keyboard_repeat_delay = integer_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 0, 5000);
     int status = EXIT_FAILURE;
     bool listening = false;
     wl_list_init(&server.devices);
@@ -2958,7 +2958,9 @@ int main(int argc, char *argv[]) {
     wlr_scene_node_set_enabled(&server.layers[LOCK]->node, false);
     server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
     server.cursor = wlr_cursor_create();
-    server.cursor_theme = wlr_xcursor_manager_create(NULL, 24);
+    const char *cursor_theme = getenv("XCURSOR_THEME");
+    int cursor_size = integer_setting("XCURSOR_SIZE", 24, 1, 256);
+    server.cursor_theme = wlr_xcursor_manager_create(cursor_theme && *cursor_theme ? cursor_theme : NULL, cursor_size);
     server.seat = wlr_seat_create(server.display, "seat0");
     server.idle_notifier = wlr_idle_notifier_v1_create(server.display);
     server.idle_inhibit = wlr_idle_inhibit_v1_create(server.display);
