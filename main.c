@@ -1318,6 +1318,11 @@ static int reap_children(int signal, void *data) {
             }
             const bool failed = exited == child->pid &&
                 (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0);
+            if (exited == child->pid && WIFSIGNALED(child_status)) {
+                wlr_log(WLR_ERROR, "Panel was terminated by signal %d", WTERMSIG(child_status));
+            } else if (failed && WIFEXITED(child_status)) {
+                wlr_log(WLR_ERROR, "Panel exited with status %d", WEXITSTATUS(child_status));
+            }
             struct timespec now;
             if (server->panel_started.tv_sec > 0 && clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
                     now.tv_sec - server->panel_started.tv_sec >= 60) {
