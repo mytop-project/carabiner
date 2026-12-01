@@ -1663,23 +1663,40 @@ static struct output *usable_window_output(struct server *server, double x, doub
     return NULL;
 }
 
+static int display_relative_offset(int position, int origin, int available, int size) {
+    const int64_t offset = (int64_t)position - origin;
+    const int limit = available - (size > 0 ? size : 1);
+    if (offset <= 0 || limit <= 0) return 0;
+    return offset < limit ? (int)offset : limit;
+}
+
 static void recover_floating_window(struct window *window) {
     struct server *server = window->server;
     struct wlr_scene_node *node = &window->tree->node;
     struct wlr_output *current = wlr_output_layout_output_at(server->layout, node->x, node->y);
     struct output *tracked = output_for(server, current);
-    if (tracked && tracked->handle->enabled && tracked->usable.width > 0 && tracked->usable.height > 0) {
-        return;
-    }
-    struct output *target = usable_window_output(server, server->cursor->x, server->cursor->y);
+    bool stays_on_output = tracked && tracked->handle->enabled &&
+        tracked->usable.width > 0 && tracked->usable.height > 0;
+    struct output *target = stays_on_output ? tracked
+        : usable_window_output(server, server->cursor->x, server->cursor->y);
     if (!target) {
         return;
+    }
+    const struct wlr_box area = target->usable;
+    int x = area.x, y = area.y;
+    if (stays_on_output) {
+        if (wlr_box_contains_point(&area, node->x, node->y)) {
+            return;
+        }
+        const struct wlr_box geometry = window->handle->base->geometry;
+        x += display_relative_offset(node->x, area.x, area.width, geometry.width);
+        y += display_relative_offset(node->y, area.y, area.height, geometry.height);
     }
     if (server->grabbed_window == window) {
         finish_window_grab(server);
     }
     window->resize_anchor_edges = WLR_EDGE_NONE;
-    position_window(window, target->usable.x, target->usable.y);
+    position_window(window, x, y);
 }
 
 static void recover_floating_windows(struct server *server) {
@@ -1719,13 +1736,6 @@ static void update_window_area(struct window *window) {
             : usable_window_output(server, node->x, node->y);
     }
     if (output) configure_window_on_output(window, output);
-}
-
-static int display_relative_offset(int position, int origin, int available, int size) {
-    const int64_t offset = (int64_t)position - origin;
-    const int limit = available - (size > 0 ? size : 1);
-    if (offset <= 0 || limit <= 0) return 0;
-    return offset < limit ? (int)offset : limit;
 }
 
 static void move_window_to_display(struct window *window, bool backwards) {
