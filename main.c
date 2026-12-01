@@ -1427,6 +1427,14 @@ static bool task_in_scope(const struct window *window) {
         && window->workspace == server->workspace && window->handle->base->surface->mapped;
 }
 
+static bool taskbar_can_control(struct window *window) {
+    struct server *server = window->server;
+    struct layer *focused = server->focused_layer;
+    return task_in_scope(window) && (!focused ||
+        (focused->handle->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+            && wl_resource_get_client(focused->handle->resource) == server->panel_client));
+}
+
 static void activate_task(struct window *window) {
     restore_window(window);
     focus_window(window->server, window);
@@ -1435,7 +1443,7 @@ static void activate_task(struct window *window) {
 static void task_activate(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, task_activate);
     const struct wlr_foreign_toplevel_handle_v1_activated_event *event = data;
-    if (task_in_scope(window) && !window->server->focused_layer && event->seat == window->server->seat) {
+    if (taskbar_can_control(window) && event->seat == window->server->seat) {
         activate_task(window);
     }
 }
@@ -1443,7 +1451,7 @@ static void task_activate(struct wl_listener *listener, void *data) {
 static void task_minimize(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, task_minimize);
     const struct wlr_foreign_toplevel_handle_v1_minimized_event *event = data;
-    if (!task_in_scope(window) || window->server->focused_layer) {
+    if (!taskbar_can_control(window)) {
         return;
     }
     if (event->minimized) {
@@ -1456,7 +1464,7 @@ static void task_minimize(struct wl_listener *listener, void *data) {
 static void task_maximize(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, task_maximize);
     const struct wlr_foreign_toplevel_handle_v1_maximized_event *event = data;
-    if (task_in_scope(window) && !window->server->focused_layer) {
+    if (taskbar_can_control(window)) {
         maximize_window(window, event->maximized);
     }
 }
@@ -1464,7 +1472,7 @@ static void task_maximize(struct wl_listener *listener, void *data) {
 static void task_close(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, task_close);
-    if (task_in_scope(window) && !window->server->focused_layer) {
+    if (taskbar_can_control(window)) {
         wlr_xdg_toplevel_send_close(window->handle);
     }
 }
