@@ -142,7 +142,7 @@ struct server {
     struct wlr_scene_tree *capture_indicator;
     pid_t locker_pid, panel_pid, notifications_pid;
     pid_t capture_pid;
-    pid_t desktop_session_pid;
+    pid_t desktop_session_pid, session_menu_pid;
     bool desktop_session_failed;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
@@ -956,10 +956,13 @@ static void new_lock(struct wl_listener *listener, void *data) {
 static bool attach_lock_client(struct server *server, int fd);
 static bool attach_panel_client(struct server *server, int fd);
 
-enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD };
+enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD, SESSION_MENU_CHILD };
 
 static void start_child(struct server *server, const char *path, enum child_kind kind) {
     if (kind == PANEL_CHILD && (server->panel_pid || server->panel_client)) {
+        return;
+    }
+    if (kind == SESSION_MENU_CHILD && server->session_menu_pid) {
         return;
     }
     const bool locker = kind == LOCKER_CHILD;
@@ -1026,6 +1029,8 @@ static void start_child(struct server *server, const char *path, enum child_kind
         server->notifications_pid = child->pid;
     } else if (kind == DESKTOP_SESSION_CHILD) {
         server->desktop_session_pid = child->pid;
+    } else if (kind == SESSION_MENU_CHILD) {
+        server->session_menu_pid = child->pid;
     }
     wl_list_insert(&server->children, &child->link);
 }
@@ -1134,6 +1139,8 @@ static int reap_children(int signal, void *data) {
         } else if (server->capture_pid == child->pid) {
             server->capture_pid = 0;
             stop_capture(server);
+        } else if (server->session_menu_pid == child->pid) {
+            server->session_menu_pid = 0;
         } else if (server->desktop_session_pid == child->pid) {
             server->desktop_session_pid = 0;
             server->desktop_session_failed = exited != child->pid
@@ -2121,7 +2128,13 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     }
     device->swallowed_shortcuts |= shortcut;
     if (program) {
-        start_child(server, program, shortcut == LOCK_KEY ? LOCKER_CHILD : APP_CHILD);
+        enum child_kind kind = APP_CHILD;
+        if (shortcut == LOCK_KEY) {
+            kind = LOCKER_CHILD;
+        } else if (shortcut == EXIT_KEY) {
+            kind = SESSION_MENU_CHILD;
+        }
+        start_child(server, program, kind);
     } else {
         wl_display_terminate(server->display);
     }
@@ -3094,6 +3107,9 @@ cleanup:
     }
     if (server.desktop_session_pid) {
         kill(server.desktop_session_pid, SIGTERM);
+    }
+    if (server.session_menu_pid) {
+        kill(server.session_menu_pid, SIGTERM);
     }
     cancel_touches(&server);
     stop_capture(&server);
