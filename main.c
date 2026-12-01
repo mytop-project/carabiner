@@ -149,6 +149,7 @@ struct server {
     struct wlr_scene_rect *capture_edges[4];
     pid_t locker_pid, panel_pid, notifications_pid;
     pid_t capture_pid;
+    struct wl_event_source *capture_stop_timer;
     pid_t desktop_session_pid, session_menu_pid;
     pid_t activation_pid;
     struct wl_event_source *activation_timer;
@@ -1312,6 +1313,10 @@ static int reap_children(int signal, void *data) {
             server->notifications_pid = 0;
         } else if (server->capture_pid == child->pid) {
             server->capture_pid = 0;
+            if (server->capture_stop_timer) {
+                wl_event_source_remove(server->capture_stop_timer);
+                server->capture_stop_timer = NULL;
+            }
             stop_capture(server);
             if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
                 wlr_log(WLR_ERROR, "Window sharing client exited with status %d", WEXITSTATUS(child_status));
@@ -1404,6 +1409,17 @@ static bool show_capture_indicator(struct server *server, struct window *window)
     return true;
 }
 
+static int force_stop_capture_client(void *data) {
+    struct server *server = data;
+    wl_event_source_remove(server->capture_stop_timer);
+    server->capture_stop_timer = NULL;
+    if (server->capture_pid) {
+        wlr_log(WLR_ERROR, "Window sharing client did not exit after its grant was revoked");
+        kill(server->capture_pid, SIGKILL);
+    }
+    return 0;
+}
+
 static void stop_capture(struct server *server) {
     bool active = server->capture_window != NULL;
     server->capture_window = NULL;
@@ -1414,6 +1430,13 @@ static void stop_capture(struct server *server) {
     window_capture_revoke(server->capture);
     if (active && server->capture_pid) {
         kill(server->capture_pid, SIGTERM);
+        struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
+        server->capture_stop_timer = wl_event_loop_add_timer(loop, force_stop_capture_client, server);
+        if (!server->capture_stop_timer) {
+            kill(server->capture_pid, SIGKILL);
+        } else if (wl_event_source_timer_update(server->capture_stop_timer, 3000) != 0) {
+            force_stop_capture_client(server);
+        }
     }
     if (active) {
         wlr_log(WLR_INFO, "Window sharing stopped");
@@ -3577,6 +3600,11 @@ cleanup:
     }
     cancel_touches(&server);
     stop_capture(&server);
+    if (server.capture_stop_timer) {
+        wl_event_source_remove(server.capture_stop_timer);
+        server.capture_stop_timer = NULL;
+        kill(server.capture_pid, SIGKILL);
+    }
     wl_display_destroy_clients(server.display);
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server.children, link) {
