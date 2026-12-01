@@ -133,7 +133,10 @@ struct window {
     struct focus_target target;
     struct wl_list mapped_link;
     unsigned workspace;
-    struct wl_listener map, unmap, commit, destroy;
+    struct wlr_box restored;
+    struct wlr_box maximized_area;
+    bool maximized;
+    struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen;
 };
 
 struct layer {
@@ -186,6 +189,8 @@ static enum scene_layer layer_of(const struct layer *layer) {
     return BOTTOM;
 }
 
+static void update_maximized_window(struct window *window);
+
 static void arrange_layers(struct server *server) {
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
@@ -206,6 +211,12 @@ static void arrange_layers(struct server *server) {
                     }
                 }
             }
+        }
+    }
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->maximized) {
+            update_maximized_window(window);
         }
     }
 }
@@ -754,6 +765,73 @@ static int reap_children(int signal, void *data) {
     return 0;
 }
 
+static struct output *window_output(struct server *server, double x, double y) {
+    struct wlr_output *handle = wlr_output_layout_output_at(server->layout, x, y);
+    struct output *output = output_for(server, handle);
+    if (output && output->handle->enabled) {
+        return output;
+    }
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->handle->enabled) {
+            return output;
+        }
+    }
+    return NULL;
+}
+
+static void update_maximized_window(struct window *window) {
+    struct wlr_scene_node *node = &window->tree->node;
+    struct output *output = window_output(window->server, node->x, node->y);
+    if (!output || output->usable.width <= 0 || output->usable.height <= 0) {
+        return;
+    }
+    struct wlr_box area = output->usable;
+    struct wlr_box previous = window->maximized_area;
+    if (previous.x == area.x && previous.y == area.y
+            && previous.width == area.width && previous.height == area.height) {
+        return;
+    }
+    window->maximized_area = area;
+    wlr_scene_node_set_position(node, area.x, area.y);
+    wlr_xdg_toplevel_set_size(window->handle, area.width, area.height);
+}
+
+static void maximize_window(struct window *window, bool maximize) {
+    if (maximize != window->maximized) {
+        if (maximize) {
+            window->restored = window->handle->base->geometry;
+            window->restored.x = window->tree->node.x;
+            window->restored.y = window->tree->node.y;
+            window->maximized_area = (struct wlr_box){0};
+            update_maximized_window(window);
+        } else {
+            const struct wlr_box restore = window->restored;
+            wlr_scene_node_set_position(&window->tree->node, restore.x, restore.y);
+            wlr_xdg_toplevel_set_size(window->handle, restore.width, restore.height);
+        }
+        window->maximized = maximize;
+    }
+    wlr_xdg_toplevel_set_maximized(window->handle, window->maximized);
+}
+
+static void request_maximize(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_maximize);
+    if (window->handle->base->surface->mapped) {
+        maximize_window(window, window->handle->requested.maximized);
+    } else if (window->handle->base->initialized) {
+        wlr_xdg_surface_schedule_configure(window->handle->base);
+    }
+}
+
+static void request_fullscreen(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_fullscreen);
+    if (window->handle->base->initialized) {
+        wlr_xdg_surface_schedule_configure(window->handle->base);
+    }
+}
+
 static void window_map(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, map);
@@ -761,18 +839,7 @@ static void window_map(struct wl_listener *listener, void *data) {
     struct server *server = window->server;
     window->workspace = server->workspace;
     wlr_scene_node_set_enabled(&window->tree->node, true);
-    struct wlr_output *handle = wlr_output_layout_output_at(server->layout, server->cursor->x, server->cursor->y);
-    struct output *output = output_for(server, handle);
-    if (!output || !output->handle->enabled) {
-        output = NULL;
-        struct output *candidate;
-        wl_list_for_each(candidate, &server->outputs, link) {
-            if (candidate->handle->enabled) {
-                output = candidate;
-                break;
-            }
-        }
-    }
+    struct output *output = window_output(server, server->cursor->x, server->cursor->y);
     if (output) {
         box = output->usable;
     } else {
@@ -783,6 +850,9 @@ static void window_map(struct wl_listener *listener, void *data) {
     int y_offset = offset < box.height / 4 ? offset : box.height / 4;
     wlr_scene_node_set_position(&window->tree->node,
         box.x + (x_offset > 0 ? x_offset : 0), box.y + (y_offset > 0 ? y_offset : 0));
+    if (window->handle->requested.maximized) {
+        maximize_window(window, true);
+    }
     focus_window(server, window);
 }
 
@@ -793,6 +863,7 @@ static void window_unmap(struct wl_listener *listener, void *data) {
     bool active = next_workspace_window(server, &server->mapped_windows) == window;
     wl_list_remove(&window->mapped_link);
     wl_list_init(&window->mapped_link);
+    window->maximized = false;
     if (active && !server->focused_layer) {
         restore_focus(server);
     }
@@ -802,6 +873,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, commit);
     if (window->handle->base->initial_commit) {
+        wlr_xdg_toplevel_set_wm_capabilities(window->handle, WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE);
         wlr_xdg_toplevel_set_size(window->handle, 0, 0);
     }
 }
@@ -815,6 +887,8 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&window->unmap.link);
     wl_list_remove(&window->commit.link);
     wl_list_remove(&window->destroy.link);
+    wl_list_remove(&window->request_maximize.link);
+    wl_list_remove(&window->request_fullscreen.link);
     wlr_scene_node_destroy(&window->tree->node);
     free(window);
 }
@@ -851,6 +925,8 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     listen(&handle->base->surface->events.unmap, &window->unmap, window_unmap);
     listen(&handle->base->surface->events.commit, &window->commit, window_commit);
     listen(&handle->events.destroy, &window->destroy, window_destroy);
+    listen(&handle->events.request_maximize, &window->request_maximize, request_maximize);
+    listen(&handle->events.request_fullscreen, &window->request_fullscreen, request_fullscreen);
 }
 
 static void popup_commit(struct wl_listener *listener, void *data) {
