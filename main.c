@@ -1721,6 +1721,10 @@ static void restore_floating_window(struct window *window) {
             restore.x = output->usable.x;
             restore.y = output->usable.y;
         }
+    } else {
+        const struct wlr_box area = previous->usable;
+        restore.x = area.x + display_relative_offset(restore.x, area.x, area.width, restore.width);
+        restore.y = area.y + display_relative_offset(restore.y, area.y, area.height, restore.height);
     }
     position_window(window, restore.x, restore.y);
     wlr_xdg_toplevel_set_size(window->handle, restore.width, restore.height);
