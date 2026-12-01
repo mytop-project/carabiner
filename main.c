@@ -380,11 +380,11 @@ static void layout_changed(struct wl_listener *listener, void *data) {
     (void)data;
     struct server *server = wl_container_of(listener, server, layout_change);
     cancel_touches(server);
+    check_capture_output(server);
     arrange_layers(server);
     recover_floating_windows(server);
     sync_taskbar_windows(server);
     arrange_lock_surfaces(server);
-    check_capture_output(server);
 }
 
 static void acknowledge_lock(struct server *server) {
@@ -458,11 +458,11 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         output->lock_frame_pending = false;
         output->lock_frame_presented = false;
     }
+    check_capture_output(output->server);
     if (geometry_changed) {
         arrange_layers(output->server);
         recover_floating_windows(output->server);
     }
-    check_capture_output(output->server);
     arrange_lock_surfaces(output->server);
     if (output->handle->enabled && output->server->locked && !output->lock_frame_presented) {
         wlr_output_schedule_frame(output->handle);
@@ -476,6 +476,8 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, destroy);
     cancel_touches(output->server);
     wl_list_remove(&output->link);
+    // Evaluate the grant before desktop recovery moves its window to another display.
+    check_capture_output(output->server);
     struct layer *layer, *next;
     wl_list_for_each_safe(layer, next, &output->server->layer_surfaces, link) {
         if (layer->output == output) {
@@ -488,7 +490,6 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&output->destroy.link);
     arrange_layers(output->server);
     recover_floating_windows(output->server);
-    check_capture_output(output->server);
     sync_taskbar_windows(output->server);
     arrange_lock_surfaces(output->server);
     acknowledge_lock(output->server);
