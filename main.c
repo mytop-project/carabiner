@@ -2384,6 +2384,10 @@ static void update_seat_devices(struct server *server) {
     if (keyboard != old_keyboard) {
         wlr_seat_set_keyboard(server->seat, keyboard);
     }
+    // A later keyboard must send enter again, even if the same window is active.
+    if (!keyboard) {
+        wlr_seat_keyboard_clear_focus(server->seat);
+    }
     wlr_seat_set_capabilities(server->seat, capabilities);
     if (keyboard && !old_keyboard) {
         if (server->locked) {
