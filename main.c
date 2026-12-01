@@ -72,7 +72,7 @@ enum shortcut_key {
     SWITCH_KEY = 1 << 4, CLOSE_KEY = 1 << 5,
     MINIMIZE_KEY = 1 << 6, PANEL_KEY = 1 << 7, MAXIMIZE_KEY = 1 << 8,
     FULLSCREEN_KEY = 1 << 9, WORKSPACE_KEY = 1 << 10, CAPTURE_KEY = 1 << 15,
-    MOVE_DISPLAY_KEY = 1 << 16,
+    NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17,
 };
 
 #define WORKSPACE_COUNT 5
@@ -92,7 +92,8 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_S: return CAPTURE_KEY;
     case KEY_P: return PANEL_KEY;
     case KEY_UP: return MAXIMIZE_KEY;
-    case KEY_RIGHT: return MOVE_DISPLAY_KEY;
+    case KEY_RIGHT: return NEXT_DISPLAY_KEY;
+    case KEY_LEFT: return PREVIOUS_DISPLAY_KEY;
     case KEY_F: return FULLSCREEN_KEY;
     default: return 0;
     }
@@ -1589,26 +1590,23 @@ static int display_relative_offset(int position, int origin, int available, int 
     return offset < limit ? (int)offset : limit;
 }
 
-static void move_window_to_next_display(struct window *window) {
+static void move_window_to_display(struct window *window, bool backwards) {
     if (window->fullscreen) return;
     struct server *server = window->server;
     const struct wlr_scene_node *node = &window->tree->node;
     struct output *current = window_output(server, node->x, node->y);
-    struct output *first = NULL, *target = NULL, *output;
-    bool passed_current = false;
-    wl_list_for_each(output, &server->outputs, link) {
-        if (output == current) {
-            passed_current = true;
-            continue;
-        }
-        if (!output->handle->enabled || output->usable.width <= 0 || output->usable.height <= 0) continue;
-        if (!first) first = output;
-        if (passed_current) {
-            target = output;
+    struct wl_list *head = &server->outputs;
+    struct wl_list *start = current ? &current->link : head;
+    struct output *target = NULL;
+    for (struct wl_list *link = backwards ? start->prev : start->next;
+            link != start; link = backwards ? link->prev : link->next) {
+        if (link == head) continue;
+        struct output *candidate = wl_container_of(link, candidate, link);
+        if (candidate->handle->enabled && candidate->usable.width > 0 && candidate->usable.height > 0) {
+            target = candidate;
             break;
         }
     }
-    if (!target) target = first;
     if (!target) return;
     if (server->grabbed_window == window) finish_window_grab(server);
     window->resize_anchor_edges = WLR_EDGE_NONE;
@@ -2265,7 +2263,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const bool close_window = shortcut == CLOSE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
     const bool maximize = shortcut == MAXIMIZE_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool fullscreen = shortcut == FULLSCREEN_KEY && modifiers == WLR_MODIFIER_LOGO;
-    const bool move_display = shortcut == MOVE_DISPLAY_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
+    const bool move_display = (shortcut == NEXT_DISPLAY_KEY || shortcut == PREVIOUS_DISPLAY_KEY) && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
     if ((switch_window || close_window || maximize || fullscreen || move_display) && !server->locked && !server->focused_layer) {
         device->swallowed_shortcuts |= shortcut;
         struct window *current = switch_window ? next_workspace_window(server, &server->mapped_windows)
@@ -2278,7 +2276,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         } else if (maximize) {
             maximize_window(current, !current->maximized);
         } else if (move_display) {
-            move_window_to_next_display(current);
+            move_window_to_display(current, shortcut == PREVIOUS_DISPLAY_KEY);
         } else if (fullscreen) {
             fullscreen_window(current, !current->fullscreen);
             sync_taskbar_window(current);

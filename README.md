@@ -79,8 +79,9 @@ keeps the keyboard shortcuts and applications available. Super+Tab cycles
 through visible windows on the active workspace. Super+Shift+Tab cycles
 in reverse. Super+Up maximizes
 the focused window or restores its previous size. Super+F toggles fullscreen.
-Super+Shift+Right moves the focused floating or maximized window to the next
-enabled display. Leave fullscreen before using the shortcut.
+Super+Shift+Right and Super+Shift+Left move the focused floating or maximized
+window to the next or previous enabled display. Leave fullscreen before using
+these shortcuts.
 
 Use `--shell-panel /absolute/path/to/panel` to give another panel the same
 private Wayland connection. The compositor launches it without arguments.
