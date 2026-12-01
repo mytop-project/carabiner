@@ -75,7 +75,9 @@ owns keyboard focus. Ordinary applications and the locker cannot bind
 these interfaces. The panel receives no capture or locker access and
 uses no Sway IPC modules.
 If Waybar exits, the compositor revokes the private connection and
-keeps the keyboard shortcuts and applications available. Super+Up maximizes
+keeps the keyboard shortcuts and applications available. Super+Tab cycles
+through visible windows on the active workspace. Super+Shift+Tab cycles
+in reverse. Super+Up maximizes
 the focused window or restores its previous size. Super+F toggles fullscreen.
 Super+Shift+Right moves the focused floating or maximized window to the next
 enabled display. Leave fullscreen before using the shortcut.

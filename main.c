@@ -2206,7 +2206,22 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         select_workspace(server, event->keycode - KEY_1, modifiers & WLR_MODIFIER_SHIFT);
         return true;
     }
+    const bool switch_backward = shortcut == SWITCH_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
     const bool switch_window = shortcut == SWITCH_KEY && modifiers == WLR_MODIFIER_LOGO;
+    if (switch_backward && !server->locked && !server->focused_layer) {
+        device->swallowed_shortcuts |= shortcut;
+        struct window *current = next_workspace_window(server, &server->mapped_windows);
+        struct window *window;
+        wl_list_for_each_reverse(window, &server->mapped_windows, mapped_link) {
+            if (!window_visible(window)) continue;
+            if (window != current) {
+                wlr_seat_set_keyboard(server->seat, keyboard);
+                focus_window(server, window);
+            }
+            break;
+        }
+        return true;
+    }
     const bool close_window = shortcut == CLOSE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
     const bool maximize = shortcut == MAXIMIZE_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool fullscreen = shortcut == FULLSCREEN_KEY && modifiers == WLR_MODIFIER_LOGO;
