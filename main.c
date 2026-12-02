@@ -458,15 +458,29 @@ static struct wlr_box window_layout_box(const struct window *window) {
     return box;
 }
 
-static bool box_intersects_output(const struct wlr_box geometry, const struct output *output) {
-    if (!output->handle->enabled) return false;
+static int64_t box_output_overlap(const struct wlr_box geometry, const struct output *output) {
+    if (!output->handle->enabled || !wlr_output_layout_get(output->server->layout, output->handle)) return 0;
     struct wlr_box bounds;
     wlr_output_layout_get_box(output->server->layout, output->handle, &bounds);
-    const int64_t x = geometry.x;
-    const int64_t y = geometry.y;
-    return bounds.width > 0 && bounds.height > 0 && geometry.width > 0 && geometry.height > 0
-        && x < (int64_t)bounds.x + bounds.width && x + geometry.width > bounds.x
-        && y < (int64_t)bounds.y + bounds.height && y + geometry.height > bounds.y;
+    const int64_t left = geometry.x > bounds.x ? geometry.x : bounds.x;
+    const int64_t top = geometry.y > bounds.y ? geometry.y : bounds.y;
+    const int64_t geometry_right = (int64_t)geometry.x + geometry.width;
+    const int64_t geometry_bottom = (int64_t)geometry.y + geometry.height;
+    const int64_t bounds_right = (int64_t)bounds.x + bounds.width;
+    const int64_t bounds_bottom = (int64_t)bounds.y + bounds.height;
+    const int64_t right = geometry_right < bounds_right ? geometry_right : bounds_right;
+    const int64_t bottom = geometry_bottom < bounds_bottom ? geometry_bottom : bounds_bottom;
+    return right > left && bottom > top ? (right - left) * (bottom - top) : 0;
+}
+
+static bool box_intersects_output(const struct wlr_box geometry, const struct output *output) {
+    return box_output_overlap(geometry, output) > 0;
+}
+
+static struct wlr_box window_display_geometry(const struct window *window) {
+    const struct wlr_box configured = window->configured_area;
+    return (window->fullscreen || window->maximized) && configured.width > 0 && configured.height > 0
+        ? configured : window_layout_box(window);
 }
 
 static bool capture_window_on_output(const struct window *window) {
@@ -1085,6 +1099,30 @@ static struct window *keyboard_focused_window(struct server *server) {
     return NULL;
 }
 
+static struct wlr_output *launcher_output(struct server *server) {
+    if (server->focused_layer) {
+        struct wlr_output *layer_output = server->focused_layer->handle->output;
+        if (layer_output && layer_output->enabled) return layer_output;
+    }
+    struct wlr_output *pointer_output = wlr_output_layout_output_at(
+        server->layout, server->cursor->x, server->cursor->y);
+    struct window *focused = keyboard_focused_window(server);
+    if (!focused) return pointer_output;
+
+    const struct wlr_box geometry = window_display_geometry(focused);
+    struct wlr_output *best = pointer_output;
+    int64_t best_area = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        const int64_t area = box_output_overlap(geometry, output);
+        if (area > best_area || (area > 0 && area == best_area && output->handle == pointer_output)) {
+            best = output->handle;
+            best_area = area;
+        }
+    }
+    return best;
+}
+
 static void update_window_suspension(struct window *window) {
     struct server *server = window->server;
     bool suspended = server->locked || !window_visible(window);
@@ -1524,10 +1562,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
             }
         }
     } else if (kind == LAUNCHER_CHILD && server->launcher_takes_output) {
-        struct window *focused = keyboard_focused_window(server);
-        struct wlr_output *output = focused
-            ? wlr_output_layout_output_at(server->layout, focused->tree->node.x, focused->tree->node.y)
-            : wlr_output_layout_output_at(server->layout, server->cursor->x, server->cursor->y);
+        struct wlr_output *output = launcher_output(server);
         if (output && output->enabled) {
             command[1] = output->name;
         }
@@ -2325,10 +2360,7 @@ static void sync_taskbar_output(struct window *window) {
     }
     // A fullscreen or maximized window belongs to its new display as
     // soon as we configure it, even while it still has its old buffer.
-    const struct wlr_box configured = window->configured_area;
-    const struct wlr_box geometry = (window->fullscreen || window->maximized)
-        && configured.width > 0 && configured.height > 0
-        ? configured : window_layout_box(window);
+    const struct wlr_box geometry = window_display_geometry(window);
     struct wlr_foreign_toplevel_handle_v1_output *entry, *next;
     wl_list_for_each_safe(entry, next, &window->task->outputs, link) {
         struct output *output = output_for(window->server, entry->output);
