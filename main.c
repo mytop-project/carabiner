@@ -4331,8 +4331,10 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             *lock_fd = fd;
+#if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
         } else if (strcmp(name, "--direct-logind") == 0 && !server->require_direct_logind && strcmp(value, "on") == 0) {
             server->require_direct_logind = true;
+#endif
 #if WLR_HAS_XWAYLAND
         } else if (strcmp(name, "--xwayland") == 0 && !server->enable_xwayland) {
             if (strcmp(value, "on") != 0 && strcmp(value, "auto") != 0) {
@@ -4437,7 +4439,10 @@ int main(int argc, char *argv[]) {
             "[--launcher PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
-            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH] [--direct-logind on]"
+            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]"
+#if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
+            " [--direct-logind on]"
+#endif
 #if WLR_HAS_XWAYLAND
             " [--xwayland on] [--xwayland auto]"
 #endif

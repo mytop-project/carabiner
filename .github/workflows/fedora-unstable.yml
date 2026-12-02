@@ -138,6 +138,10 @@ jobs:
               printf '%s\n' 'The Fedora 45 compositor lacks optional XWayland startup support.' >&2
               exit 1
             fi
+            if ! printf '%s\n' "$compositor_help" | grep -Fq -- '--direct-logind on'; then
+              printf '%s\n' 'The Fedora 45 compositor lacks optional suspend coordinator support.' >&2
+              exit 1
+            fi
           fi
           dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-desktop-session mytop-container-tools
           dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-container-agent-vm
