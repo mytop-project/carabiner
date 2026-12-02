@@ -682,7 +682,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 }
 
 static bool commit_output_configuration(struct wlr_output *output, bool enabled, float default_scale,
-        const struct output_settings *settings) {
+        const struct output_settings *settings, struct wlr_output_mode *mode) {
     struct wlr_output_state state;
     wlr_output_state_init(&state);
     wlr_output_state_set_enabled(&state, enabled);
@@ -691,7 +691,6 @@ static bool commit_output_configuration(struct wlr_output *output, bool enabled,
         if (settings && settings->has_transform) {
             wlr_output_state_set_transform(&state, settings->transform);
         }
-        struct wlr_output_mode *mode = wlr_output_preferred_mode(output);
         if (mode) {
             wlr_output_state_set_mode(&state, mode);
         }
@@ -703,13 +702,28 @@ static bool commit_output_configuration(struct wlr_output *output, bool enabled,
 
 static bool configure_output(struct wlr_output *output, bool enabled, float default_scale,
         const struct output_settings *settings) {
+    struct wlr_output_mode *preferred = enabled ? wlr_output_preferred_mode(output) : NULL;
+    if (enabled && settings && settings->mode_width) {
+        struct wlr_output_mode *mode;
+        wl_list_for_each(mode, &output->modes, link) {
+            if (mode->width == settings->mode_width && mode->height == settings->mode_height
+                    && mode->refresh == settings->mode_refresh) {
+                if (commit_output_configuration(output, true, default_scale, settings, mode)) {
+                    return true;
+                }
+                break;
+            }
+        }
+        wlr_log(WLR_ERROR, "Could not use %dx%d@%d mHz on %s, trying the preferred mode",
+            settings->mode_width, settings->mode_height, settings->mode_refresh, output->name);
+    }
     if (enabled && settings && (settings->scale || settings->has_transform)) {
-        if (commit_output_configuration(output, true, default_scale, settings)) {
+        if (commit_output_configuration(output, true, default_scale, settings, preferred)) {
             return true;
         }
         wlr_log(WLR_ERROR, "Could not apply the configured scale and rotation to %s, trying defaults", output->name);
     }
-    return commit_output_configuration(output, enabled, default_scale, NULL);
+    return commit_output_configuration(output, enabled, default_scale, NULL, preferred);
 }
 
 static void new_output(struct wl_listener *listener, void *data) {

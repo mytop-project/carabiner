@@ -9,6 +9,7 @@ struct output_config;
 struct output_settings {
     int x, y;
     float scale;
+    int mode_width, mode_height, mode_refresh;
     bool has_transform;
     enum wl_output_transform transform;
 };

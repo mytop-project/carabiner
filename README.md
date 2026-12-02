@@ -91,6 +91,11 @@ logical width and height when planning the positions. If the backend
 rejects a configured scale or rotation, Mytop retries with the session
 scale and the backend's existing orientation.
 
+Set `mode=2560x1440@144000` to select an advertised 2560×1440 mode
+at 144 Hz. Use the exact refresh rate in millihertz, for example
+`59940` for 59.94 Hz. If the mode is unavailable or rejected, Mytop
+tries the preferred mode with the same scale and rotation.
+
 The last valid entry for a connector wins. Invalid lines are ignored.
 Monitors keep their settings across disconnects and reconnects. Unknown
 connectors use wlroots automatic placement beside the configured displays.

@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -100,6 +101,27 @@ static bool parse_transform(const char *value, enum wl_output_transform *transfo
     return true;
 }
 
+static bool parse_mode(const char *value, struct output_settings *settings) {
+    int *fields[] = {&settings->mode_width, &settings->mode_height, &settings->mode_refresh};
+    const char delimiters[] = {'x', '@', '\0'};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        if (*value < '0' || *value > '9') {
+            return false;
+        }
+        char *end;
+        errno = 0;
+        long parsed = strtol(value, &end, 10);
+        if (errno || *end != delimiters[i] || parsed <= 0 || parsed > INT_MAX) {
+            return false;
+        }
+        *fields[i] = (int)parsed;
+        if (*end) {
+            value = end + 1;
+        }
+    }
+    return true;
+}
+
 static bool parse_settings(struct output_settings *settings, const char *whitespace, char **remainder) {
     const char *x = strtok_r(NULL, whitespace, remainder);
     const char *y = strtok_r(NULL, whitespace, remainder);
@@ -110,6 +132,10 @@ static bool parse_settings(struct output_settings *settings, const char *whitesp
     while ((option = strtok_r(NULL, whitespace, remainder))) {
         if (strncmp(option, "scale=", 6) == 0 && !settings->scale) {
             if (!parse_scale(option + 6, &settings->scale)) {
+                return false;
+            }
+        } else if (strncmp(option, "mode=", 5) == 0 && !settings->mode_width) {
+            if (!parse_mode(option + 5, settings)) {
                 return false;
             }
         } else if (strncmp(option, "rotation=", 9) == 0 && !settings->has_transform) {
@@ -169,7 +195,7 @@ struct output_config *output_config_load(void) {
         }
         struct output_settings settings = {0};
         if (!parse_settings(&settings, whitespace, &remainder)) {
-            wlr_log(WLR_ERROR, "Ignoring Mytop output-layout line %zu: expected CONNECTOR X Y [scale=NUM] [rotation=DEGREES]",
+            wlr_log(WLR_ERROR, "Ignoring Mytop output-layout line %zu: expected CONNECTOR X Y [scale=NUM] [rotation=DEGREES] [mode=WIDTHxHEIGHT@MILLIHZ]",
                 line_number);
             continue;
         }
