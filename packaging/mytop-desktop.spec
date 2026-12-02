@@ -21,26 +21,46 @@ BuildRequires:  pkgconfig(xkbcommon)
 %description
 Mytop's standalone Wayland compositor for native Linux desktops.
 
-%package -n mytop-desktop-session
-Summary:        Native Mytop LXQt desktop session
+%package -n mytop-session-common
+Summary:        Common files for native Mytop desktop sessions
 Requires:       %{name}%{?_isa} = %{version}-%{release}
 Requires:       dbus-tools
 Requires:       foot
+Requires:       qt6-qtwayland
+Requires:       swaylock
+Requires:       xdg-utils
+Recommends:     mytop-container-tools
+
+%description -n mytop-session-common
+Shared session launcher and compositor-granted Windowcast launcher.
+
+%package -n mytop-desktop-session
+Summary:        Native Mytop LXQt desktop session
+Requires:       mytop-session-common = %{version}-%{release}
 Requires:       lxqt-panel
 Requires:       lxqt-qtplugin
 Requires:       lxqt-runner
 Requires:       lxqt-session
 Requires:       pcmanfm-qt
-Requires:       qt6-qtwayland
-Requires:       swaylock
-Requires:       xdg-utils
 Recommends:     xdg-desktop-portal-lxqt
 Recommends:     xdg-desktop-portal-gtk
-Recommends:     mytop-container-tools
 
 %description -n mytop-desktop-session
 Display manager entry and session files for running the LXQt desktop
 on the native Mytop compositor.
+
+%if 0%{?with_plasma_preview}
+%package -n mytop-plasma-session
+Summary:        Native Mytop Plasma preview session
+Requires:       mytop-session-common = %{version}-%{release}
+Requires:       plasma-workspace
+Recommends:     fuzzel
+Recommends:     xdg-desktop-portal-gtk
+
+%description -n mytop-plasma-session
+Display manager entry, launchers, and portal preferences for running
+Plasma Shell on the native Mytop compositor.
+%endif
 
 %package -n mytop-container-tools
 Summary:        Native desktop controls for Mytop containers
@@ -65,14 +85,12 @@ cp %{SOURCE2} wlroots/protocol/
 %install
 %meson_install
 %make_install -C desktop/desktop-linux PREFIX=%{_prefix}
-session_manifest="%{_builddir}/mytop-preview-session.files"
-: > "$session_manifest"
-if [ -f "%{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop" ]; then
-    printf '%s\n' '%{_datadir}/wayland-sessions/mytop-native-plasma.desktop' >> "$session_manifest"
-fi
-if [ -f "%{buildroot}%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf" ]; then
-    printf '%s\n' '%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf' >> "$session_manifest"
-fi
+%if ! 0%{?with_plasma_preview}
+rm -f %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop \
+   %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf \
+   %{buildroot}%{_datadir}/mytop-session/mytop-plasma-shell \
+   %{buildroot}%{_datadir}/mytop-session/mytop-plasma-launcher
+%endif
 rm %{buildroot}%{_datadir}/wayland-sessions/mytop.desktop \
    %{buildroot}%{_datadir}/wayland-sessions/mytop-lxqt.desktop \
    %{buildroot}%{_datadir}/wayland-sessions/mytop-native.desktop
@@ -84,12 +102,26 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
 %doc README.md
 %{_bindir}/mytop-compositor
 
-%files -n mytop-desktop-session -f %{_builddir}/mytop-preview-session.files
+%files -n mytop-session-common
 %license desktop/LICENSE
 %{_bindir}/mytop-session
-%{_datadir}/mytop-session/
+%dir %{_datadir}/mytop-session
+%{_datadir}/mytop-session/mytop-windowcast
+
+%files -n mytop-desktop-session
+%license desktop/LICENSE
+%{_datadir}/mytop-session/lxqt-managed-panel/
 %{_datadir}/wayland-sessions/mytop-native-lxqt.desktop
 %{_datadir}/xdg-desktop-portal/mytop-lxqt-portals.conf
+
+%if 0%{?with_plasma_preview}
+%files -n mytop-plasma-session
+%license desktop/LICENSE
+%{_datadir}/mytop-session/mytop-plasma-shell
+%{_datadir}/mytop-session/mytop-plasma-launcher
+%{_datadir}/wayland-sessions/mytop-native-plasma.desktop
+%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf
+%endif
 
 %files -n mytop-container-tools
 %license desktop/LICENSE

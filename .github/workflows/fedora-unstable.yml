@@ -55,7 +55,16 @@ jobs:
           curl --fail --silent --show-error --location --retry 3 \
             https://gitlab.freedesktop.org/wlroots/wlroots/-/raw/0.19.3/protocol/wlr-layer-shell-unstable-v1.xml \
             -o "$top/SOURCES/wlr-layer-shell-unstable-v1.xml"
+          plasma_preview=0
+          if test "$(rpm -E '%fedora')" = 45 &&
+             test -f desktop/desktop-linux/mytop-native-plasma.desktop &&
+             test -f desktop/desktop-linux/mytop-plasma-shell &&
+             test -f desktop/desktop-linux/mytop-plasma-launcher &&
+             test -f desktop/desktop-linux/mytop-plasma-portals.conf; then
+            plasma_preview=1
+          fi
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
+            --define "with_plasma_preview $plasma_preview" \
             compositor/packaging/mytop-desktop.spec
           (cd containers && ./gradlew --no-daemon :container-agent:installDist)
           dist=containers/container-agent/build/install/mytop-container-agent
@@ -64,27 +73,32 @@ jobs:
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
             containers/packaging/mytop-container-agent.spec
           cp "$top"/RPMS/*/mytop-compositor-[0-9]*.rpm "$top"/RPMS/*/mytop-desktop-session-[0-9]*.rpm \
+            "$top"/RPMS/*/mytop-session-common-[0-9]*.rpm \
             "$top"/RPMS/*/mytop-container-tools-[0-9]*.rpm "$top"/RPMS/*/mytop-container-agent-[0-9]*.rpm repository/
+          if test "$plasma_preview" = 1; then
+            cp "$top"/RPMS/*/mytop-plasma-session-[0-9]*.rpm repository/
+          fi
           printf 'mytop-compositor %s\ndroidtop %s\nmytop-containers %s\n' "$(git -C compositor rev-parse HEAD)" \
             "$(git -C desktop rev-parse HEAD)" "$(git -C containers rev-parse HEAD)" > repository/source-revisions.txt
           createrepo_c repository
       - name: Check install and session registration
         run: |
           set -eu
+          if ls repository/mytop-plasma-session-[0-9]*.rpm >/dev/null 2>&1; then
+            dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-plasma-session
+            if rpm -q lxqt-session; then
+              printf '%s\n' 'The Plasma preview must install without LXQt.' >&2
+              exit 1
+            fi
+            test -r /usr/share/wayland-sessions/mytop-native-plasma.desktop
+            test -x /usr/share/mytop-session/mytop-plasma-shell
+            test -x /usr/share/mytop-session/mytop-plasma-launcher
+            test -r /usr/share/xdg-desktop-portal/mytop-plasma-portals.conf
+          fi
           dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-desktop-session mytop-container-tools
           mytop-compositor --help
           test -x /usr/bin/mytop-session
           test -r /usr/share/wayland-sessions/mytop-native-lxqt.desktop
-          if test -f desktop/desktop-linux/mytop-native-plasma.desktop; then
-            test -r /usr/share/wayland-sessions/mytop-native-plasma.desktop
-            test -x /usr/share/mytop-session/mytop-plasma-shell
-          fi
-          if test -f desktop/desktop-linux/mytop-plasma-launcher; then
-            test -x /usr/share/mytop-session/mytop-plasma-launcher
-          fi
-          if test -f desktop/desktop-linux/mytop-plasma-portals.conf; then
-            test -r /usr/share/xdg-desktop-portal/mytop-plasma-portals.conf
-          fi
           test -r /usr/lib/systemd/user/mytop-container-agent.service
           test -x /usr/bin/mytop-containers
           runtime=$(mktemp -d)
