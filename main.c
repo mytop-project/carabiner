@@ -5220,8 +5220,8 @@ cleanup:
     if (server.capture_stop_timer) {
         wl_event_source_remove(server.capture_stop_timer);
         server.capture_stop_timer = NULL;
-        kill(server.capture_pid, SIGKILL);
     }
+    finish_session_child(server.capture_pid, "Window sharing client");
 #if WLR_HAS_XWAYLAND
     if (server.xwayland) {
         wl_list_remove(&server.new_xwayland_surface.link);
