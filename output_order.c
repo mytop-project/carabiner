@@ -43,6 +43,12 @@ static void broadcast(void *data) {
     } else {
         wlr_log(WLR_INFO, "Plasma primary display: no enabled outputs");
     }
+    size_t index = 0;
+    const struct output_order_entry *entry;
+    wl_list_for_each(entry, &order->entries, link) {
+        wlr_log(WLR_INFO, "Plasma display order [%zu]: %s (%s, priority %d)",
+            index++, entry->name, entry->enabled ? "enabled" : "disabled", entry->priority);
+    }
     struct output_order_binding *binding;
     wl_list_for_each(binding, &order->bindings, link) {
         send_order(order, binding->resource);
