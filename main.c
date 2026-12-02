@@ -609,6 +609,14 @@ static void output_present(struct wl_listener *listener, void *data) {
     }
 }
 
+static void log_output_configuration(struct server *server, struct wlr_output *output) {
+    struct wlr_box bounds;
+    wlr_output_layout_get_box(server->layout, output, &bounds);
+    wlr_log(WLR_INFO, "Display %s: mode=%dx%d@%d, scale=%.2f, transform=%d, logical=%dx%d at %d,%d",
+        output->name, output->width, output->height, output->refresh, output->scale,
+        (int)output->transform, bounds.width, bounds.height, bounds.x, bounds.y);
+}
+
 static void output_request_state(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, request_state);
     const struct wlr_output_event_request_state *event = data;
@@ -637,6 +645,9 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     }
     check_capture_output(output->server);
     if (geometry_changed) {
+        if (output->handle->enabled) {
+            log_output_configuration(output->server, output->handle);
+        }
         // The absolute touch mapping can change without a layout move.
         cancel_layout_gestures(output->server);
         arrange_layers(output->server);
@@ -716,6 +727,12 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
         }
         wlr_log(WLR_ERROR, "Could not use %dx%d@%d mHz on %s, trying the preferred mode",
             settings->mode_width, settings->mode_height, settings->mode_refresh, output->name);
+        wl_list_for_each(mode, &output->modes, link) {
+            if (mode->width == settings->mode_width && mode->height == settings->mode_height) {
+                wlr_log(WLR_INFO, "%s advertises mode=%dx%d@%d",
+                    output->name, mode->width, mode->height, mode->refresh);
+            }
+        }
     }
     if (enabled && settings && (settings->scale || settings->has_transform)) {
         if (commit_output_configuration(output, true, default_scale, settings, preferred)) {
@@ -724,14 +741,6 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
         wlr_log(WLR_ERROR, "Could not apply the configured scale and rotation to %s, trying defaults", output->name);
     }
     return commit_output_configuration(output, enabled, default_scale, NULL, preferred);
-}
-
-static void log_output_configuration(struct server *server, struct wlr_output *output) {
-    struct wlr_box bounds;
-    wlr_output_layout_get_box(server->layout, output, &bounds);
-    wlr_log(WLR_INFO, "Display %s: mode=%dx%d@%d, scale=%.2f, transform=%d, logical=%dx%d at %d,%d",
-        output->name, output->width, output->height, output->refresh, output->scale,
-        (int)output->transform, bounds.width, bounds.height, bounds.x, bounds.y);
 }
 
 static void new_output(struct wl_listener *listener, void *data) {
