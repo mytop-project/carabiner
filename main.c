@@ -272,6 +272,7 @@ struct child_process {
     struct wl_list link;
     pid_t pid;
     const char *open_home_command;
+    bool audio_shortcut;
 };
 
 struct window_size_limits {
@@ -1440,12 +1441,14 @@ static void start_child(struct server *server, const char *path, enum child_kind
         command[1] = getenv("HOME");
         child->open_home_command = path;
     } else if (kind == VOLUME_UP_CHILD || kind == VOLUME_DOWN_CHILD) {
+        child->audio_shortcut = true;
         command[1] = "set-volume";
         command[2] = "--limit";
         command[3] = "1.0";
         command[4] = "@DEFAULT_AUDIO_SINK@";
         command[5] = kind == VOLUME_UP_CHILD ? "5%+" : "5%-";
     } else if (kind == MUTE_CHILD || kind == MIC_MUTE_CHILD) {
+        child->audio_shortcut = true;
         command[1] = "set-mute";
         command[2] = kind == MIC_MUTE_CHILD ? "@DEFAULT_AUDIO_SOURCE@" : "@DEFAULT_AUDIO_SINK@";
         command[3] = "toggle";
@@ -1777,6 +1780,14 @@ static int reap_children(int signal, void *data) {
                 wlr_log(WLR_ERROR, "Could not determine the desktop session exit status");
             }
             wl_display_terminate(server->display);
+        } else if (child->audio_shortcut && exited == child->pid) {
+            if (WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+                wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl exited with status %d",
+                    WEXITSTATUS(child_status));
+            } else if (WIFSIGNALED(child_status)) {
+                wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl was terminated by signal %d",
+                    WTERMSIG(child_status));
+            }
         } else if (child->open_home_command && exited == child->pid) {
             if (WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
                 wlr_log(WLR_ERROR, "Could not open the home folder: %s exited with status %d",
