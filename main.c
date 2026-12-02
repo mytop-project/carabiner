@@ -5037,7 +5037,7 @@ int main(int argc, char *argv[]) {
             "[--launcher PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--polkit-agent PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
-            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH] "
+            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... "
             "[--portal-capture-launcher PATH --portal-capture-backend PATH]"
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
             " [--direct-logind on]"
