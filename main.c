@@ -142,6 +142,7 @@ struct server {
     struct timespec panel_started;
     const char *desktop_session, *session_menu;
     bool private_desktop_session;
+    bool exit_shortcut;
     const char *notifications, *activation_environment, *open_home;
     const char *capture_command;
     struct window_capture *capture;
@@ -2676,7 +2677,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             kind = SESSION_MENU_CHILD;
         }
         start_child(server, program, kind);
-    } else if (server->desktop_session) {
+    } else if (server->desktop_session && !server->exit_shortcut) {
         wlr_log(WLR_INFO, "Session menu unavailable; use the desktop session's Log Out action");
     } else {
         wl_display_terminate(server->display);
@@ -3494,6 +3495,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->private_desktop_session = true;
         } else if (strcmp(name, "--session-menu") == 0 && !server->session_menu) {
             server->session_menu = value;
+        } else if (strcmp(name, "--exit-shortcut") == 0 && !server->exit_shortcut && strcmp(value, "on") == 0) {
+            server->exit_shortcut = true;
         } else if (strcmp(name, "--activation-environment") == 0 && !server->activation_environment) {
             server->activation_environment = value;
         } else if (strcmp(name, "--open-home") == 0 && !server->open_home) {
@@ -3509,6 +3512,7 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
     return (*lock_fd < 0 || !server->locker)
         && (!server->idle_lock_delay_ms || server->locker)
         && (!server->private_desktop_session || !server->panel)
+        && (!server->exit_shortcut || !server->session_menu)
         && (server->panel_requires_config == !!server->panel_config)
         && (!server->panel_style || server->panel_config);
 }
@@ -3521,7 +3525,7 @@ int main(int argc, char *argv[]) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
-            "[--session-menu PATH] [--output-scale FACTOR] [--touch-output NAME] "
+            "[--session-menu PATH] [--exit-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]\n");
         return help ? EXIT_SUCCESS : EXIT_FAILURE;
     }

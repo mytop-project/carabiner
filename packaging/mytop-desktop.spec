@@ -64,6 +64,11 @@ cp %{SOURCE2} wlroots/protocol/
 %install
 %meson_install
 %make_install -C desktop/desktop-linux PREFIX=%{_prefix}
+session_manifest="%{_builddir}/mytop-preview-session.files"
+: > "$session_manifest"
+if [ -f "%{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop" ]; then
+    printf '%s\n' '%{_datadir}/wayland-sessions/mytop-native-plasma.desktop' >> "$session_manifest"
+fi
 rm %{buildroot}%{_datadir}/wayland-sessions/mytop.desktop \
    %{buildroot}%{_datadir}/wayland-sessions/mytop-lxqt.desktop \
    %{buildroot}%{_datadir}/wayland-sessions/mytop-native.desktop
@@ -75,7 +80,7 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
 %doc README.md
 %{_bindir}/mytop-compositor
 
-%files -n mytop-desktop-session
+%files -n mytop-desktop-session -f %{_builddir}/mytop-preview-session.files
 %license desktop/LICENSE
 %{_bindir}/mytop-session
 %{_datadir}/mytop-session/
