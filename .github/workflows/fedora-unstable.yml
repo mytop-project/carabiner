@@ -12,7 +12,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  sources:
+    if: github.ref == 'refs/heads/unstable'
+    runs-on: ubuntu-24.04
+    outputs:
+      desktop: ${{ steps.revisions.outputs.desktop }}
+      containers: ${{ steps.revisions.outputs.containers }}
+    steps:
+      - name: Resolve Unstable source revisions
+        id: revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for source in desktop:droidtop containers:mytop-containers; do
+            name=${source%%:*}
+            repository=${source#*:}
+            revision=$(git ls-remote --exit-code "https://github.com/mytop-project/$repository.git" \
+              refs/heads/unstable | cut -f1)
+            if [[ ! $revision =~ ^[0-9a-f]{40}$ ]]; then
+              printf 'Invalid Unstable revision for %s\n' "$repository" >&2
+              exit 1
+            fi
+            printf '%s=%s\n' "$name" "$revision" >> "$GITHUB_OUTPUT"
+          done
   rpm:
+    needs: sources
     if: github.ref == 'refs/heads/unstable'
     runs-on: ubuntu-24.04
     strategy:
@@ -29,12 +53,13 @@ jobs:
             'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xcb-icccm)' 'pkgconfig(xcb-ewmh)' 'pkgconfig(xkbcommon)'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           path: compositor
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: mytop-project/droidtop
-          ref: unstable
+          ref: ${{ needs.sources.outputs.desktop }}
           persist-credentials: false
           path: desktop
           sparse-checkout: |
@@ -42,12 +67,18 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: mytop-project/mytop-containers
-          ref: unstable
+          ref: ${{ needs.sources.outputs.containers }}
           persist-credentials: false
           path: containers
       - name: Build the native session RPMs
+        env:
+          DESKTOP_REVISION: ${{ needs.sources.outputs.desktop }}
+          CONTAINERS_REVISION: ${{ needs.sources.outputs.containers }}
         run: |
           set -eu
+          test "$(git -C compositor rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C desktop rev-parse HEAD)" = "$DESKTOP_REVISION"
+          test "$(git -C containers rev-parse HEAD)" = "$CONTAINERS_REVISION"
           top="$RUNNER_TEMP/mytop-rpmbuild"
           mkdir -p "$top/SOURCES" repository
           git -C compositor archive --prefix=compositor/ -o "$top/SOURCES/compositor.tar.gz" HEAD
@@ -78,8 +109,8 @@ jobs:
           if test "$plasma_preview" = 1; then
             cp "$top"/RPMS/*/mytop-plasma-session-[0-9]*.rpm repository/
           fi
-          printf 'mytop-compositor %s\ndroidtop %s\nmytop-containers %s\n' "$(git -C compositor rev-parse HEAD)" \
-            "$(git -C desktop rev-parse HEAD)" "$(git -C containers rev-parse HEAD)" > repository/source-revisions.txt
+          printf 'mytop-compositor %s\ndroidtop %s\nmytop-containers %s\n' "$GITHUB_SHA" \
+            "$DESKTOP_REVISION" "$CONTAINERS_REVISION" > repository/source-revisions.txt
           createrepo_c repository
       - name: Check install and session registration
         run: |
