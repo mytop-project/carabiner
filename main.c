@@ -82,7 +82,7 @@ enum shortcut_key {
     MINIMIZE_KEY = 1 << 6, PANEL_KEY = 1 << 7, MAXIMIZE_KEY = 1 << 8,
     FULLSCREEN_KEY = 1 << 9, WORKSPACE_KEY = 1 << 10, CAPTURE_KEY = 1 << 15,
     NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17, ALT_CLOSE_KEY = 1 << 18,
-    RUNNER_KEY = 1 << 19,
+    RUNNER_KEY = 1 << 19, PLASMA_LOCK_KEY = 1 << 20,
 };
 
 #define WORKSPACE_COUNT 5
@@ -93,6 +93,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     }
     switch (keycode) {
     case KEY_ESC: return LOCK_KEY;
+    case KEY_L: return PLASMA_LOCK_KEY;
     case KEY_ENTER: return TERMINAL_KEY;
     case KEY_D: return LAUNCHER_KEY;
     case KEY_SPACE: return RUNNER_KEY;
@@ -163,7 +164,7 @@ struct server {
     struct timespec panel_started;
     const char *desktop_session, *session_menu;
     bool private_desktop_session;
-    bool exit_shortcut;
+    bool exit_shortcut, plasma_lock_shortcut;
     const char *notifications, *activation_environment, *open_home;
     const char *capture_command;
     struct window_capture *capture;
@@ -3333,7 +3334,9 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         return true;
     }
     const char *program = NULL;
-    if (shortcut == LOCK_KEY && modifiers == WLR_MODIFIER_LOGO && server->locker) {
+    const bool lock_shortcut = shortcut == LOCK_KEY
+        || (shortcut == PLASMA_LOCK_KEY && server->plasma_lock_shortcut);
+    if (lock_shortcut && modifiers == WLR_MODIFIER_LOGO && server->locker) {
         program = server->locker;
     } else if (server->locked) {
         return false;
@@ -3353,7 +3356,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     device->swallowed_shortcuts |= shortcut;
     if (program) {
         enum child_kind kind = APP_CHILD;
-        if (shortcut == LOCK_KEY) {
+        if (lock_shortcut) {
             kind = LOCKER_CHILD;
         } else if (shortcut == EXIT_KEY) {
             kind = SESSION_MENU_CHILD;
@@ -4223,6 +4226,9 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->session_menu = value;
         } else if (strcmp(name, "--exit-shortcut") == 0 && !server->exit_shortcut && strcmp(value, "on") == 0) {
             server->exit_shortcut = true;
+        } else if (strcmp(name, "--plasma-lock-shortcut") == 0
+                && !server->plasma_lock_shortcut && strcmp(value, "on") == 0) {
+            server->plasma_lock_shortcut = true;
         } else if (strcmp(name, "--activation-environment") == 0 && !server->activation_environment) {
             server->activation_environment = value;
         } else if (strcmp(name, "--open-home") == 0 && !server->open_home) {
@@ -4251,7 +4257,7 @@ int main(int argc, char *argv[]) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--runner PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
-            "[--session-menu PATH] [--exit-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
+            "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]"
 #if WLR_HAS_XWAYLAND
             " [--xwayland on]"
