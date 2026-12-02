@@ -25,4 +25,8 @@ if [ ! -x /usr/bin/slurp ] || [ ! -x /usr/bin/timeout ]; then
     exit 1
 fi
 config="$(dirname -- "$0")/wlr-portal.conf"
+if [ ! -f "$config" ] || [ ! -r "$config" ]; then
+    printf '%s\n' 'The Mytop ScreenCast chooser configuration is unavailable.' >&2
+    exit 1
+fi
 exec "$1" --require-chooser --config "$config"
