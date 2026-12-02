@@ -1130,7 +1130,11 @@ static void start_child(struct server *server, const char *path, enum child_kind
         free(child);
         return;
     }
-    char *command[11] = {(char *)path, NULL};
+    char *desktop_variables[] = {
+        "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "QT_ACCESSIBILITY", "XDG_MENU_PREFIX",
+        "PLASMA_PLATFORM", "QT_QUICK_CONTROLS_MOBILE",
+    };
+    char *command[7 + sizeof(desktop_variables) / sizeof(desktop_variables[0])] = {(char *)path, NULL};
     if (kind == PANEL_CHILD && server->panel_config) {
         command[1] = "--config";
         command[2] = (char *)server->panel_config;
@@ -1144,9 +1148,6 @@ static void start_child(struct server *server, const char *path, enum child_kind
         command[3] = "XDG_CURRENT_DESKTOP";
         command[4] = "XDG_SESSION_TYPE";
         command[5] = "XDG_SESSION_DESKTOP";
-        char *desktop_variables[] = {
-            "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "QT_ACCESSIBILITY", "XDG_MENU_PREFIX",
-        };
         size_t next = 6;
         for (size_t i = 0; i < sizeof(desktop_variables) / sizeof(desktop_variables[0]); i++) {
             if (getenv(desktop_variables[i])) {
