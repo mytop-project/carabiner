@@ -369,11 +369,10 @@ static struct wlr_box window_layout_box(const struct window *window) {
     return box;
 }
 
-static bool window_intersects_output(const struct window *window, const struct output *output) {
+static bool box_intersects_output(const struct wlr_box geometry, const struct output *output) {
     if (!output->handle->enabled) return false;
     struct wlr_box bounds;
-    wlr_output_layout_get_box(window->server->layout, output->handle, &bounds);
-    const struct wlr_box geometry = window_layout_box(window);
+    wlr_output_layout_get_box(output->server->layout, output->handle, &bounds);
     const int64_t x = geometry.x;
     const int64_t y = geometry.y;
     return bounds.width > 0 && bounds.height > 0 && geometry.width > 0 && geometry.height > 0
@@ -385,7 +384,7 @@ static bool capture_window_on_output(const struct window *window) {
     struct server *server = window->server;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
-        if (window_intersects_output(window, output)) {
+        if (box_intersects_output(window_layout_box(window), output)) {
             return true;
         }
     }
@@ -1882,16 +1881,22 @@ static void sync_taskbar_output(struct window *window) {
     if (!window->task) {
         return;
     }
+    // A fullscreen or maximized window belongs to its new display as
+    // soon as we configure it, even while it still has its old buffer.
+    const struct wlr_box configured = window->configured_area;
+    const struct wlr_box geometry = (window->fullscreen || window->maximized)
+        && configured.width > 0 && configured.height > 0
+        ? configured : window_layout_box(window);
     struct wlr_foreign_toplevel_handle_v1_output *entry, *next;
     wl_list_for_each_safe(entry, next, &window->task->outputs, link) {
         struct output *output = output_for(window->server, entry->output);
-        if (!output || !window_intersects_output(window, output)) {
+        if (!output || !box_intersects_output(geometry, output)) {
             wlr_foreign_toplevel_handle_v1_output_leave(window->task, entry->output);
         }
     }
     struct output *output;
     wl_list_for_each(output, &window->server->outputs, link) {
-        if (!window_intersects_output(window, output)) continue;
+        if (!box_intersects_output(geometry, output)) continue;
         bool attached = false;
         wl_list_for_each(entry, &window->task->outputs, link) {
             if (entry->output == output->handle) {
