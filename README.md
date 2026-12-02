@@ -58,6 +58,14 @@ panel and launcher work end to end alongside a usable window and workspace
 workflow and session lock. The layer-shell path has not been verified with
 LXQt. The bundled Waybar configuration uses the compositor's private
 taskbar connection.
+
+Shells that provide their own panel can use `--private-desktop-session PATH`
+to receive the same taskbar and workspace protocols on the shell's own
+Wayland connection (`WAYLAND_SOCKET`). Mytop supervises the shell as the
+desktop session and revokes its connection when it exits. The desktop shell
+is the only panel client in this mode, so it cannot be combined with
+`--shell-panel` or `--panel`. Application clients using the public display
+socket have no access to these protocols.
 Droidtop's embedded desktop additionally
 needs the existing host bridge operations or negotiated replacements.
 

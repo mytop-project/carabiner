@@ -141,6 +141,7 @@ struct server {
     bool panel_recovery_attempted, panel_recovery_pending;
     struct timespec panel_started;
     const char *desktop_session, *session_menu;
+    bool private_desktop_session;
     const char *notifications, *activation_environment, *open_home;
     const char *capture_command;
     struct window_capture *capture;
@@ -1103,7 +1104,9 @@ static void start_child(struct server *server, const char *path, enum child_kind
         return;
     }
     const bool locker = kind == LOCKER_CHILD;
-    const bool private_panel = kind == PANEL_CHILD && (server->workspaces || server->taskbar);
+    const bool private_panel = (kind == PANEL_CHILD ||
+        (kind == DESKTOP_SESSION_CHILD && server->private_desktop_session)) &&
+        (server->workspaces || server->taskbar);
     if (locker && (server->locker_pid || server->lock_client || server->lock)) {
         return;
     }
@@ -1380,6 +1383,9 @@ static int reap_children(int signal, void *data) {
             }
         } else if (server->desktop_session_pid == child->pid) {
             server->desktop_session_pid = 0;
+            if (server->private_desktop_session && server->panel_client) {
+                wl_client_destroy(server->panel_client);
+            }
             if (exited == child->pid && WIFEXITED(child_status)) {
                 server->desktop_session_status = WEXITSTATUS(child_status);
                 if (server->desktop_session_status != 0) {
@@ -3482,6 +3488,9 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->capture_command = value;
         } else if (strcmp(name, "--desktop-session") == 0 && !server->desktop_session) {
             server->desktop_session = value;
+        } else if (strcmp(name, "--private-desktop-session") == 0 && !server->desktop_session) {
+            server->desktop_session = value;
+            server->private_desktop_session = true;
         } else if (strcmp(name, "--session-menu") == 0 && !server->session_menu) {
             server->session_menu = value;
         } else if (strcmp(name, "--activation-environment") == 0 && !server->activation_environment) {
@@ -3498,6 +3507,7 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
     }
     return (*lock_fd < 0 || !server->locker)
         && (!server->idle_lock_delay_ms || server->locker)
+        && (!server->private_desktop_session || !server->panel)
         && (server->panel_requires_config == !!server->panel_config)
         && (!server->panel_style || server->panel_config);
 }
@@ -3509,7 +3519,8 @@ int main(int argc, char *argv[]) {
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
-            "[--notifications PATH] [--desktop-session PATH] [--session-menu PATH] [--output-scale FACTOR] [--touch-output NAME] "
+            "[--notifications PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
+            "[--session-menu PATH] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]\n");
         return help ? EXIT_SUCCESS : EXIT_FAILURE;
     }
@@ -3588,7 +3599,7 @@ int main(int argc, char *argv[]) {
     if ((lock_fd >= 0 || server.locker) && !install_session_lock(&server, lock_fd)) {
         goto cleanup;
     }
-    if (server.panel) {
+    if (server.panel || server.private_desktop_session) {
         server.taskbar = wlr_foreign_toplevel_manager_v1_create(server.display);
         if (!server.taskbar) {
             wlr_log(WLR_ERROR, "Could not create the panel taskbar interface");
@@ -3597,6 +3608,9 @@ int main(int argc, char *argv[]) {
             activate_panel_workspace, &server);
         if (!server.workspaces) {
             wlr_log(WLR_ERROR, "Could not create the panel workspace interface");
+        }
+        if (server.private_desktop_session && (!server.taskbar || !server.workspaces)) {
+            goto cleanup;
         }
     }
     if (server.capture_command) {
