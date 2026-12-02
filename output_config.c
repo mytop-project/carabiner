@@ -157,6 +157,10 @@ static bool parse_settings(struct output_settings *settings, const char *whitesp
                 return false;
             }
             settings->has_transform = true;
+        } else if (strncmp(option, "priority=", 9) == 0 && !settings->priority) {
+            if (!parse_position(option + 9, &settings->priority) || settings->priority < 1) {
+                return false;
+            }
         } else {
             return false;
         }
@@ -209,7 +213,7 @@ struct output_config *output_config_load(void) {
         }
         struct output_settings settings = {0};
         if (!parse_settings(&settings, whitespace, &remainder)) {
-            wlr_log(WLR_ERROR, "Ignoring Mytop output-layout line %zu: expected CONNECTOR disabled or CONNECTOR X Y [scale=NUM] [rotation=DEGREES] [mode=WIDTHxHEIGHT@MILLIHZ]",
+            wlr_log(WLR_ERROR, "Ignoring Mytop output-layout line %zu: expected CONNECTOR disabled or CONNECTOR X Y [scale=NUM] [rotation=DEGREES] [mode=WIDTHxHEIGHT@MILLIHZ] [priority=NUM]",
                 line_number);
             continue;
         }
