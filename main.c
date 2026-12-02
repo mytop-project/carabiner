@@ -64,6 +64,7 @@
 #include "window_capture.h"
 #include "mytop-shell-lock-v1-server-protocol.h"
 #include "direct_logind.h"
+#include "sleep_logind.h"
 #include "sleep_veil.h"
 #include "workspace_server.h"
 
@@ -4450,6 +4451,7 @@ int main(int argc, char *argv[]) {
     server.keyboard_repeat_rate = integer_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 0, 100);
     server.keyboard_repeat_delay = integer_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 0, 5000);
     int status = EXIT_FAILURE;
+    struct sleep_logind *sleep = NULL;
     bool listening = false;
     char preferred_connector[128];
     wl_list_init(&server.devices);
@@ -4464,8 +4466,9 @@ int main(int argc, char *argv[]) {
         return status;
     }
     struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
+    struct wlr_session *direct_session = NULL;
     struct wlr_backend *backend = server.require_direct_logind
-        ? direct_logind_backend_create(loop) : wlr_backend_autocreate(loop, NULL);
+        ? direct_logind_backend_create(loop, &direct_session) : wlr_backend_autocreate(loop, NULL);
     if (!backend) {
         goto cleanup;
     }
@@ -4605,6 +4608,12 @@ int main(int argc, char *argv[]) {
     if (!server.display_socket || !wlr_backend_start(backend)) {
         goto cleanup;
     }
+    if (direct_session) {
+        sleep = server.locker ? sleep_logind_create(loop, direct_session, &server) : NULL;
+        if (!sleep) {
+            wlr_log(WLR_ERROR, "Mytop suspend delay is unavailable; use the manual locker before sleep");
+        }
+    }
     if (server.idle_lock_delay_ms) {
         server.idle_lock_timer = wl_event_loop_add_timer(loop, lock_on_idle, &server);
         if (!server.idle_lock_timer) {
@@ -4636,6 +4645,7 @@ int main(int argc, char *argv[]) {
     status = server.desktop_session_status;
 
 cleanup:
+    sleep_logind_destroy(sleep);
     if (server.activation_timer) {
         wl_event_source_remove(server.activation_timer);
     }

@@ -239,6 +239,9 @@ See [tracker #919](https://github.com/mytop-project/tracker/issues/919) and the
 `--direct-logind on` is an explicit direct-login mode. It requires a
 local active logind user session for the compositor process and opens
 only its DRM seat using libseat's logind backend. Nested, headless and
-alternate libseat backends use the regular launch path. This option
-verifies ownership for future sleep integration. It does not acquire a
-sleep inhibitor or lock the session before suspend.
+alternate libseat backends use the regular launch path. With a locker
+configured, this mode requests a logind sleep delay and keeps the desktop
+hidden until a fresh unlock after wake. Logind can suspend when its delay
+expires even when no locked frame was confirmed. Check the session log
+for degraded operation and use the manual locker if the delay is
+unavailable.

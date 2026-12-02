@@ -64,7 +64,8 @@ static bool owns_direct_backend(struct wlr_backend *backend, struct wlr_session 
 }
 #endif
 
-struct wlr_backend *direct_logind_backend_create(struct wl_event_loop *loop) {
+struct wlr_backend *direct_logind_backend_create(struct wl_event_loop *loop, struct wlr_session **session_out) {
+    *session_out = NULL;
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_DRM_BACKEND && WLR_HAS_SESSION
     const char *configured_backend = getenv("LIBSEAT_BACKEND");
     const char *configured_wlroots = getenv("WLR_BACKENDS");
@@ -99,6 +100,9 @@ struct wlr_backend *direct_logind_backend_create(struct wl_event_loop *loop) {
         wlr_log(WLR_ERROR, "The opened backend does not exclusively serve the verified active DRM seat");
         wlr_backend_destroy(backend);
         backend = NULL;
+    }
+    if (backend) {
+        *session_out = session;
     }
 
 out:

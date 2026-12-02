@@ -108,8 +108,8 @@ shell_lock_code = custom_target(
 
 executable(
   'mytop-compositor',
-  ['main.c', 'direct_logind.c', 'session_process.c', 'workspace_server.c', 'window_capture.c',
-   'output_config.c', 'output_order.c',
+  ['main.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+   'window_capture.c', 'output_config.c', 'output_order.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    shell_lock_header, shell_lock_code] + protocol_headers,
