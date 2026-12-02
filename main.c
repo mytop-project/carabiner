@@ -28,8 +28,12 @@
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
+#include <wlr/types/wlr_relative_pointer_v1.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_ext_image_capture_source_v1.h>
+#include <wlr/types/wlr_ext_image_copy_capture_v1.h>
 #include <wlr/types/wlr_idle_inhibit_v1.h>
 #include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_keyboard.h>
@@ -56,11 +60,13 @@
 #include <wlr/util/box.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/log.h>
+#include <wlr/util/region.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include "output_config.h"
 #include "output_order.h"
 #include "session_process.h"
+#include "mytop-portal-capture-indicator-v1-server-protocol.h"
 #include "window_capture.h"
 #include "mytop-shell-lock-v1-server-protocol.h"
 #include "direct_logind.h"
@@ -87,7 +93,8 @@ enum shortcut_key {
     FULLSCREEN_KEY = 1 << 9, WORKSPACE_KEY = 1 << 10, CAPTURE_KEY = 1 << 15,
     NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17, ALT_CLOSE_KEY = 1 << 18,
     RUNNER_KEY = 1 << 19, PLASMA_LOCK_KEY = 1 << 20,
-    VOLUME_UP_KEY = 1 << 21, VOLUME_DOWN_KEY = 1 << 22, MUTE_KEY = 1 << 23,
+    VOLUME_UP_KEY = 1 << 21, VOLUME_DOWN_KEY = 1 << 22, MUTE_KEY = 1 << 23, MIC_MUTE_KEY = 1 << 24,
+    RUNNER_F2_KEY = 1 << 25,
 };
 
 #define WORKSPACE_COUNT 5
@@ -102,9 +109,11 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_ENTER: return TERMINAL_KEY;
     case KEY_D: return LAUNCHER_KEY;
     case KEY_SPACE: return RUNNER_KEY;
+    case KEY_F2: return RUNNER_F2_KEY;
     case KEY_VOLUMEUP: return VOLUME_UP_KEY;
     case KEY_VOLUMEDOWN: return VOLUME_DOWN_KEY;
     case KEY_MUTE: return MUTE_KEY;
+    case KEY_MICMUTE: return MIC_MUTE_KEY;
     case KEY_E: return EXIT_KEY;
     case KEY_TAB: return SWITCH_KEY;
     case KEY_Q: return CLOSE_KEY;
@@ -131,6 +140,11 @@ struct server {
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_scene_tree *layers[SCENE_LAYER_COUNT];
     struct wlr_cursor *cursor;
+    struct wlr_relative_pointer_manager_v1 *relative_pointer;
+    struct wlr_pointer_constraints_v1 *pointer_constraints;
+    struct wlr_pointer_constraint_v1 *pointer_constraint;
+    struct wl_listener new_pointer_constraint, pointer_constraint_destroy, pointer_constraint_surface_commit;
+    struct wl_listener constraint_pointer_focus, constraint_keyboard_focus;
     struct wlr_xcursor_manager *cursor_theme;
     struct wlr_idle_notifier_v1 *idle_notifier;
     struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
@@ -173,13 +187,22 @@ struct server {
     const char *desktop_session, *session_menu;
     bool private_desktop_session;
     bool exit_shortcut, plasma_lock_shortcut;
-    const char *notifications, *activation_environment, *open_home;
+    const char *notifications, *polkit_agent, *activation_environment, *open_home;
     const char *capture_command;
+    const char *portal_launcher, *portal_backend;
     struct window_capture *capture;
+    struct wlr_ext_output_image_capture_source_manager_v1 *portal_output_source;
+    struct wlr_ext_image_copy_capture_manager_v1 *portal_copy;
+    struct wl_global *portal_indicator_manager;
+    struct wlr_xdg_output_manager_v1 *output_manager;
+    struct wl_client *portal_client;
+    struct wl_listener portal_client_destroy;
+    pid_t portal_pid;
+    bool portal_restart_pending;
     struct window *capture_window;
     struct wlr_scene_tree *capture_indicator;
     struct wlr_scene_rect *capture_edges[4];
-    pid_t locker_pid, panel_pid, notifications_pid;
+    pid_t locker_pid, panel_pid, notifications_pid, polkit_agent_pid;
     pid_t capture_pid;
     struct wl_event_source *capture_stop_timer;
     pid_t desktop_session_pid, session_menu_pid;
@@ -216,6 +239,9 @@ struct output {
     struct server *server;
     struct wlr_output *handle;
     struct wlr_box usable;
+    struct wlr_scene_tree *portal_indicator;
+    struct wlr_scene_rect *portal_edges[4];
+    size_t portal_capture_count;
     struct wl_list link;
     struct output_order_entry order_entry;
     uint32_t lock_frame_seq;
@@ -372,6 +398,14 @@ static void recover_floating_windows(struct server *server);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
 static void stop_capture(struct server *server);
+static void stop_portal(struct server *server);
+
+static void reset_portal_for_output_change(struct server *server) {
+    // A replacement backend starts without any of the previous output grants.
+    server->portal_restart_pending = !server->locked && server->portal_pid != 0;
+    stop_portal(server);
+}
+static void update_portal_indicators(struct server *server);
 
 static struct wlr_box window_layout_box(const struct window *window) {
     struct wlr_box box = window->ops->get_geometry(window);
@@ -546,7 +580,17 @@ static void cancel_window_touches(struct window *window);
 static void release_layer_focus(struct layer *layer);
 static void finish_window_grab(struct server *server);
 
+static void clear_pointer_constraint(struct server *server) {
+    struct wlr_pointer_constraint_v1 *constraint = server->pointer_constraint;
+    if (!constraint) return;
+    server->pointer_constraint = NULL;
+    wl_list_remove(&server->pointer_constraint_destroy.link);
+    wl_list_remove(&server->pointer_constraint_surface_commit.link);
+    wlr_pointer_constraint_v1_send_deactivated(constraint);
+}
+
 static void cancel_layout_gestures(struct server *server) {
+    clear_pointer_constraint(server);
     cancel_touches(server);
     finish_window_grab(server);
     // A resize configure can still be in flight after the grab has ended.
@@ -563,6 +607,7 @@ static void layout_changed(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, layout_change);
     cancel_layout_gestures(server);
     check_capture_output(server);
+    update_portal_indicators(server);
     arrange_layers(server);
     recover_floating_windows(server);
     sync_taskbar_windows(server);
@@ -673,6 +718,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         if (output->handle->enabled) {
             log_output_configuration(output->server, output->handle);
         }
+        update_portal_indicators(output->server);
         // The absolute touch mapping can change without a layout move.
         cancel_layout_gestures(output->server);
         arrange_layers(output->server);
@@ -693,6 +739,9 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
+    if (output->portal_capture_count) {
+        reset_portal_for_output_change(output->server);
+    }
     cancel_layout_gestures(output->server);
     output_order_update(output->server->output_order, &output->order_entry,
         output->handle->name, false, false);
@@ -1011,6 +1060,7 @@ static void minimize_window(struct window *window) {
     wlr_scene_node_set_enabled(&window->tree->node, false);
     set_window_activated(window, false);
     update_window_suspension(window);
+    update_idle_inhibition(server);
     struct wlr_surface *pointer = server->seat->pointer_state.focused_surface;
     if (popup_root_surface(pointer) == window->surface) {
         wlr_seat_pointer_end_grab(server->seat);
@@ -1091,6 +1141,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
         wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
         update_window_suspension(window);
     }
+    update_idle_inhibition(server);
     if (move_window) focus_window(server, current);
     else restore_focus(server);
 }
@@ -1192,10 +1243,14 @@ static void note_input_activity(struct server *server) {
 }
 
 static void recover_panel(struct server *server);
+static void start_portal(struct server *server);
 
 static void set_locked(struct server *server, bool locked) {
     if (locked) {
+        clear_pointer_constraint(server);
         stop_capture(server);
+        server->portal_restart_pending = false;
+        stop_portal(server);
     }
     cancel_touches(server);
     server->locked = locked;
@@ -1260,6 +1315,11 @@ static void set_locked(struct server *server, bool locked) {
         }
         restore_focus(server);
         recover_panel(server);
+        if (server->portal_pid) {
+            server->portal_restart_pending = true;
+        } else {
+            start_portal(server);
+        }
     }
 }
 
@@ -1305,8 +1365,8 @@ static void new_lock(struct wl_listener *listener, void *data) {
 static bool attach_lock_client(struct server *server, int fd);
 static bool attach_panel_client(struct server *server, int fd);
 
-enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD, SESSION_MENU_CHILD,
-    VOLUME_UP_CHILD, VOLUME_DOWN_CHILD, MUTE_CHILD };
+enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, POLKIT_AGENT_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD, SESSION_MENU_CHILD,
+    VOLUME_UP_CHILD, VOLUME_DOWN_CHILD, MUTE_CHILD, MIC_MUTE_CHILD };
 
 static void start_child(struct server *server, const char *path, enum child_kind kind) {
     if (kind == PANEL_CHILD && (server->panel_pid || server->panel_client)) {
@@ -1384,13 +1444,13 @@ static void start_child(struct server *server, const char *path, enum child_kind
         command[3] = "1.0";
         command[4] = "@DEFAULT_AUDIO_SINK@";
         command[5] = kind == VOLUME_UP_CHILD ? "5%+" : "5%-";
-    } else if (kind == MUTE_CHILD) {
+    } else if (kind == MUTE_CHILD || kind == MIC_MUTE_CHILD) {
         command[1] = "set-mute";
-        command[2] = "@DEFAULT_AUDIO_SINK@";
+        command[2] = kind == MIC_MUTE_CHILD ? "@DEFAULT_AUDIO_SOURCE@" : "@DEFAULT_AUDIO_SINK@";
         command[3] = "toggle";
     }
     int error = spawn_session_client(&child->pid, command, server->display_socket, x11_display,
-        connection[0], connection[1]);
+        connection[0], connection[1], false);
     if (connection[1] >= 0) {
         close(connection[1]);
     }
@@ -1412,6 +1472,8 @@ static void start_child(struct server *server, const char *path, enum child_kind
         clock_gettime(CLOCK_MONOTONIC, &server->panel_started);
     } else if (kind == NOTIFICATIONS_CHILD) {
         server->notifications_pid = child->pid;
+    } else if (kind == POLKIT_AGENT_CHILD) {
+        server->polkit_agent_pid = child->pid;
     } else if (kind == DESKTOP_SESSION_CHILD) {
         server->desktop_session_pid = child->pid;
     } else if (kind == ACTIVATION_ENVIRONMENT_CHILD) {
@@ -1431,6 +1493,9 @@ static bool start_desktop_components(struct server *server) {
     }
     if (server->panel) {
         start_child(server, server->panel, PANEL_CHILD);
+    }
+    if (server->polkit_agent) {
+        start_child(server, server->polkit_agent, POLKIT_AGENT_CHILD);
     }
     if (server->notifications) {
         start_child(server, server->notifications, NOTIFICATIONS_CHILD);
@@ -1453,6 +1518,16 @@ static int finish_activation(void *data) {
     return 0;
 }
 
+static bool idle_surface_visible(struct server *server, struct wlr_surface *surface) {
+    if (!surface->mapped) return false;
+    struct wlr_surface *root = popup_root_surface(surface);
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->surface == root) return window_visible(window);
+    }
+    return true;
+}
+
 static bool update_idle_inhibition_except(struct server *server, const struct wlr_idle_inhibitor_v1 *except) {
     bool inhibited = false;
     if (!server->locked) {
@@ -1463,7 +1538,7 @@ static bool update_idle_inhibition_except(struct server *server, const struct wl
             }
             struct wlr_surface *surface = inhibitor->surface;
             struct wlr_surface_output *surface_output;
-            if (!surface->mapped) {
+            if (!idle_surface_visible(server, surface)) {
                 continue;
             }
             wl_list_for_each(surface_output, &surface->current_outputs, link) {
@@ -1580,8 +1655,25 @@ static int reap_children(int signal, void *data) {
     (void)signal;
     struct server *server = data;
     bool panel_exited = false;
+    bool restart_portal = false;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
+        if (server->portal_pid == child->pid) {
+            siginfo_t info = {0};
+            int result;
+            do {
+                result = waitid(P_PID, child->pid, &info, WEXITED | WNOHANG | WNOWAIT);
+            } while (result < 0 && errno == EINTR);
+            if (result == 0 && info.si_pid == 0) {
+                continue;
+            }
+            if (result == 0) {
+                // The leader's PID still names our process group until it is reaped.
+                stop_portal(server);
+            } else if (errno != ECHILD) {
+                continue;
+            }
+        }
         int child_status;
         pid_t exited;
         do {
@@ -1620,6 +1712,9 @@ static int reap_children(int signal, void *data) {
                 server->panel_recovery_attempted = false;
             }
             server->panel_recovery_pending = failed && !server->panel_recovery_attempted;
+        } else if (server->polkit_agent_pid == child->pid) {
+            server->polkit_agent_pid = 0;
+            wlr_log(WLR_ERROR, "The desktop authentication agent exited");
         } else if (server->notifications_pid == child->pid) {
             server->notifications_pid = 0;
         } else if (server->capture_pid == child->pid) {
@@ -1638,6 +1733,14 @@ static int reap_children(int signal, void *data) {
                     wlr_log(WLR_ERROR, "Window sharing client was terminated by signal %d", signal_number);
                 }
             }
+        } else if (server->portal_pid == child->pid) {
+            server->portal_pid = 0;
+            stop_portal(server);
+            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+                wlr_log(WLR_ERROR, "ScreenCast backend exited with status %d", WEXITSTATUS(child_status));
+            }
+            restart_portal = server->portal_restart_pending;
+            server->portal_restart_pending = false;
         } else if (server->session_menu_pid == child->pid) {
             server->session_menu_pid = 0;
             if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
@@ -1684,6 +1787,9 @@ static int reap_children(int signal, void *data) {
     if (server->activation_timer && !server->activation_pid) {
         finish_activation(server);
     }
+    if (restart_portal && (!server->desktop_session || server->desktop_session_pid)) {
+        start_portal(server);
+    }
     restart_locker_after_resume(server);
     // A panel and its desktop session can exit in the same signal batch.
     recover_panel(server);
@@ -1694,24 +1800,78 @@ static int reap_children(int signal, void *data) {
     return 0;
 }
 
-static bool size_capture_indicator(struct server *server, struct window *window) {
-    const struct wlr_box bounds = window->handle->base->geometry;
+static bool size_capture_edges(struct wlr_scene_rect *const edges[4], struct wlr_box bounds) {
     const int thickness = 4;
     if (bounds.width < 2 * thickness || bounds.height < 2 * thickness) {
         return false;
     }
-    const struct wlr_box edges[] = {
+    const struct wlr_box positions[] = {
         {0, 0, bounds.width, thickness},
         {0, bounds.height - thickness, bounds.width, thickness},
         {0, 0, thickness, bounds.height},
         {bounds.width - thickness, 0, thickness, bounds.height},
     };
-    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
-        struct wlr_scene_rect *edge = server->capture_edges[i];
-        wlr_scene_rect_set_size(edge, edges[i].width, edges[i].height);
-        wlr_scene_node_set_position(&edge->node, edges[i].x, edges[i].y);
+    for (size_t i = 0; i < sizeof(positions) / sizeof(positions[0]); i++) {
+        struct wlr_scene_rect *edge = edges[i];
+        wlr_scene_rect_set_size(edge, positions[i].width, positions[i].height);
+        wlr_scene_node_set_position(&edge->node, positions[i].x, positions[i].y);
     }
     return true;
+}
+
+static bool size_capture_indicator(struct server *server, struct window *window) {
+    return size_capture_edges(server->capture_edges, window->handle->base->geometry);
+}
+
+static bool place_portal_indicator(struct output *output) {
+    struct server *server = output->server;
+    if (!output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)
+            || !wlr_scene_get_scene_output(server->scene, output->handle)) {
+        return false;
+    }
+    struct wlr_box bounds;
+    wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+    if (!size_capture_edges(output->portal_edges, bounds)) {
+        return false;
+    }
+    wlr_scene_node_set_position(&output->portal_indicator->node, bounds.x, bounds.y);
+    return true;
+}
+
+static void update_portal_indicators(struct server *server) {
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->portal_capture_count && !place_portal_indicator(output)) {
+            reset_portal_for_output_change(server);
+            return;
+        }
+    }
+}
+
+static bool show_portal_indicator(struct output *output) {
+    if (output->portal_indicator) {
+        return place_portal_indicator(output);
+    }
+    struct wlr_scene_tree *indicator = wlr_scene_tree_create(output->server->layers[CAPTURE_INDICATOR]);
+    if (!indicator) {
+        return false;
+    }
+    output->portal_indicator = indicator;
+    const float color[4] = {0.95f, 0.12f, 0.20f, 1.0f};
+    for (size_t i = 0; i < sizeof(output->portal_edges) / sizeof(output->portal_edges[0]); i++) {
+        output->portal_edges[i] = wlr_scene_rect_create(indicator, 0, 0, color);
+        if (!output->portal_edges[i]) {
+            goto fail;
+        }
+    }
+    if (place_portal_indicator(output)) {
+        wlr_output_schedule_frame(output->handle);
+        return true;
+    }
+fail:
+    wlr_scene_node_destroy(&indicator->node);
+    output->portal_indicator = NULL;
+    return false;
 }
 
 static bool show_capture_indicator(struct server *server, struct window *window) {
@@ -1817,7 +1977,7 @@ static void toggle_capture(struct server *server) {
     }
     char *command[] = {(char *)server->capture_command, NULL};
     int result = spawn_session_client(&child->pid, command, NULL, NULL,
-        connection[0], connection[1]);
+        connection[0], connection[1], false);
     close(connection[1]);
     if (result) {
         stop_capture(server);
@@ -2425,7 +2585,10 @@ static void map_window(struct window *window, struct window *parent_window,
     if (output) {
         box = output->usable;
     } else {
-        wlr_output_layout_get_box(server->layout, NULL, &box);
+        // A panel can reserve the last usable area. Keep new windows on a
+        // real output even if the overall layout contains empty space.
+        output = window_output(server, x, y);
+        wlr_output_layout_get_box(server->layout, output ? output->handle : NULL, &box);
     }
     int offset = 24 + (wl_list_length(&server->mapped_windows) % 8) * 24;
     int x_offset = offset < box.width / 4 ? offset : box.width / 4;
@@ -3452,9 +3615,14 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         return true;
     }
     if (!server->locked && server->wpctl && modifiers == 0 &&
-            (shortcut == VOLUME_UP_KEY || shortcut == VOLUME_DOWN_KEY || shortcut == MUTE_KEY)) {
-        enum child_kind kind = shortcut == MUTE_KEY ? MUTE_CHILD
-            : shortcut == VOLUME_UP_KEY ? VOLUME_UP_CHILD : VOLUME_DOWN_CHILD;
+            (shortcut & (VOLUME_UP_KEY | VOLUME_DOWN_KEY | MUTE_KEY | MIC_MUTE_KEY))) {
+        enum child_kind kind;
+        switch (shortcut) {
+        case VOLUME_UP_KEY: kind = VOLUME_UP_CHILD; break;
+        case VOLUME_DOWN_KEY: kind = VOLUME_DOWN_CHILD; break;
+        case MUTE_KEY: kind = MUTE_CHILD; break;
+        default: kind = MIC_MUTE_CHILD; break;
+        }
         device->swallowed_shortcuts |= shortcut;
         start_child(server, server->wpctl, kind);
         return true;
@@ -3470,7 +3638,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         program = server->terminal;
     } else if (shortcut == LAUNCHER_KEY && modifiers == WLR_MODIFIER_LOGO && server->launcher) {
         program = server->launcher;
-    } else if (shortcut == RUNNER_KEY && modifiers == WLR_MODIFIER_ALT && server->runner) {
+    } else if ((shortcut == RUNNER_KEY || shortcut == RUNNER_F2_KEY) &&
+            modifiers == WLR_MODIFIER_ALT && server->runner) {
         program = server->runner;
     } else if (shortcut == EXIT_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
             && server->session_menu) {
@@ -3939,6 +4108,85 @@ static void resize_window(struct server *server) {
     }
 }
 
+static void constraint_pointer_focus_changed(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, constraint_pointer_focus);
+    const struct wlr_seat_pointer_focus_change_event *event = data;
+    if (server->pointer_constraint && event->new_surface != server->pointer_constraint->surface) {
+        clear_pointer_constraint(server);
+    }
+}
+
+static void constraint_keyboard_focus_changed(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, constraint_keyboard_focus);
+    const struct wlr_seat_keyboard_focus_change_event *event = data;
+    if (server->pointer_constraint && (!event->new_surface ||
+            wlr_surface_get_root_surface(event->new_surface) !=
+                wlr_surface_get_root_surface(server->pointer_constraint->surface))) {
+        clear_pointer_constraint(server);
+    }
+}
+
+static void pointer_constraint_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, pointer_constraint_destroy);
+    server->pointer_constraint = NULL;
+    wl_list_remove(&server->pointer_constraint_surface_commit.link);
+    wl_list_remove(&listener->link);
+}
+
+static void pointer_constraint_surface_commit_changed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, pointer_constraint_surface_commit);
+    struct wlr_surface *surface = NULL;
+    double sx = 0, sy = 0;
+    pointer_target(server, &surface, &sx, &sy);
+    if (!surface || surface != server->pointer_constraint->surface ||
+            !pixman_region32_contains_point(&server->pointer_constraint->region,
+                layout_coordinate(sx), layout_coordinate(sy), NULL)) {
+        clear_pointer_constraint(server);
+    }
+}
+
+static void update_pointer_constraint(struct server *server, struct wlr_surface *surface,
+        double sx, double sy) {
+    if (!server->pointer_constraints) return;
+    struct wlr_surface *keyboard = server->seat->keyboard_state.focused_surface;
+    if (server->locked || server->grabbed_window || wlr_seat_pointer_has_grab(server->seat) ||
+            !surface || !keyboard ||
+            wlr_surface_get_root_surface(surface) != wlr_surface_get_root_surface(keyboard) ||
+            surface != server->seat->pointer_state.focused_surface) {
+        clear_pointer_constraint(server);
+        return;
+    }
+    if (server->pointer_constraint && server->pointer_constraint->surface != surface) {
+        clear_pointer_constraint(server);
+    }
+    struct wlr_pointer_constraint_v1 *constraint =
+        wlr_pointer_constraints_v1_constraint_for_surface(server->pointer_constraints, surface, server->seat);
+    if (constraint && !pixman_region32_contains_point(&constraint->region,
+            layout_coordinate(sx), layout_coordinate(sy), NULL)) {
+        clear_pointer_constraint(server);
+        return;
+    }
+    if (constraint && !server->pointer_constraint) {
+        server->pointer_constraint = constraint;
+        listen_wayland(&constraint->events.destroy, &server->pointer_constraint_destroy,
+            pointer_constraint_destroyed);
+        listen_wayland(&surface->events.commit, &server->pointer_constraint_surface_commit,
+            pointer_constraint_surface_commit_changed);
+        wlr_pointer_constraint_v1_send_activated(constraint);
+    }
+}
+
+static void new_pointer_constraint(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, new_pointer_constraint);
+    struct wlr_surface *surface = NULL;
+    double sx = 0, sy = 0;
+    pointer_target(server, &surface, &sx, &sy);
+    update_pointer_constraint(server, surface, sx, sy);
+}
+
 static void pointer_motion(struct server *server, uint32_t time) {
     if (server->drag_icon) {
         wlr_scene_node_set_position(&server->drag_icon->node,
@@ -3959,18 +4207,49 @@ static void pointer_motion(struct server *server, uint32_t time) {
     pointer_target(server, &surface, &sx, &sy);
     if (!surface) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
+        clear_pointer_constraint(server);
         wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
         return;
     }
     wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
-    wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
+    update_pointer_constraint(server, surface, sx, sy);
+    if (!server->pointer_constraint ||
+            server->pointer_constraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+        wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
+    }
 }
 
 static void cursor_motion(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, motion);
     note_input_activity(server);
     struct wlr_pointer_motion_event *event = data;
-    wlr_cursor_move(server->cursor, &event->pointer->base, event->delta_x, event->delta_y);
+    struct wlr_surface *surface = NULL;
+    double sx = 0, sy = 0;
+    const bool constrained = server->pointer_constraints &&
+        !wl_list_empty(&server->pointer_constraints->constraints);
+    if (constrained || (server->relative_pointer &&
+            !wl_list_empty(&server->relative_pointer->relative_pointers))) {
+        pointer_target(server, &surface, &sx, &sy);
+        update_pointer_constraint(server, surface, sx, sy);
+    }
+    if (server->relative_pointer && !server->locked && !server->grabbed_window &&
+            !wlr_seat_pointer_has_grab(server->seat)) {
+        // A window or output can move between input events while seat focus is unchanged.
+        if (surface && surface == server->seat->pointer_state.focused_surface) {
+            wlr_relative_pointer_manager_v1_send_relative_motion(server->relative_pointer,
+                server->seat, (uint64_t)event->time_msec * 1000, event->delta_x, event->delta_y,
+                event->unaccel_dx, event->unaccel_dy);
+        }
+    }
+    double dx = event->delta_x, dy = event->delta_y;
+    if (server->pointer_constraint) {
+        if (server->pointer_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) return;
+        double x, y;
+        if (!wlr_region_confine(&server->pointer_constraint->region, sx, sy, sx + dx, sy + dy, &x, &y)) return;
+        dx = x - sx;
+        dy = y - sy;
+    }
+    wlr_cursor_move(server->cursor, &event->pointer->base, dx, dy);
     pointer_motion(server, event->time_msec);
 }
 
@@ -3978,6 +4257,23 @@ static void cursor_absolute_motion(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, absolute_motion);
     note_input_activity(server);
     struct wlr_pointer_motion_absolute_event *event = data;
+    if (server->pointer_constraint) {
+        struct wlr_surface *surface = NULL;
+        double sx = 0, sy = 0;
+        pointer_target(server, &surface, &sx, &sy);
+        update_pointer_constraint(server, surface, sx, sy);
+        if (server->pointer_constraint) {
+            if (server->pointer_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) return;
+            double lx, ly, x, y;
+            wlr_cursor_absolute_to_layout_coords(server->cursor, &event->pointer->base, event->x, event->y, &lx, &ly);
+            if (wlr_region_confine(&server->pointer_constraint->region, sx, sy,
+                    sx + lx - server->cursor->x, sy + ly - server->cursor->y, &x, &y)) {
+                wlr_cursor_move(server->cursor, &event->pointer->base, x - sx, y - sy);
+                pointer_motion(server, event->time_msec);
+            }
+            return;
+        }
+    }
     wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
     pointer_motion(server, event->time_msec);
 }
@@ -4182,6 +4478,17 @@ static void bind_shell_lock(struct wl_client *client, void *data, uint32_t versi
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
     bool capture_global = window_capture_controls_global(server->capture, global);
+    bool portal_global = (server->portal_output_source && global == server->portal_output_source->global)
+        || (server->portal_copy && global == server->portal_copy->global)
+        || global == server->portal_indicator_manager;
+    if (server->portal_client && client == server->portal_client) {
+        const struct wl_interface *interface = wl_global_get_interface(global);
+        return !server->locked && (portal_global || global == server->output_manager->global
+            || interface == &wl_output_interface || interface == &wl_shm_interface);
+    }
+    if (portal_global) {
+        return false;
+    }
     if (window_capture_is_client(server->capture, client)) {
         return capture_global || wl_global_get_interface(global) == &wl_shm_interface;
     }
@@ -4215,7 +4522,7 @@ static void lock_client_destroyed(struct wl_listener *listener, void *data) {
     wl_list_remove(&server->lock_client_destroy.link);
 }
 
-static bool attach_lock_client(struct server *server, int fd) {
+static struct wl_client *attach_private_client(struct wl_display *display, int fd, const char *option) {
     struct sockaddr_storage peer;
     socklen_t peer_size = sizeof(peer);
     int type;
@@ -4223,18 +4530,153 @@ static bool attach_lock_client(struct server *server, int fd) {
     if (getpeername(fd, (struct sockaddr *)&peer, &peer_size) < 0 || peer.ss_family != AF_UNIX
             || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) < 0 || type != SOCK_STREAM
             || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
-        wlr_log(WLR_ERROR, "--lock-fd needs a connected Unix stream socket");
+        wlr_log(WLR_ERROR, "%s needs a connected Unix stream socket", option);
         close(fd);
-        return false;
+        return NULL;
     }
-    server->lock_client = wl_client_create(server->display, fd);
-    if (!server->lock_client) {
+    struct wl_client *client = wl_client_create(display, fd);
+    if (!client) {
         close(fd);
+    }
+    return client;
+}
+
+static bool attach_lock_client(struct server *server, int fd) {
+    server->lock_client = attach_private_client(server->display, fd, "--lock-fd");
+    if (!server->lock_client) {
         return false;
     }
     server->lock_client_destroy.notify = lock_client_destroyed;
     wl_client_add_destroy_listener(server->lock_client, &server->lock_client_destroy);
     return true;
+}
+
+static void stop_portal_group(struct server *server) {
+    if (server->portal_pid && kill(-server->portal_pid, SIGKILL) < 0 && errno != ESRCH) {
+        wlr_log(WLR_ERROR, "Could not stop the portal process group: %s", strerror(errno));
+    }
+}
+
+static void stop_portal(struct server *server) {
+    if (server->portal_client) {
+        wl_client_destroy(server->portal_client);
+    } else {
+        stop_portal_group(server);
+    }
+}
+
+static void portal_client_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, portal_client_destroy);
+    server->portal_client = NULL;
+    wl_list_remove(&server->portal_client_destroy.link);
+    stop_portal_group(server);
+}
+
+static void destroy_portal_indicator_object(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void release_portal_indicator(struct wl_resource *resource) {
+    struct output *output = wl_resource_get_user_data(resource);
+    if (--output->portal_capture_count == 0) {
+        wlr_scene_node_destroy(&output->portal_indicator->node);
+        output->portal_indicator = NULL;
+    }
+}
+
+static const struct mytop_portal_capture_lease_v1_interface portal_lease_impl = {
+    .destroy = destroy_portal_indicator_object,
+};
+
+static void begin_portal_indicator(struct wl_client *client, struct wl_resource *resource,
+        uint32_t id, struct wl_resource *output_resource) {
+    struct server *server = wl_resource_get_user_data(resource);
+    struct output *output = output_for(server, wlr_output_from_resource(output_resource));
+    if (server->locked || client != server->portal_client || !output) {
+        goto denied;
+    }
+    struct wl_resource *lease = wl_resource_create(client, &mytop_portal_capture_lease_v1_interface, 1, id);
+    if (!lease) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    if (!show_portal_indicator(output)) {
+        wl_resource_destroy(lease);
+        goto denied;
+    }
+    output->portal_capture_count++;
+    wl_resource_set_implementation(lease, &portal_lease_impl, output, release_portal_indicator);
+    return;
+
+denied:
+    wl_resource_post_error(resource, MYTOP_PORTAL_CAPTURE_INDICATOR_V1_ERROR_INDICATOR_UNAVAILABLE,
+        "Cannot show the capture indicator on this output");
+}
+
+static const struct mytop_portal_capture_indicator_v1_interface portal_indicator_impl = {
+    .destroy = destroy_portal_indicator_object,
+    .begin = begin_portal_indicator,
+};
+
+static void bind_portal_indicator(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct server *server = data;
+    if (client != server->portal_client || server->locked) {
+        wl_client_post_implementation_error(client, "The capture indicator is only for the private portal");
+        return;
+    }
+    struct wl_resource *resource = wl_resource_create(client, &mytop_portal_capture_indicator_v1_interface, version, id);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &portal_indicator_impl, server, NULL);
+}
+
+static bool install_portal_capture(struct server *server) {
+    server->portal_output_source = wlr_ext_output_image_capture_source_manager_v1_create(server->display, 1);
+    server->portal_copy = wlr_ext_image_copy_capture_manager_v1_create(server->display, 1);
+    server->portal_indicator_manager = wl_global_create(server->display,
+        &mytop_portal_capture_indicator_v1_interface, 1, server, bind_portal_indicator);
+    return server->portal_output_source && server->portal_copy && server->portal_indicator_manager;
+}
+
+static void start_portal(struct server *server) {
+    if (!server->portal_launcher || !server->portal_copy || server->locked || server->portal_pid) {
+        return;
+    }
+    struct child_process *child = calloc(1, sizeof(*child));
+    if (!child) {
+        wlr_log(WLR_ERROR, "Could not track the portal capture launcher");
+        return;
+    }
+    int connection[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
+        wlr_log(WLR_ERROR, "Could not open the private portal capture socket: %s", strerror(errno));
+        free(child);
+        return;
+    }
+    server->portal_client = attach_private_client(server->display, connection[0], "--portal-capture-launcher");
+    if (!server->portal_client) {
+        close(connection[1]);
+        free(child);
+        return;
+    }
+    server->portal_client_destroy.notify = portal_client_destroyed;
+    wl_client_add_destroy_listener(server->portal_client, &server->portal_client_destroy);
+    char *command[] = {(char *)server->portal_launcher, (char *)server->portal_backend, NULL};
+    int result = spawn_session_client(&child->pid, command, server->display_socket, NULL,
+        connection[0], connection[1], true);
+    close(connection[1]);
+    if (result) {
+        stop_portal(server);
+        free(child);
+        wlr_log(WLR_ERROR, "Could not start the portal capture launcher: %s", strerror(result));
+        return;
+    }
+    server->portal_pid = child->pid;
+    wl_list_insert(&server->children, &child->link);
 }
 
 static bool install_session_lock(struct server *server, int fd) {
@@ -4268,21 +4710,21 @@ static bool attach_panel_client(struct server *server, int fd) {
     return true;
 }
 
-static void finish_desktop_session(pid_t pid) {
+static void finish_session_child(pid_t pid, const char *name) {
     if (pid <= 0) return;
-    // Give the desktop shell time to disconnect from the shared user bus.
-    // Bound the wait so a stuck shell cannot hold up the next login.
+    // Give the child time to release its session registrations.
+    // Bound the wait so a stuck process cannot hold up the next login.
     const struct timespec interval = { .tv_nsec = 25 * 1000 * 1000L };
     for (unsigned attempt = 0; attempt < 50; ++attempt) {
         pid_t result = waitpid(pid, NULL, WNOHANG);
         if (result == pid || (result < 0 && errno != EINTR)) return;
         if (attempt == 39) {
-            wlr_log(WLR_INFO, "Desktop session did not exit after SIGTERM, stopping it");
+            wlr_log(WLR_INFO, "%s did not exit after SIGTERM, stopping it", name);
             kill(pid, SIGKILL);
         }
         nanosleep(&interval, NULL);
     }
-    wlr_log(WLR_ERROR, "Desktop session did not finish before logout");
+    wlr_log(WLR_ERROR, "%s did not finish before logout", name);
 }
 
 static int stop(int signal, void *data) {
@@ -4394,10 +4836,16 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->panel_requires_config = true;
         } else if (strcmp(name, "--shell-panel") == 0 && !server->panel) {
             server->panel = value;
+        } else if (strcmp(name, "--polkit-agent") == 0 && !server->polkit_agent && value[0] == '/') {
+            server->polkit_agent = value;
         } else if (strcmp(name, "--notifications") == 0 && !server->notifications) {
             server->notifications = value;
         } else if (strcmp(name, "--capture-client") == 0 && !server->capture_command) {
             server->capture_command = value;
+        } else if (strcmp(name, "--portal-capture-launcher") == 0 && !server->portal_launcher) {
+            server->portal_launcher = value;
+        } else if (strcmp(name, "--portal-capture-backend") == 0 && !server->portal_backend) {
+            server->portal_backend = value;
         } else if (strcmp(name, "--desktop-session") == 0 && !server->desktop_session) {
             server->desktop_session = value;
         } else if (strcmp(name, "--private-desktop-session") == 0 && !server->desktop_session) {
@@ -4423,6 +4871,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
         }
     }
     return (*lock_fd < 0 || !server->locker)
+        && (!!server->portal_launcher == !!server->portal_backend)
+        && (!server->portal_launcher || *lock_fd >= 0 || server->locker)
         && (!server->idle_lock_delay_ms || server->locker)
         && (!server->private_desktop_session || !server->panel)
         && (!server->exit_shortcut || !server->session_menu)
@@ -4437,9 +4887,10 @@ int main(int argc, char *argv[]) {
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
-            "[--notifications PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
+            "[--notifications PATH] [--polkit-agent PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
-            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]"
+            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH] "
+            "[--portal-capture-launcher PATH --portal-capture-backend PATH]"
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
             " [--direct-logind on]"
 #endif
@@ -4506,6 +4957,7 @@ int main(int argc, char *argv[]) {
             || !server.idle_notifier || !server.idle_inhibit) {
         goto cleanup;
     }
+    server.relative_pointer = wlr_relative_pointer_manager_v1_create(server.display);
     wlr_cursor_attach_output_layout(server.cursor, server.layout);
     wlr_cursor_set_xcursor(server.cursor, server.cursor_theme, "default");
     struct wlr_xdg_shell *xdg = wlr_xdg_shell_create(server.display, 6);
@@ -4523,7 +4975,7 @@ int main(int argc, char *argv[]) {
             || !wlr_fractional_scale_manager_v1_create(server.display, 1)
             || !wlr_data_device_manager_create(server.display)
             || !wlr_primary_selection_v1_device_manager_create(server.display)
-            || !wlr_xdg_output_manager_v1_create(server.display, server.layout)) {
+            || !(server.output_manager = wlr_xdg_output_manager_v1_create(server.display, server.layout))) {
         goto cleanup;
     }
     server.output_config = output_config_load();
@@ -4533,6 +4985,10 @@ int main(int argc, char *argv[]) {
         goto cleanup;
     }
     if ((lock_fd >= 0 || server.locker) && !install_session_lock(&server, lock_fd)) {
+        goto cleanup;
+    }
+    if (server.portal_launcher && !install_portal_capture(&server)) {
+        wlr_log(WLR_ERROR, "Could not initialize the private portal capture connection");
         goto cleanup;
     }
     if (server.panel || server.private_desktop_session) {
@@ -4577,7 +5033,8 @@ int main(int argc, char *argv[]) {
         }
     }
 #endif
-    if (server.lock_manager || server.workspaces || server.taskbar || server.capture || server.x11_display) {
+    if (server.lock_manager || server.workspaces || server.taskbar || server.capture
+            || server.portal_copy || server.x11_display) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
 
@@ -4592,6 +5049,15 @@ int main(int argc, char *argv[]) {
     listen_wayland(&xdg->events.new_popup, &server.new_popup, new_popup);
     listen_wayland(&layer_shell->events.new_surface, &server.new_layer, new_layer);
     listen_wayland(&server.layout->events.change, &server.layout_change, layout_changed);
+    server.pointer_constraints = wlr_pointer_constraints_v1_create(server.display);
+    if (server.pointer_constraints) {
+        listen_wayland(&server.pointer_constraints->events.new_constraint,
+            &server.new_pointer_constraint, new_pointer_constraint);
+        listen_wayland(&server.seat->pointer_state.events.focus_change,
+            &server.constraint_pointer_focus, constraint_pointer_focus_changed);
+        listen_wayland(&server.seat->keyboard_state.events.focus_change,
+            &server.constraint_keyboard_focus, constraint_keyboard_focus_changed);
+    }
     listen_wayland(&server.cursor->events.motion, &server.motion, cursor_motion);
     listen_wayland(&server.cursor->events.motion_absolute, &server.absolute_motion, cursor_absolute_motion);
     listen_wayland(&server.cursor->events.button, &server.button, cursor_button);
@@ -4613,6 +5079,15 @@ int main(int argc, char *argv[]) {
     if (!server.display_socket || !wlr_backend_start(backend)) {
         goto cleanup;
     }
+    if (!wl_list_empty(&server.outputs)) {
+        wlr_log(WLR_INFO, "Display layout after backend startup:");
+        struct output *output;
+        wl_list_for_each(output, &server.outputs, link) {
+            if (output->handle->enabled) {
+                log_output_configuration(&server, output->handle);
+            }
+        }
+    }
     if (direct_session) {
         sleep = server.locker ? sleep_logind_create(loop, direct_session, &server) : NULL;
         if (!sleep) {
@@ -4631,6 +5106,8 @@ int main(int argc, char *argv[]) {
         printf("DISPLAY=%s\n", server.x11_display);
     }
     fflush(stdout);
+    // Begin the private Wayland handshake while desktop activation is pending.
+    start_portal(&server);
     if (server.activation_environment) {
         server.activation_timer = wl_event_loop_add_timer(loop, finish_activation, &server);
         if (server.activation_timer) {
@@ -4670,6 +5147,9 @@ cleanup:
     if (server.panel_pid) {
         kill(server.panel_pid, SIGTERM);
     }
+    if (server.polkit_agent_pid) {
+        kill(server.polkit_agent_pid, SIGTERM);
+    }
     if (server.notifications_pid) {
         kill(server.notifications_pid, SIGTERM);
     }
@@ -4680,6 +5160,7 @@ cleanup:
         kill(server.session_menu_pid, SIGTERM);
     }
     cancel_touches(&server);
+    stop_portal(&server);
     stop_capture(&server);
     if (server.capture_stop_timer) {
         wl_event_source_remove(server.capture_stop_timer);
@@ -4693,8 +5174,15 @@ cleanup:
         server.xwayland = NULL;
     }
 #endif
+    clear_pointer_constraint(&server);
+    if (server.pointer_constraints) {
+        wl_list_remove(&server.new_pointer_constraint.link);
+        wl_list_remove(&server.constraint_pointer_focus.link);
+        wl_list_remove(&server.constraint_keyboard_focus.link);
+    }
     wl_display_destroy_clients(server.display);
-    finish_desktop_session(server.desktop_session_pid);
+    finish_session_child(server.desktop_session_pid, "Desktop shell");
+    finish_session_child(server.polkit_agent_pid, "Desktop authentication agent");
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server.children, link) {
         wl_list_remove(&child->link);
@@ -4704,6 +5192,9 @@ cleanup:
         wl_list_remove(&server.new_lock.link);
     }
     wl_display_set_global_filter(server.display, NULL, NULL);
+    if (server.portal_indicator_manager) {
+        wl_global_destroy(server.portal_indicator_manager);
+    }
     window_capture_destroy(server.capture);
     workspace_server_destroy(server.workspaces);
     if (listening) {

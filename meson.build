@@ -24,15 +24,28 @@ cursor_shape_header = custom_target(
   command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
 )
 
-protocol_headers = [xdg_shell_header, cursor_shape_header]
+pointer_constraints_header = custom_target(
+  'pointer-constraints-header',
+  input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
+  output: 'pointer-constraints-unstable-v1-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+
+protocol_headers = [xdg_shell_header, cursor_shape_header, pointer_constraints_header]
 if not cc.has_header('wlr-layer-shell-unstable-v1-protocol.h', dependencies: [wlroots, wayland_server])
   wlroots_source_dir = get_option('wlroots_source_dir')
-  if wlroots_source_dir == ''
-    error('Set -Dwlroots_source_dir to the matching wlroots checkout to generate the layer-shell header')
+  if wlroots_source_dir != ''
+    layer_shell_xml = wlroots_source_dir / 'protocol/wlr-layer-shell-unstable-v1.xml'
+  else
+    wlr_protocols = dependency('wlr-protocols', required: false)
+    if not wlr_protocols.found()
+      error('Install wlr-protocols or set -Dwlroots_source_dir to the matching wlroots checkout')
+    endif
+    layer_shell_xml = wlr_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/wlr-layer-shell-unstable-v1.xml'
   endif
   protocol_headers += [custom_target(
     'layer-shell-header',
-    input: wlroots_source_dir / 'protocol/wlr-layer-shell-unstable-v1.xml',
+    input: layer_shell_xml,
     output: 'wlr-layer-shell-unstable-v1-protocol.h',
     command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
   )]
@@ -78,6 +91,19 @@ foreign_toplevel_code = custom_target(
   output: 'ext-foreign-toplevel-list-v1-protocol.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
+portal_indicator_xml = 'mytop-portal-capture-indicator-v1.xml'
+portal_indicator_header = custom_target(
+  'portal-indicator-header',
+  input: portal_indicator_xml,
+  output: 'mytop-portal-capture-indicator-v1-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+portal_indicator_code = custom_target(
+  'portal-indicator-code',
+  input: portal_indicator_xml,
+  output: 'mytop-portal-capture-indicator-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
 
 output_order_xml = files('protocols/kde-output-order-v1.xml')
 output_order_header = custom_target(
@@ -112,7 +138,7 @@ executable(
    'window_capture.c', 'output_config.c', 'output_order.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
-   shell_lock_header, shell_lock_code] + protocol_headers,
+   portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, systemd],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : []),
   install: true,

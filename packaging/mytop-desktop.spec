@@ -57,9 +57,13 @@ on the native Mytop compositor.
 %package -n mytop-plasma-session
 Summary:        Native Mytop Plasma preview session
 Requires:       mytop-session-common = %{version}-%{release}
+Requires:       plasma-pa
 Requires:       plasma-workspace
+Requires:       /usr/bin/wpctl
+Requires:       /usr/libexec/kf6/polkit-kde-authentication-agent-1
+Requires:       xdg-desktop-portal-gtk
 Recommends:     fuzzel
-Recommends:     xdg-desktop-portal-gtk
+Recommends:     plasma-nm
 Recommends:     xorg-x11-server-Xwayland
 
 %description -n mytop-plasma-session
@@ -78,6 +82,29 @@ Desktop launcher for discovering, enrolling, inspecting, starting,
 and stopping workloads in the Mytop user service. Supports rootless
 Podman containers and libvirt QEMU session virtual machines.
 
+%if 0%{?with_obs_capture_draft}
+%package -n mytop-obs-capture-draft
+Summary:        Local opt-in launch files for the Mytop ScreenCast draft
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+Requires:       mytop-screencast-backend%{?_isa}
+Requires:       /usr/bin/dbus-run-session
+Requires:       /usr/bin/dbus-update-activation-environment
+Requires:       /usr/bin/gdbus
+Requires:       /usr/bin/pipewire
+Requires:       /usr/bin/slurp
+Requires:       /usr/bin/swaylock
+Requires:       /usr/bin/timeout
+Requires:       /usr/bin/wireplumber
+Requires:       /usr/libexec/xdg-desktop-portal
+Requires:       /usr/libexec/xdg-permission-store
+Requires:       xdg-desktop-portal-gtk
+
+%description -n mytop-obs-capture-draft
+Opt-in monitor capture launchers and portal profiles for nested OBS and
+direct Mytop Env previews. The compositor supervises the dedicated
+Mytop ScreenCast backend.
+%endif
+
 %prep
 %setup -q -n compositor
 tar -xf %{SOURCE1}
@@ -91,6 +118,23 @@ cp %{SOURCE2} wlroots/protocol/
 %install
 %meson_install
 %make_install -C desktop/desktop-linux PREFIX=%{_prefix}
+%if 0%{?with_plasma_preview}
+# Plasma Login Manager passes Exec to a shell wrapper that splits it on spaces.
+# The Fedora bindir has no spaces, so it needs no Desktop Entry quoting.
+sed -i 's|^Exec="\([^"]*\)" |Exec=\1 |' \
+    %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop
+%endif
+%if 0%{?with_obs_capture_draft}
+install -D -m 755 packaging/portal-capture-draft/start-wlr-portal %{buildroot}%{_datadir}/mytop-obs-capture-draft/start-wlr-portal
+install -D -m 644 packaging/portal-capture-draft/wlr-portal.conf %{buildroot}%{_datadir}/mytop-obs-capture-draft/wlr-portal.conf
+install -m 755 packaging/portal-capture-draft/start-obs-preview %{buildroot}%{_datadir}/mytop-obs-capture-draft/start-obs-preview
+install -m 644 packaging/portal-capture-draft/{pipewire-preview.conf,portals.conf,mytop.portal} \
+    %{buildroot}%{_datadir}/mytop-obs-capture-draft/
+install -D -m 644 packaging/portal-capture-draft/mytop.portal \
+    %{buildroot}%{_datadir}/xdg-desktop-portal/portals/mytop.portal
+install -m 644 packaging/portal-capture-draft/mytop-plasma-screencast-portals.conf \
+    %{buildroot}%{_datadir}/xdg-desktop-portal/
+%endif
 %if ! 0%{?with_plasma_preview}
 rm -f %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop \
    %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf \
@@ -133,3 +177,11 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
 %license desktop/LICENSE
 %{_bindir}/mytop-containers
 %{_datadir}/applications/mytop-containers.desktop
+
+%if 0%{?with_obs_capture_draft}
+%files -n mytop-obs-capture-draft
+%license LICENSE
+%{_datadir}/mytop-obs-capture-draft/
+%{_datadir}/xdg-desktop-portal/portals/mytop.portal
+%{_datadir}/xdg-desktop-portal/mytop-plasma-screencast-portals.conf
+%endif

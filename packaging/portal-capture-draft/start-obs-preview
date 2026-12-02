@@ -1,0 +1,186 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+assets=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ ${1:-} != --inside ]]; then
+    [[ $# -ge 3 ]] || fail 'Pass the compositor, strict wlr portal, and OBS paths. Optionally append -- and an app command.'
+    for executable in "${@:1:3}"; do
+        [[ $executable = /* && -f $executable && -x $executable ]] || fail "Not an executable absolute path: $executable"
+    done
+    if (( $# > 3 )); then
+        [[ ${4:-} = -- && ${5:-} = /* && -f $5 && -x $5 ]] ||
+            fail 'After the three required paths, provide -- followed by an absolute executable app path and its arguments.'
+    fi
+    [[ -z ${WAYLAND_SOCKET:-} && -n ${WAYLAND_DISPLAY:-} ]] || fail 'Start the preview from an ordinary Wayland session.'
+    parent_display=$WAYLAND_DISPLAY
+    if [[ $parent_display != /* ]]; then
+        [[ -n ${XDG_RUNTIME_DIR:-} ]] || fail 'The parent Wayland runtime directory is unavailable.'
+        parent_display=$XDG_RUNTIME_DIR/$parent_display
+    fi
+    [[ -S $parent_display ]] || fail 'The parent Wayland display socket is unavailable.'
+    pulse_socket=
+    case ${MYTOP_OBS_PREVIEW_AUDIO:-0} in
+        0) ;;
+        1)
+            [[ ${XDG_RUNTIME_DIR:-} = /* && -O $XDG_RUNTIME_DIR ]] ||
+                fail 'A local desktop runtime directory is required for OBS audio.'
+            pulse_socket=$XDG_RUNTIME_DIR/pulse/native
+            [[ -S $pulse_socket && -O $pulse_socket ]] ||
+                fail 'The local PipeWire PulseAudio socket is unavailable.'
+            ;;
+        *) fail 'Set MYTOP_OBS_PREVIEW_AUDIO to 0 or 1.' ;;
+    esac
+    for tool in /usr/bin/dbus-run-session /usr/bin/gdbus /usr/bin/pipewire /usr/bin/wireplumber \
+            /usr/bin/swaylock /usr/bin/slurp /usr/bin/timeout /usr/libexec/xdg-permission-store \
+            /usr/libexec/xdg-desktop-portal; do
+        [[ -x $tool ]] || fail "Missing preview dependency: $tool"
+    done
+    umask 077
+    work=$(mktemp -d /tmp/mytop-obs-preview.XXXXXXXX)
+    trap 'rm -rf -- "$work"' EXIT
+    cat > "$work/bus.conf" <<EOF
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=$work/bus</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="false"/>
+    <allow receive_sender="*" eavesdrop="false"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+    /usr/bin/dbus-run-session --config-file="$work/bus.conf" -- \
+        /usr/bin/timeout --foreground --kill-after=5s 30m \
+        /usr/bin/bash "$assets/start-obs-preview" --inside "$work" "$parent_display" "$pulse_socket" "$@"
+    exit
+fi
+
+[[ $# -ge 7 ]] || fail 'The preview must create its own private bus.'
+work=$2
+parent_display=$3
+pulse_socket=$4
+compositor=$5
+backend=$6
+obs=$7
+shift 7
+if (( $# )); then
+    [[ $1 = -- && ${2:-} = /* && -f $2 && -x $2 ]] ||
+        fail 'The preview app must be an absolute executable path.'
+    shift
+fi
+[[ $work =~ ^/tmp/mytop-obs-preview\.[A-Za-z0-9]+$ && -O $work && -S $work/bus ]] \
+    || fail 'The preview did not create its private bus.'
+bus_address=${DBUS_SESSION_BUS_ADDRESS:-}
+bus_prefix="unix:path=$work/bus"
+bus_guid=${bus_address#"$bus_prefix,guid="}
+[[ $bus_address = "$bus_prefix" || ( $bus_address = "$bus_prefix,guid="* && $bus_guid =~ ^[0-9a-fA-F]{32}$ ) ]] \
+    || fail 'The preview did not receive its private bus.'
+[[ -S $parent_display ]] || fail 'The parent Wayland display closed.'
+
+cleanup() {
+    local group
+    for group in $(jobs -p); do
+        kill -TERM -- "-$group" 2>/dev/null || :
+    done
+    sleep 0.5
+    for group in $(jobs -p); do
+        kill -KILL -- "-$group" 2>/dev/null || :
+    done
+    wait || :
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+set -m
+
+export XDG_RUNTIME_DIR="$work/runtime"
+export XDG_CONFIG_HOME="$work/config" XDG_CONFIG_DIRS="$work/config"
+export XDG_DATA_HOME="$work/data" XDG_STATE_HOME="$work/state" XDG_CACHE_HOME="$work/cache"
+export XDG_CURRENT_DESKTOP=Mytop-OBS-Preview XDG_SESSION_DESKTOP=Mytop-OBS-Preview XDG_SESSION_TYPE=wayland
+export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR" PIPEWIRE_CORE=pipewire-mytop-obs PIPEWIRE_REMOTE=pipewire-mytop-obs
+export WIREPLUMBER_CONFIG_DIR=/usr/share/wireplumber WIREPLUMBER_STATE_DIR="$XDG_STATE_HOME/wireplumber"
+export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/no-pulse"
+unset WAYLAND_SOCKET DISPLAY SWAYSOCK PIPEWIRE_CONFIG_DIR PIPEWIRE_CONFIG_PREFIX PIPEWIRE_CONFIG_NAME \
+    PIPEWIRE_NO_CONFIG PIPEWIRE_DAEMON DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+
+check_preview_services() {
+    local pid
+    for pid in "${required_jobs[@]}"; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            fail "A required OBS preview process exited during startup (PID $pid)."
+        fi
+    done
+}
+
+wait_for() {
+    local description=$1
+    shift
+    local tries
+    for ((tries = 0; tries < 30; tries++)); do
+        check_preview_services
+        if "$@"; then return; fi
+        sleep 0.2
+    done
+    fail "Could not start $description in the preview."
+}
+
+has_owner() {
+    /usr/bin/gdbus call --session --timeout 1 --dest org.freedesktop.DBus \
+        --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.NameHasOwner "$1" 2>/dev/null | grep -Fxq '(true,)'
+}
+
+nested_ready() {
+    nested=$(sed -n '/^WAYLAND_DISPLAY=/{s/^WAYLAND_DISPLAY=//;p;q;}' "$work/compositor.out")
+    [[ $nested =~ ^wayland-[0-9]+$ && -S $XDG_RUNTIME_DIR/$nested ]]
+}
+
+screencast_ready() {
+    /usr/bin/gdbus call --session --timeout 1 --dest org.freedesktop.portal.Desktop \
+        --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get \
+        org.freedesktop.portal.ScreenCast AvailableSourceTypes 2>/dev/null | grep -Fxq '(<uint32 1>,)'
+}
+
+/usr/bin/pipewire -c "$assets/pipewire-preview.conf" &
+required_jobs=("$!")
+wait_for 'private PipeWire' test -S "$PIPEWIRE_RUNTIME_DIR/$PIPEWIRE_CORE"
+/usr/bin/wireplumber --profile=policy &
+required_jobs+=("$!")
+/usr/libexec/xdg-permission-store &
+required_jobs+=("$!")
+wait_for 'private permission store' has_owner org.freedesktop.impl.portal.PermissionStore
+
+WAYLAND_DISPLAY="$parent_display" WLR_BACKENDS=wayland WLR_WL_OUTPUTS=1 \
+    "$compositor" --locker /usr/bin/swaylock \
+    --portal-capture-launcher "$assets/start-wlr-portal" --portal-capture-backend "$backend" \
+    > "$work/compositor.out" &
+required_jobs+=("$!")
+wait_for 'nested Wayland display' nested_ready
+export WAYLAND_DISPLAY="$nested"
+wait_for 'strict private capture backend' has_owner org.freedesktop.impl.portal.desktop.mytop
+
+XDG_DESKTOP_PORTAL_DIR="$assets" /usr/libexec/xdg-desktop-portal &
+required_jobs+=("$!")
+wait_for 'monitor ScreenCast portal' screencast_ready
+
+check_preview_services
+
+if [[ -n $pulse_socket ]]; then
+    [[ $pulse_socket = /*/pulse/native && -S $pulse_socket && -O $pulse_socket ]] ||
+        fail 'The local PipeWire PulseAudio socket closed before OBS started.'
+    PULSE_SERVER="unix:$pulse_socket" QT_QPA_PLATFORM=wayland "$obs" --multi --safe-mode &
+else
+    QT_QPA_PLATFORM=wayland "$obs" --multi --safe-mode &
+fi
+# Keep recording across the lifetime of apps opened in the preview.
+required_jobs+=("$!")
+if (( $# )); then
+    QT_QPA_PLATFORM=wayland "$@" &
+fi
+wait -n "${required_jobs[@]}"

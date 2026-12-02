@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="mytop_portal_capture_indicator_v1">
+  <interface name="mytop_portal_capture_indicator_v1" version="1">
+    <description summary="private monitor capture indicator">
+      This global is available only on the supervisor's private portal socket.
+      Begin a lease for the approved monitor before opening its capture session.
+      A display sync after begin confirms that the indicator was installed.
+    </description>
+    <enum name="error">
+      <entry name="indicator_unavailable" value="0" summary="cannot show the indicator for this monitor"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="begin">
+      <arg name="id" type="new_id" interface="mytop_portal_capture_lease_v1"/>
+      <arg name="output" type="object" interface="wl_output"/>
+    </request>
+  </interface>
+  <interface name="mytop_portal_capture_lease_v1" version="1">
+    <description summary="one monitor capture indication">
+      Destroy this lease after stopping its monitor capture. Disconnecting the
+      backend also releases its leases.
+    </description>
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>

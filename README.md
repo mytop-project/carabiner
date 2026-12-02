@@ -33,11 +33,12 @@ socket independently of the parent display.
 The build needs Meson, Ninja, a C compiler, pkg-config, and the Wayland server,
 Wayland protocols 1.39 or newer, wlroots 0.19, and xkbcommon development packages. It generates
 protocol server headers with `wayland-scanner`. When the wlroots package omits
-the layer-shell protocol header, point Meson at a matching wlroots source
-checkout for its XML.
+the layer-shell protocol header, Meson can read the XML from the installed
+`wlr-protocols` package or a matching wlroots checkout provided through
+`-Dwlroots_source_dir`.
 
 ```sh
-meson setup /tmp/mytop-compositor-build . -Dwlroots_source_dir=/path/to/wlroots
+meson setup /tmp/mytop-compositor-build .
 meson compile -C /tmp/mytop-compositor-build
 WLR_BACKENDS=wayland /tmp/mytop-compositor-build/mytop-compositor
 ```
@@ -113,7 +114,8 @@ primary.
 
 Put the connector name, such as `DP-2`, on the first line of
 `${XDG_CONFIG_HOME:-$HOME/.config}/mytop/primary-output`. Restart the
-Mytop session after editing the file. For a one-session override, set
+Mytop session after editing the file. Spaces, tabs and a trailing `#` comment
+are allowed around the connector. For a one-session override, set
 `MYTOP_NATIVE_PRIMARY_OUTPUT` in the session environment.
 
 The compositor publishes the desktop output order through
@@ -193,6 +195,75 @@ the window leaves all enabled displays, closes, the session locks, or the
 capture client disconnects. To share again, return to the window, focus it,
 and press **Super+Shift+S**.
 Unsupported frames close the grant before another capture is sent.
+
+### Portal output capture prerequisite
+
+A session supervisor can pass an absolute `--portal-capture-launcher PATH`
+and `--portal-capture-backend PATH` for a trusted ScreenCast backend. This
+requires a configured session locker. The compositor creates a socket
+pair and passes only the backend end as `WAYLAND_SOCKET`. Only that Wayland client can
+bind the output capture source and its image-copy manager. It can list
+outputs and allocate shared memory. It has no access to seats, clipboard,
+the locker, or Windowcast's one-window grant.
+
+Locking or disconnecting destroys the private connection and its capture
+resources, then terminates the backend process group, including a chooser
+that has not closed. After unlock, the compositor waits for the old
+backend to exit before giving a new backend a new socket. Old portal
+sessions cannot survive this handoff. An unexpected exit while unlocked
+does not trigger a restart loop.
+
+The inactive `packaging/portal-capture-draft/start-wlr-portal` launcher
+expects the supervisor to pass the capture descriptor as `WAYLAND_SOCKET`
+and the ordinary display name as `WAYLAND_DISPLAY`. The backend consumes
+the private descriptor while Slurp opens its chooser on the ordinary
+display. The launcher requires a backend with the draft
+`--require-chooser` mode against xdg-desktop-portal-wlr 0.9.0. It pins a
+configuration that times out or cancels without selecting an output.
+The strict backend rejects unreadable configuration and one-line choices
+that do not match a monitor. It ignores restore tokens, requires each new
+session to pass the chooser, and serves ScreenCast without Screenshot.
+The chooser also has a 60-second timeout, with a forced stop after two
+more seconds. After explicit approval and before opening a capture session,
+the strict backend requests a compositor indicator for the selected
+monitor. Its bright outline remains while at least one approved capture
+session for that monitor exists. The compositor refuses a capture if it
+cannot place the outline, and revokes the private portal connection if an
+active monitor disappears or can no longer display it. The outline is part
+of the composited monitor and will also appear in an OBS recording.
+
+Keep ScreenCast disabled until the outline on rotated and scaled outputs,
+chooser cancellation, PipeWire access, and lock and unlock have been
+verified with a request or stream in progress.
+
+GitHub Actions must produce the RPMs for this preview. The RPM spec includes
+the launcher in the optional `mytop-obs-capture-draft` package when the
+workflow passes `with_obs_capture_draft=1`. The Fedora Unstable workflow
+currently does not build that package or the matching strict portal backend.
+
+With those artifacts installed, run the launcher from an existing Wayland
+session with absolute paths to the compositor, strict portal backend, and
+native OBS.
+
+```sh
+/usr/share/mytop-obs-capture-draft/start-obs-preview \
+    /path/to/mytop-compositor /path/to/strict/xdg-desktop-portal-wlr /usr/bin/obs
+```
+
+The launcher opens one nested output and starts OBS against a temporary
+session bus, permission store, PipeWire server, and application profile.
+Its portal exports monitor selection only. To bring an app into the
+same nested display, append `-- /absolute/path/to/app` and any app arguments
+to the launch command. The app uses the temporary profile and private
+session bus. Closing OBS ends the preview. The optional app can exit while
+OBS keeps recording.
+Set `MYTOP_OBS_PREVIEW_AUDIO=1` on
+the launch command to let native OBS use the regular desktop's local
+PipeWire PulseAudio socket. This gives OBS access to desktop audio and
+microphones exposed by that server while screen capture continues
+through the private portal. Audio is disconnected by default. Runtime
+checks are still needed for sound sources, stream recovery after unlock,
+and the capture outline on rotated and scaled outputs.
 
 Any local client in this session can create a layer overlay and request
 exclusive keyboard focus. The seat clipboard is also session-wide. Use this

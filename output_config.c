@@ -241,6 +241,13 @@ const char *output_config_primary(char *storage, size_t capacity) {
     if (!valid) {
         return NULL;
     }
-    storage[strcspn(storage, "\r\n")] = '\0';
-    return *storage ? storage : NULL;
+    storage[strcspn(storage, "#\r\n")] = '\0';
+    char *name = storage + strspn(storage, " \t");
+    size_t length = strcspn(name, " \t");
+    if (name[length] && name[length + strspn(name + length, " \t")]) {
+        wlr_log(WLR_ERROR, "Ignoring Mytop primary-output: expected one connector name");
+        return NULL;
+    }
+    name[length] = '\0';
+    return length ? name : NULL;
 }
