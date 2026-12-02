@@ -192,15 +192,22 @@ Keep ScreenCast disabled until the outline on rotated and scaled outputs,
 chooser cancellation, PipeWire access, and lock and unlock have been
 verified with a request or stream in progress.
 
-The RPM spec can include the inactive launcher and chooser configuration
-as a separate `mytop-obs-capture-draft` package when a local builder sets
-`with_obs_capture_draft=1`. The strict portal backend and its registration
-are supplied separately. To evaluate it in an isolated session, supply
-the matching strict backend binary as `--portal-capture-backend` and the
-draft launcher as `--portal-capture-launcher`. An OBS runtime also needs
-the user PipeWire session and a session-specific ScreenCast portal routing
-to that supervised backend. Verify that the stock wlr backend cannot take
-over after a lock or crash before enabling that routing.
+A local RPM build with `with_obs_capture_draft=1` includes the preview
+launcher in the optional `mytop-obs-capture-draft` package. From an
+existing Wayland session, supply absolute paths to the draft compositor,
+the matching strict portal backend, and native OBS.
+
+```sh
+/usr/share/mytop-obs-capture-draft/start-obs-preview \
+    /path/to/mytop-compositor /path/to/strict/xdg-desktop-portal-wlr /usr/bin/obs
+```
+
+The launcher opens one nested output and starts OBS against a temporary
+session bus, permission store, PipeWire server, and application profile.
+Its portal exports monitor selection only. Closing OBS ends the preview
+and discards its temporary profile. The preview covers monitor video in
+native OBS. It requires runtime verification of portal startup, stream
+recovery after unlock, and the outline on rotated and scaled outputs.
 
 Any local client in this session can create a layer overlay and request
 exclusive keyboard focus. The seat clipboard is also session-wide. Use this

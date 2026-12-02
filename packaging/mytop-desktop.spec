@@ -80,11 +80,18 @@ Podman containers and libvirt QEMU session virtual machines.
 %package -n mytop-obs-capture-draft
 Summary:        Local opt-in launch files for the Mytop ScreenCast draft
 Requires:       %{name}%{?_isa} = %{version}-%{release}
+Requires:       /usr/bin/dbus-run-session
+Requires:       /usr/bin/gdbus
+Requires:       /usr/bin/pipewire
 Requires:       /usr/bin/slurp
+Requires:       /usr/bin/swaylock
 Requires:       /usr/bin/timeout
+Requires:       /usr/bin/wireplumber
+Requires:       /usr/libexec/xdg-desktop-portal
+Requires:       /usr/libexec/xdg-permission-store
 
 %description -n mytop-obs-capture-draft
-Draft launcher and monitor chooser configuration for a separately supplied
+Nested preview launcher and monitor chooser configuration for a separately supplied
 strict wlroots portal backend. Installing these files does not change the
 desktop portal configuration or start the backend.
 %endif
@@ -105,6 +112,9 @@ cp %{SOURCE2} wlroots/protocol/
 %if 0%{?with_obs_capture_draft}
 install -D -m 755 packaging/portal-capture-draft/start-wlr-portal %{buildroot}%{_datadir}/mytop-obs-capture-draft/start-wlr-portal
 install -D -m 644 packaging/portal-capture-draft/wlr-portal.conf %{buildroot}%{_datadir}/mytop-obs-capture-draft/wlr-portal.conf
+install -m 755 packaging/portal-capture-draft/start-obs-preview %{buildroot}%{_datadir}/mytop-obs-capture-draft/start-obs-preview
+install -m 644 packaging/portal-capture-draft/{pipewire-preview.conf,portals.conf,wlr.portal} \
+    %{buildroot}%{_datadir}/mytop-obs-capture-draft/
 %endif
 %if ! 0%{?with_plasma_preview}
 rm -f %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop \
