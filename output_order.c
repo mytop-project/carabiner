@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <wlr/util/log.h>
+
 #include "kde-output-order-v1-server-protocol.h"
 
 struct output_order {
@@ -30,6 +32,13 @@ static void send_order(const struct output_order *order, struct wl_resource *res
 static void broadcast(void *data) {
     struct output_order *order = data;
     order->pending = NULL;
+    const struct output_order_entry *primary =
+        wl_list_empty(&order->entries) ? NULL : wl_container_of(order->entries.next, primary, link);
+    if (primary && primary->enabled) {
+        wlr_log(WLR_INFO, "Plasma primary display: %s", primary->name);
+    } else {
+        wlr_log(WLR_INFO, "Plasma primary display: no enabled outputs");
+    }
     struct output_order_binding *binding;
     wl_list_for_each(binding, &order->bindings, link) {
         send_order(order, binding->resource);
@@ -142,7 +151,7 @@ void output_order_update(struct output_order *order, struct output_order_entry *
     }
 
     // Coalesce related backend changes and send after the wl_output globals update.
-    if (!order->pending && !wl_list_empty(&order->bindings)) {
+    if (!order->pending) {
         order->pending = wl_event_loop_add_idle(order->loop, broadcast, order);
         if (!order->pending) {
             broadcast(order);
