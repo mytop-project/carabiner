@@ -78,11 +78,25 @@ foreign_toplevel_code = custom_target(
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+output_order_xml = files('protocols/kde-output-order-v1.xml')
+output_order_header = custom_target(
+  'output-order-header',
+  input: output_order_xml,
+  output: 'kde-output-order-v1-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+output_order_code = custom_target(
+  'output-order-code',
+  input: output_order_xml,
+  output: 'kde-output-order-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 executable(
   'mytop-compositor',
-  ['main.c', 'session_process.c', 'workspace_server.c', 'window_capture.c',
+  ['main.c', 'session_process.c', 'workspace_server.c', 'window_capture.c', 'output_order.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
-   foreign_toplevel_code] + protocol_headers,
+   foreign_toplevel_code, output_order_header, output_order_code] + protocol_headers,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'],
   install: true,

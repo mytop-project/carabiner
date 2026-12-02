@@ -66,6 +66,20 @@ On a direct session, `--touch-output NAME` ties touch devices without an
 output association to a named display such as `eDP-1`. Their input waits
 until that display is connected and enabled.
 
+### Primary display
+
+Put the connector name, such as `DP-2`, on the first line of
+`${XDG_CONFIG_HOME:-$HOME/.config}/mytop/primary-output`. Restart the
+Mytop session after editing the file. For a one-session override, set
+`MYTOP_NATIVE_PRIMARY_OUTPUT` in the session environment.
+
+The compositor publishes the desktop output order through
+[KDE's output-order protocol](https://github.com/KDE/plasma-wayland-protocols/blob/cd65734cccdf2c60b2e446b0e6416400e697755d/src/protocols/kde-output-order-v1.xml).
+Plasma uses the first output as its primary display. If the configured
+connector is unavailable, the first enabled connector by name takes
+precedence until the configured display returns. The compositor publishes
+display names and their order without changing saved Plasma panel settings.
+
 ## Session and integration boundaries
 
 The current compositor has basic window placement and click-to-focus. The

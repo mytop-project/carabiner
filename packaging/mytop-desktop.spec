@@ -2,7 +2,7 @@ Name:           mytop-compositor
 Version:        0.1
 Release:        %{build_release}.unstable%{?dist}
 Summary:        Mytop native Wayland compositor
-License:        GPL-3.0-only
+License:        GPL-3.0-only AND MIT-CMU
 URL:            https://github.com/mytop-project/mytop-compositor
 Source0:        compositor.tar.gz
 Source1:        desktop-session.tar.gz
@@ -102,7 +102,7 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
    %{buildroot}%{_datadir}/mytop-session/{sway.conf,waybar.json,native-waybar.json,style.css}
 
 %files
-%license LICENSE
+%license LICENSE protocols/MIT-CMU.txt
 %doc README.md
 %{_bindir}/mytop-compositor
 

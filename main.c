@@ -58,6 +58,7 @@
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
 
+#include "output_order.h"
 #include "session_process.h"
 #include "window_capture.h"
 #include "workspace_server.h"
@@ -139,6 +140,7 @@ struct server {
     int resize_width, resize_height;
     unsigned workspace;
     struct wl_list outputs;
+    struct output_order *output_order;
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
     struct wl_list children;
@@ -199,6 +201,7 @@ struct output {
     struct wlr_output *handle;
     struct wlr_box usable;
     struct wl_list link;
+    struct output_order_entry order_entry;
     uint32_t lock_frame_seq;
     bool lock_frame_pending, lock_frame_presented, deferred_enable;
     struct wl_listener frame, present, request_state, destroy;
@@ -621,6 +624,8 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         // A fresh backend decision supersedes an enable that failed at unlock.
         output->deferred_enable = false;
     }
+    output_order_update(output->server->output_order, &output->order_entry,
+        output->handle->name, output->handle->global != NULL, output->handle->enabled);
     const uint32_t geometry_fields = WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_SCALE
         | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_ENABLED;
     bool geometry_changed = (event->state->committed & geometry_fields) != 0;
@@ -651,6 +656,8 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
     cancel_layout_gestures(output->server);
+    output_order_update(output->server->output_order, &output->order_entry,
+        output->handle->name, false, false);
     wl_list_remove(&output->link);
     // Evaluate the grant before desktop recovery moves its window to another display.
     check_capture_output(output->server);
@@ -733,6 +740,8 @@ static void new_output(struct wl_listener *listener, void *data) {
     listen_wayland(&handle->events.present, &output->present, output_present);
     listen_wayland(&handle->events.request_state, &output->request_state, output_request_state);
     listen_wayland(&handle->events.destroy, &output->destroy, output_destroy);
+    output_order_update(server->output_order, &output->order_entry,
+        handle->name, handle->global != NULL, handle->enabled);
     arrange_layers(server);
     recover_floating_windows(server);
     arrange_lock_surfaces(server);
@@ -1143,6 +1152,8 @@ static void set_locked(struct server *server, bool locked) {
             }
             if (wlr_output_commit_state(output->handle, &state)) {
                 output->deferred_enable = false;
+                output_order_update(server->output_order, &output->order_entry,
+                    output->handle->name, output->handle->global != NULL, true);
                 enabled_output = true;
             } else {
                 wlr_log(WLR_ERROR, "Could not enable %s after unlock", output->handle->name);
@@ -4175,6 +4186,40 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
         && (!server->panel_style || server->panel_config);
 }
 
+static const char *preferred_output(char *storage, size_t capacity) {
+    const char *override = getenv("MYTOP_NATIVE_PRIMARY_OUTPUT");
+    if (override && *override) {
+        return override;
+    }
+    const char *root = getenv("XDG_CONFIG_HOME");
+    const char *suffix = "/mytop/primary-output";
+    if (!root || *root != '/') {
+        root = getenv("HOME");
+        suffix = "/.config/mytop/primary-output";
+    }
+    if (!root || *root != '/') {
+        return NULL;
+    }
+    size_t path_size = strlen(root) + strlen(suffix) + 1;
+    char *path = malloc(path_size);
+    if (!path) {
+        return NULL;
+    }
+    snprintf(path, path_size, "%s%s", root, suffix);
+    FILE *config = fopen(path, "r");
+    free(path);
+    if (!config) {
+        return NULL;
+    }
+    bool valid = fgets(storage, capacity, config) && (strchr(storage, '\n') || feof(config));
+    fclose(config);
+    if (!valid) {
+        return NULL;
+    }
+    storage[strcspn(storage, "\r\n")] = '\0';
+    return *storage ? storage : NULL;
+}
+
 int main(int argc, char *argv[]) {
     struct server server = {0};
     int lock_fd = -1;
@@ -4199,6 +4244,7 @@ int main(int argc, char *argv[]) {
     server.keyboard_repeat_delay = integer_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 0, 5000);
     int status = EXIT_FAILURE;
     bool listening = false;
+    char preferred_connector[128];
     wl_list_init(&server.devices);
     wl_list_init(&server.touch_contacts);
     wl_list_init(&server.mapped_windows);
@@ -4262,6 +4308,11 @@ int main(int argc, char *argv[]) {
             || !wlr_data_device_manager_create(server.display)
             || !wlr_primary_selection_v1_device_manager_create(server.display)
             || !wlr_xdg_output_manager_v1_create(server.display, server.layout)) {
+        goto cleanup;
+    }
+    server.output_order = output_order_create(server.display,
+        preferred_output(preferred_connector, sizeof(preferred_connector)));
+    if (!server.output_order) {
         goto cleanup;
     }
     if ((lock_fd >= 0 || server.locker) && !install_session_lock(&server, lock_fd)) {
@@ -4446,6 +4497,7 @@ cleanup:
     if (backend) {
         wlr_backend_destroy(backend);
     }
+    output_order_destroy(server.output_order);
     if (server.cursor) {
         wlr_cursor_destroy(server.cursor);
     }
