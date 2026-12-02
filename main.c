@@ -82,6 +82,7 @@ enum shortcut_key {
     MINIMIZE_KEY = 1 << 6, PANEL_KEY = 1 << 7, MAXIMIZE_KEY = 1 << 8,
     FULLSCREEN_KEY = 1 << 9, WORKSPACE_KEY = 1 << 10, CAPTURE_KEY = 1 << 15,
     NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17, ALT_CLOSE_KEY = 1 << 18,
+    RUNNER_KEY = 1 << 19,
 };
 
 #define WORKSPACE_COUNT 5
@@ -94,6 +95,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_ESC: return LOCK_KEY;
     case KEY_ENTER: return TERMINAL_KEY;
     case KEY_D: return LAUNCHER_KEY;
+    case KEY_SPACE: return RUNNER_KEY;
     case KEY_E: return EXIT_KEY;
     case KEY_TAB: return SWITCH_KEY;
     case KEY_Q: return CLOSE_KEY;
@@ -146,7 +148,7 @@ struct server {
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
     struct wl_list children;
-    const char *display_socket, *locker, *terminal, *launcher;
+    const char *display_socket, *locker, *terminal, *launcher, *runner;
     const char *x11_display;
 #if WLR_HAS_XWAYLAND
     bool enable_xwayland;
@@ -3339,6 +3341,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         program = server->terminal;
     } else if (shortcut == LAUNCHER_KEY && modifiers == WLR_MODIFIER_LOGO && server->launcher) {
         program = server->launcher;
+    } else if (shortcut == RUNNER_KEY && modifiers == WLR_MODIFIER_ALT && server->runner) {
+        program = server->runner;
     } else if (shortcut == EXIT_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
             && server->session_menu) {
         program = server->session_menu;
@@ -4199,6 +4203,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->terminal = value;
         } else if (strcmp(name, "--launcher") == 0 && !server->launcher) {
             server->launcher = value;
+        } else if (strcmp(name, "--runner") == 0 && !server->runner) {
+            server->runner = value;
         } else if (strcmp(name, "--panel") == 0 && !server->panel) {
             server->panel = value;
             server->panel_requires_config = true;
@@ -4243,7 +4249,7 @@ int main(int argc, char *argv[]) {
     bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
-            "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
+            "[--launcher PATH] [--runner PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]"
