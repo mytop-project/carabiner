@@ -9,14 +9,14 @@
 #include <unistd.h>
 #include <wlr/util/log.h>
 
-struct output_position {
+struct output_entry {
     char *name;
-    int x, y;
-    struct output_position *next;
+    struct output_settings settings;
+    struct output_entry *next;
 };
 
 struct output_config {
-    struct output_position *positions;
+    struct output_entry *entries;
 };
 
 static FILE *open_config(const char *name) {
@@ -65,8 +65,8 @@ static bool parse_position(const char *value, int *position) {
     return true;
 }
 
-static struct output_position *find_position(const struct output_config *config, const char *name) {
-    for (struct output_position *p = config->positions; p; p = p->next) {
+static struct output_entry *find_entry(const struct output_config *config, const char *name) {
+    for (struct output_entry *p = config->entries; p; p = p->next) {
         if (strcmp(p->name, name) == 0) {
             return p;
         }
@@ -74,23 +74,72 @@ static struct output_position *find_position(const struct output_config *config,
     return NULL;
 }
 
-static bool save_position(struct output_config *config, const char *name, int x, int y) {
-    struct output_position *position = find_position(config, name);
-    if (!position) {
-        position = calloc(1, sizeof(*position));
-        if (!position) {
-            return false;
-        }
-        position->name = strdup(name);
-        if (!position->name) {
-            free(position);
-            return false;
-        }
-        position->next = config->positions;
-        config->positions = position;
+static bool parse_scale(const char *value, float *scale) {
+    char *end;
+    errno = 0;
+    float parsed = strtof(value, &end);
+    if (errno || end == value || *end || !(parsed >= 1.0f && parsed <= 4.0f)) {
+        return false;
     }
-    position->x = x;
-    position->y = y;
+    *scale = parsed;
+    return true;
+}
+
+static bool parse_transform(const char *value, enum wl_output_transform *transform) {
+    if (strcmp(value, "0") == 0) {
+        *transform = WL_OUTPUT_TRANSFORM_NORMAL;
+    } else if (strcmp(value, "90") == 0) {
+        *transform = WL_OUTPUT_TRANSFORM_90;
+    } else if (strcmp(value, "180") == 0) {
+        *transform = WL_OUTPUT_TRANSFORM_180;
+    } else if (strcmp(value, "270") == 0) {
+        *transform = WL_OUTPUT_TRANSFORM_270;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool parse_settings(struct output_settings *settings, const char *whitespace, char **remainder) {
+    const char *x = strtok_r(NULL, whitespace, remainder);
+    const char *y = strtok_r(NULL, whitespace, remainder);
+    if (!parse_position(x, &settings->x) || !parse_position(y, &settings->y)) {
+        return false;
+    }
+    const char *option;
+    while ((option = strtok_r(NULL, whitespace, remainder))) {
+        if (strncmp(option, "scale=", 6) == 0 && !settings->scale) {
+            if (!parse_scale(option + 6, &settings->scale)) {
+                return false;
+            }
+        } else if (strncmp(option, "rotation=", 9) == 0 && !settings->has_transform) {
+            if (!parse_transform(option + 9, &settings->transform)) {
+                return false;
+            }
+            settings->has_transform = true;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool save_settings(struct output_config *config, const char *name, const struct output_settings *settings) {
+    struct output_entry *entry = find_entry(config, name);
+    if (!entry) {
+        entry = calloc(1, sizeof(*entry));
+        if (!entry) {
+            return false;
+        }
+        entry->name = strdup(name);
+        if (!entry->name) {
+            free(entry);
+            return false;
+        }
+        entry->next = config->entries;
+        config->entries = entry;
+    }
+    entry->settings = *settings;
     return true;
 }
 
@@ -118,15 +167,13 @@ struct output_config *output_config_load(void) {
         if (!name) {
             continue;
         }
-        const char *x_value = strtok_r(NULL, whitespace, &remainder);
-        const char *y_value = strtok_r(NULL, whitespace, &remainder);
-        int x, y;
-        if (!parse_position(x_value, &x) || !parse_position(y_value, &y)
-                || strtok_r(NULL, whitespace, &remainder)) {
-            wlr_log(WLR_ERROR, "Ignoring Mytop output-layout line %zu: expected CONNECTOR X Y", line_number);
+        struct output_settings settings = {0};
+        if (!parse_settings(&settings, whitespace, &remainder)) {
+            wlr_log(WLR_ERROR, "Ignoring Mytop output-layout line %zu: expected CONNECTOR X Y [scale=NUM] [rotation=DEGREES]",
+                line_number);
             continue;
         }
-        if (!save_position(config, name, x, y)) {
+        if (!save_settings(config, name, &settings)) {
             wlr_log(WLR_ERROR, "Could not store the Mytop output-layout entry on line %zu", line_number);
             break;
         }
@@ -140,23 +187,18 @@ void output_config_destroy(struct output_config *config) {
     if (!config) {
         return;
     }
-    while (config->positions) {
-        struct output_position *position = config->positions;
-        config->positions = position->next;
-        free(position->name);
-        free(position);
+    while (config->entries) {
+        struct output_entry *entry = config->entries;
+        config->entries = entry->next;
+        free(entry->name);
+        free(entry);
     }
     free(config);
 }
 
-bool output_config_position(const struct output_config *config, const char *name, int *x, int *y) {
-    const struct output_position *position = config ? find_position(config, name) : NULL;
-    if (!position) {
-        return false;
-    }
-    *x = position->x;
-    *y = position->y;
-    return true;
+const struct output_settings *output_config_lookup(const struct output_config *config, const char *name) {
+    const struct output_entry *entry = config ? find_entry(config, name) : NULL;
+    return entry ? &entry->settings : NULL;
 }
 
 const char *output_config_primary(char *storage, size_t capacity) {

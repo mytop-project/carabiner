@@ -83,11 +83,18 @@ HDMI-A-1 1920  1080
 ```
 
 Use your connector names and logical monitor sizes. Align adjacent edges
-for continuous pointer travel. The last valid entry for a connector wins.
-Invalid lines are ignored. Monitors with positions keep them across
-disconnects and reconnects. Unknown connectors use wlroots automatic
-placement beside the configured displays. Without the file, all displays
-use the automatic arrangement.
+for continuous pointer travel. Add optional settings after the coordinates,
+for example `DP-2 1920 0 scale=1.5 rotation=90`. Scale accepts values from
+1 to 4 and overrides the session scale on that monitor. Rotation accepts
+0, 90, 180 or 270 degrees counterclockwise. For 90 or 270 degrees, swap the
+logical width and height when planning the positions. If the backend
+rejects a configured scale or rotation, Mytop retries with the session
+scale and the backend's existing orientation.
+
+The last valid entry for a connector wins. Invalid lines are ignored.
+Monitors keep their settings across disconnects and reconnects. Unknown
+connectors use wlroots automatic placement beside the configured displays.
+Without the file, all displays use the automatic arrangement.
 
 The arrangement controls where displays and their panels appear. Set the
 primary connector separately to choose which display Plasma treats as

@@ -681,6 +681,37 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     free(output);
 }
 
+static bool commit_output_configuration(struct wlr_output *output, bool enabled, float default_scale,
+        const struct output_settings *settings) {
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, enabled);
+    if (enabled) {
+        wlr_output_state_set_scale(&state, settings && settings->scale ? settings->scale : default_scale);
+        if (settings && settings->has_transform) {
+            wlr_output_state_set_transform(&state, settings->transform);
+        }
+        struct wlr_output_mode *mode = wlr_output_preferred_mode(output);
+        if (mode) {
+            wlr_output_state_set_mode(&state, mode);
+        }
+    }
+    bool committed = wlr_output_commit_state(output, &state);
+    wlr_output_state_finish(&state);
+    return committed;
+}
+
+static bool configure_output(struct wlr_output *output, bool enabled, float default_scale,
+        const struct output_settings *settings) {
+    if (enabled && settings && (settings->scale || settings->has_transform)) {
+        if (commit_output_configuration(output, true, default_scale, settings)) {
+            return true;
+        }
+        wlr_log(WLR_ERROR, "Could not apply the configured scale and rotation to %s, trying defaults", output->name);
+    }
+    return commit_output_configuration(output, enabled, default_scale, NULL);
+}
+
 static void new_output(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_output);
     struct wlr_output *handle = data;
@@ -691,19 +722,8 @@ static void new_output(struct wl_listener *listener, void *data) {
         wlr_log(WLR_ERROR, "Could not initialize %s", handle->name);
         return;
     }
-    struct wlr_output_state state;
-    wlr_output_state_init(&state);
-    wlr_output_state_set_enabled(&state, !server->locked);
-    if (!server->locked) {
-        wlr_output_state_set_scale(&state, server->output_scale);
-    }
-    struct wlr_output_mode *mode = wlr_output_preferred_mode(handle);
-    if (mode && !server->locked) {
-        wlr_output_state_set_mode(&state, mode);
-    }
-    bool committed = wlr_output_commit_state(handle, &state);
-    wlr_output_state_finish(&state);
-    if (!committed) {
+    const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
+    if (!configure_output(handle, !server->locked, server->output_scale, settings)) {
         server->untracked_output |= handle->enabled;
         free(output);
         wlr_log(WLR_ERROR, "Could not enable %s", handle->name);
@@ -716,9 +736,8 @@ static void new_output(struct wl_listener *listener, void *data) {
     }
     struct wlr_output_layout_output *layout_output = NULL;
     if (view) {
-        int x, y;
-        if (output_config_position(server->output_config, handle->name, &x, &y)) {
-            layout_output = wlr_output_layout_add(server->layout, handle, x, y);
+        if (settings) {
+            layout_output = wlr_output_layout_add(server->layout, handle, settings->x, settings->y);
         } else {
             layout_output = wlr_output_layout_add_auto(server->layout, handle);
         }
@@ -730,10 +749,7 @@ static void new_output(struct wl_listener *listener, void *data) {
         // An output that was already disabled during lock cannot show desktop
         // content. Only attempt another commit if startup actually enabled it.
         if (handle->enabled) {
-            wlr_output_state_init(&state);
-            wlr_output_state_set_enabled(&state, false);
-            wlr_output_commit_state(handle, &state);
-            wlr_output_state_finish(&state);
+            configure_output(handle, false, server->output_scale, NULL);
         }
         server->untracked_output |= handle->enabled;
         free(output);
@@ -1151,15 +1167,8 @@ static void set_locked(struct server *server, bool locked) {
         output->lock_frame_pending = false;
         output->lock_frame_presented = false;
         if (!locked && output->deferred_enable) {
-            struct wlr_output_state state;
-            wlr_output_state_init(&state);
-            wlr_output_state_set_enabled(&state, true);
-            wlr_output_state_set_scale(&state, server->output_scale);
-            struct wlr_output_mode *mode = wlr_output_preferred_mode(output->handle);
-            if (mode) {
-                wlr_output_state_set_mode(&state, mode);
-            }
-            if (wlr_output_commit_state(output->handle, &state)) {
+            const struct output_settings *settings = output_config_lookup(server->output_config, output->handle->name);
+            if (configure_output(output->handle, true, server->output_scale, settings)) {
                 output->deferred_enable = false;
                 output_order_update(server->output_order, &output->order_entry,
                     output->handle->name, output->handle->global != NULL, true);
@@ -1167,7 +1176,6 @@ static void set_locked(struct server *server, bool locked) {
             } else {
                 wlr_log(WLR_ERROR, "Could not enable %s after unlock", output->handle->name);
             }
-            wlr_output_state_finish(&state);
         }
         if (output->handle->enabled) {
             wlr_output_schedule_frame(output->handle);
