@@ -250,6 +250,7 @@ struct server {
     size_t audio_pending;
     pid_t desktop_session_pid, session_menu_pid;
     pid_t activation_pid;
+    bool activation_ready;
     struct wl_event_source *activation_timer;
     int desktop_session_status;
     struct layer *focused_layer;
@@ -1727,6 +1728,10 @@ static void start_child(struct server *server, const char *path, enum child_kind
 }
 
 static bool start_desktop_components(struct server *server) {
+    if (server->portal_launcher && server->activation_environment && !server->activation_ready) {
+        wlr_log(WLR_ERROR, "ScreenCast disabled because the desktop activation environment was not published");
+    }
+    start_portal(server);
     if (server->desktop_session) {
         start_child(server, server->desktop_session, DESKTOP_SESSION_CHILD);
         if (!server->desktop_session_pid) {
@@ -2058,8 +2063,9 @@ static int reap_children(int signal, void *data) {
             }
         } else if (server->activation_pid == child->pid) {
             server->activation_pid = 0;
-            if (server->activation_timer && (exited != child->pid ||
-                    !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0)) {
+            server->activation_ready = server->activation_timer && exited == child->pid &&
+                WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
+            if (server->activation_timer && !server->activation_ready) {
                 wlr_log(WLR_ERROR, "Could not publish the desktop activation environment");
             }
         } else if (server->desktop_session_pid == child->pid) {
@@ -5335,7 +5341,8 @@ static bool install_portal_capture(struct server *server) {
 }
 
 static void start_portal(struct server *server) {
-    if (!server->portal_launcher || !server->portal_copy || server->locked || server->portal_pid) {
+    if (!server->portal_launcher || !server->portal_copy || server->locked || server->portal_pid ||
+            (server->activation_environment && !server->activation_ready)) {
         return;
     }
     struct child_process *child = calloc(1, sizeof(*child));
@@ -5850,8 +5857,6 @@ int main(int argc, char *argv[]) {
         printf("DISPLAY=%s\n", server.x11_display);
     }
     fflush(stdout);
-    // Begin the private Wayland handshake while desktop activation is pending.
-    start_portal(&server);
     if (server.activation_environment) {
         server.activation_timer = wl_event_loop_add_timer(loop, finish_activation, &server);
         if (server.activation_timer) {
