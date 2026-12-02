@@ -1398,6 +1398,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
     }
     if ((locker && !attach_lock_client(server, connection[0]))
             || (private_panel && !attach_panel_client(server, connection[0]))) {
+        wlr_log(WLR_ERROR, "Could not register the private Wayland client for %s", path);
         close(connection[1]);
         free(child);
         return;
@@ -1476,6 +1477,9 @@ static void start_child(struct server *server, const char *path, enum child_kind
         server->polkit_agent_pid = child->pid;
     } else if (kind == DESKTOP_SESSION_CHILD) {
         server->desktop_session_pid = child->pid;
+        if (private_panel) {
+            wlr_log(WLR_INFO, "Started %s with a private Wayland connection", path);
+        }
     } else if (kind == ACTIVATION_ENVIRONMENT_CHILD) {
         server->activation_pid = child->pid;
     } else if (kind == SESSION_MENU_CHILD) {
