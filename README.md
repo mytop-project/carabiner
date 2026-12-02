@@ -69,6 +69,21 @@ until that display is connected and enabled.
 
 ### Display arrangement
 
+To carry over a stock Plasma Wayland layout, run `kscreen-doctor --json`
+in stock Plasma and save the output to a file. From this source checkout,
+preview both Lavender settings without writing to either session:
+
+```sh
+python3 tools/plasma-display-layout.py output-layout < plasma-displays.json
+python3 tools/plasma-display-layout.py primary-output < plasma-displays.json
+```
+
+Save the two results under the corresponding names in Mytop's configuration
+directory after checking the connector names. The converter preserves active
+display positions, scale, rotation, current mode and the primary connector.
+Mirroring and disabled displays require separate handling.
+
+
 Put one `CONNECTOR X Y` entry per monitor in
 `${XDG_CONFIG_HOME:-$HOME/.config}/mytop/output-layout`. Restart Mytop
 to apply changes. The coordinates place the monitor's top-left corner
