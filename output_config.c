@@ -37,17 +37,27 @@ static FILE *open_config(const char *name) {
     }
     snprintf(path, path_size, "%s%s%s", root, subdir, name);
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    free(path);
     if (fd < 0) {
+        if (errno != ENOENT) {
+            wlr_log_errno(WLR_ERROR, "Cannot open Mytop display configuration %s", path);
+        }
+        free(path);
         return NULL;
     }
     struct stat info;
-    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode)) {
+    if (fstat(fd, &info) < 0) {
+        wlr_log_errno(WLR_ERROR, "Cannot inspect Mytop display configuration %s", path);
+    } else if (!S_ISREG(info.st_mode)) {
+        wlr_log(WLR_ERROR, "Mytop display configuration is not a regular file: %s", path);
+    } else {
         FILE *file = fdopen(fd, "r");
         if (file) {
+            free(path);
             return file;
         }
+        wlr_log_errno(WLR_ERROR, "Cannot read Mytop display configuration %s", path);
     }
+    free(path);
     close(fd);
     return NULL;
 }
@@ -207,6 +217,9 @@ struct output_config *output_config_load(void) {
             wlr_log(WLR_ERROR, "Could not store the Mytop output-layout entry on line %zu", line_number);
             break;
         }
+    }
+    if (ferror(file)) {
+        wlr_log_errno(WLR_ERROR, "Cannot finish reading Mytop output-layout");
     }
     free(line);
     fclose(file);
