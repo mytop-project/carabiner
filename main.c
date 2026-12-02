@@ -262,6 +262,7 @@ struct server {
     struct wlr_foreign_toplevel_manager_v1 *taskbar;
     struct wlr_session_lock_v1 *lock;
     bool locked, lock_acknowledged, untracked_output;
+    size_t unmanaged_enabled_outputs;
     bool locker_recovery_attempted;
     bool sleep_veil, resume_locker_pending;
     bool require_direct_logind;
@@ -705,7 +706,7 @@ static void layout_changed(struct wl_listener *listener, void *data) {
 }
 
 static bool lock_frames_presented(struct server *server) {
-    if (!server->locked || server->untracked_output) {
+    if (!server->locked || server->untracked_output || server->unmanaged_enabled_outputs) {
         return false;
     }
     struct output *output;
@@ -932,13 +933,43 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
     return commit_output_configuration(output, enabled, default_scale, NULL, preferred);
 }
 
+struct unmanaged_output {
+    struct server *server;
+    struct wl_listener destroy;
+};
+
+static void unmanaged_output_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct unmanaged_output *output = wl_container_of(listener, output, destroy);
+    struct server *server = output->server;
+    wl_list_remove(&output->destroy.link);
+    free(output);
+    --server->unmanaged_enabled_outputs;
+    acknowledge_lock(server);
+}
+
+static void remember_unmanaged_output(struct server *server, struct wlr_output *handle) {
+    if (!handle->enabled) {
+        return;
+    }
+    struct unmanaged_output *output = calloc(1, sizeof(*output));
+    if (!output) {
+        // Remain fail-closed when we cannot track the lifetime of this output.
+        server->untracked_output = true;
+        return;
+    }
+    output->server = server;
+    ++server->unmanaged_enabled_outputs;
+    listen_wayland(&handle->events.destroy, &output->destroy, unmanaged_output_destroyed);
+}
+
 static void new_output(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_output);
     struct wlr_output *handle = data;
     const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
     if (settings && settings->disabled) {
         if (handle->enabled && !configure_output(handle, false, server->output_scale, NULL)) {
-            server->untracked_output = true;
+            remember_unmanaged_output(server, handle);
             wlr_log(WLR_ERROR, "Could not disable %s as configured", handle->name);
         } else {
             wlr_log(WLR_INFO, "Leaving %s disabled as configured", handle->name);
@@ -947,13 +978,13 @@ static void new_output(struct wl_listener *listener, void *data) {
     }
     struct output *output = calloc(1, sizeof(*output));
     if (!output || !wlr_output_init_render(handle, server->allocator, server->renderer)) {
-        server->untracked_output |= handle->enabled;
+        remember_unmanaged_output(server, handle);
         free(output);
         wlr_log(WLR_ERROR, "Could not initialize %s", handle->name);
         return;
     }
     if (!configure_output(handle, !server->locked, server->output_scale, settings)) {
-        server->untracked_output |= handle->enabled;
+        remember_unmanaged_output(server, handle);
         free(output);
         wlr_log(WLR_ERROR, "Could not enable %s", handle->name);
         return;
@@ -980,7 +1011,7 @@ static void new_output(struct wl_listener *listener, void *data) {
         if (handle->enabled) {
             configure_output(handle, false, server->output_scale, NULL);
         }
-        server->untracked_output |= handle->enabled;
+        remember_unmanaged_output(server, handle);
         free(output);
         wlr_log(WLR_ERROR, "Could not attach %s to the scene", handle->name);
         return;
