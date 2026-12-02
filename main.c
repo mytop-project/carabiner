@@ -217,6 +217,7 @@ struct server {
     bool portal_restart_pending;
     pid_t locker_pid, panel_pid, notifications_pid, polkit_agent_pid;
     pid_t audio_pid;
+    struct wl_event_source *audio_timer;
     unsigned audio_queue[16];
     size_t audio_pending;
     pid_t desktop_session_pid, session_menu_pid;
@@ -1753,6 +1754,16 @@ void sleep_veil_end(struct server *server) {
     restart_locker_after_resume(server);
 }
 
+static int audio_shortcut_timed_out(void *data) {
+    struct server *server = data;
+    if (server->audio_pid > 0) {
+        wlr_log(WLR_ERROR, "Audio shortcut timed out; discarding queued adjustments");
+        server->audio_pending = 0;
+        kill(server->audio_pid, SIGKILL);
+    }
+    return 0;
+}
+
 static void run_pending_audio(struct server *server) {
     if (server->locked || (server->desktop_session && !server->desktop_session_pid)) {
         server->audio_pending = 0;
@@ -1764,6 +1775,14 @@ static void run_pending_audio(struct server *server) {
         memmove(server->audio_queue, server->audio_queue + 1,
             server->audio_pending * sizeof(server->audio_queue[0]));
         start_child(server, server->wpctl, next);
+        if (server->audio_pid) {
+            struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
+            server->audio_timer = wl_event_loop_add_timer(loop, audio_shortcut_timed_out, server);
+            if (server->audio_timer && wl_event_source_timer_update(server->audio_timer, 2000) != 0) {
+                wl_event_source_remove(server->audio_timer);
+                server->audio_timer = NULL;
+            }
+        }
     }
 }
 
@@ -1906,6 +1925,10 @@ static int reap_children(int signal, void *data) {
             wl_display_terminate(server->display);
         } else if (child->audio_shortcut) {
             server->audio_pid = 0;
+            if (server->audio_timer) {
+                wl_event_source_remove(server->audio_timer);
+                server->audio_timer = NULL;
+            }
             if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
                 wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl exited with status %d",
                     WEXITSTATUS(child_status));
@@ -5348,6 +5371,9 @@ int main(int argc, char *argv[]) {
 
 cleanup:
     sleep_logind_destroy(sleep);
+    if (server.audio_timer) {
+        wl_event_source_remove(server.audio_timer);
+    }
     if (server.activation_timer) {
         wl_event_source_remove(server.activation_timer);
     }
