@@ -219,17 +219,25 @@ struct window_size_limits {
     int32_t min_width, min_height, max_width, max_height;
 };
 
-struct window_geometry_ops {
-    struct wlr_box (*get)(const struct window *window);
+struct window_identity {
+    const char *title, *app_id;
+};
+
+struct window_ops {
+    struct wlr_box (*get_geometry)(const struct window *window);
     struct window_size_limits (*get_limits)(const struct window *window);
     void (*request_size)(struct window *window, int width, int height);
+    bool (*is_activated)(const struct window *window);
+    void (*set_activated)(struct window *window, bool activated);
+    struct window_identity (*get_identity)(const struct window *window);
+    void (*request_close)(struct window *window);
 };
 
 struct window {
     struct server *server;
     struct wlr_surface *surface;
     struct wlr_xdg_toplevel *handle;
-    const struct window_geometry_ops *geometry;
+    const struct window_ops *ops;
     struct wlr_scene_tree *tree;
     struct focus_target target;
     struct wl_list mapped_link;
@@ -318,7 +326,7 @@ static void sync_taskbar_window(struct window *window);
 static void stop_capture(struct server *server);
 
 static struct wlr_box window_layout_box(const struct window *window) {
-    struct wlr_box box = window->geometry->get(window);
+    struct wlr_box box = window->ops->get_geometry(window);
     box.x = window->tree->node.x;
     box.y = window->tree->node.y;
     return box;
@@ -726,7 +734,7 @@ static void raise_fullscreen(struct server *server, struct window *window) {
 }
 
 static void set_window_activated(struct window *window, bool activated) {
-    wlr_xdg_toplevel_set_activated(window->handle, activated);
+    window->ops->set_activated(window, activated);
     if (window->task) {
         wlr_foreign_toplevel_handle_v1_set_activated(window->task, activated);
     }
@@ -1661,7 +1669,7 @@ static void task_close(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, task_close);
     if (taskbar_can_control(window)) {
-        wlr_xdg_toplevel_send_close(window->handle);
+        window->ops->request_close(window);
     }
 }
 
@@ -1686,8 +1694,9 @@ static void sync_taskbar_identity(struct window *window) {
     if (!window->task) {
         return;
     }
-    const char *title = window->handle->title ? window->handle->title : "";
-    const char *app_id = window->handle->app_id ? window->handle->app_id : "";
+    const struct window_identity identity = window->ops->get_identity(window);
+    const char *title = identity.title ? identity.title : "";
+    const char *app_id = identity.app_id ? identity.app_id : "";
     if (!window->task->title || strcmp(window->task->title, title) != 0) {
         wlr_foreign_toplevel_handle_v1_set_title(window->task, title);
     }
@@ -1765,7 +1774,7 @@ static void sync_taskbar_window(struct window *window) {
     wlr_foreign_toplevel_handle_v1_set_maximized(window->task, window->maximized && !window->fullscreen);
     wlr_foreign_toplevel_handle_v1_set_fullscreen(window->task, window->fullscreen);
     wlr_foreign_toplevel_handle_v1_set_minimized(window->task, window->minimized);
-    wlr_foreign_toplevel_handle_v1_set_activated(window->task, window->handle->scheduled.activated);
+    wlr_foreign_toplevel_handle_v1_set_activated(window->task, window->ops->is_activated(window));
     sync_taskbar_output(window);
 }
 
@@ -1852,7 +1861,7 @@ static void configure_window_on_output(struct window *window, struct output *out
     }
     window->configured_area = area;
     position_window(window, area.x, area.y);
-    window->geometry->request_size(window, area.width, area.height);
+    window->ops->request_size(window, area.width, area.height);
 }
 
 static void update_window_area(struct window *window) {
@@ -1933,7 +1942,7 @@ static void restore_floating_window(struct window *window) {
     }
     if (previous) {
         const struct wlr_box area = previous->usable;
-        const struct window_size_limits limits = window->geometry->get_limits(window);
+        const struct window_size_limits limits = window->ops->get_limits(window);
         if (restore.width > area.width) {
             restore.width = limits.min_width > area.width ? limits.min_width : area.width;
         }
@@ -1944,7 +1953,7 @@ static void restore_floating_window(struct window *window) {
         restore.y = area.y + display_relative_offset(restore.y, area.y, area.height, restore.height);
     }
     position_window(window, restore.x, restore.y);
-    window->geometry->request_size(window, restore.width, restore.height);
+    window->ops->request_size(window, restore.width, restore.height);
 }
 
 static void remember_floating_window(struct window *window) {
@@ -2280,10 +2289,33 @@ static void xdg_window_request_size(struct window *window, int width, int height
     wlr_xdg_toplevel_set_size(window->handle, width, height);
 }
 
-static const struct window_geometry_ops xdg_window_geometry_ops = {
-    .get = xdg_window_geometry,
+static bool xdg_window_is_activated(const struct window *window) {
+    return window->handle->scheduled.activated;
+}
+
+static void xdg_window_set_activated(struct window *window, bool activated) {
+    wlr_xdg_toplevel_set_activated(window->handle, activated);
+}
+
+static struct window_identity xdg_window_identity(const struct window *window) {
+    return (struct window_identity){
+        .title = window->handle->title,
+        .app_id = window->handle->app_id,
+    };
+}
+
+static void xdg_window_request_close(struct window *window) {
+    wlr_xdg_toplevel_send_close(window->handle);
+}
+
+static const struct window_ops xdg_window_ops = {
+    .get_geometry = xdg_window_geometry,
     .get_limits = xdg_window_size_limits,
     .request_size = xdg_window_request_size,
+    .is_activated = xdg_window_is_activated,
+    .set_activated = xdg_window_set_activated,
+    .get_identity = xdg_window_identity,
+    .request_close = xdg_window_request_close,
 };
 
 static void new_toplevel(struct wl_listener *listener, void *data) {
@@ -2296,7 +2328,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     }
     window->server = server;
     window->handle = handle;
-    window->geometry = &xdg_window_geometry_ops;
+    window->ops = &xdg_window_ops;
     window->surface = handle->base->surface;
     struct wlr_scene_tree *container = wlr_scene_tree_create(server->layers[WINDOWS]);
     if (!container) {
@@ -2677,7 +2709,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             return true;
         }
         if (close_window) {
-            wlr_xdg_toplevel_send_close(current->handle);
+            current->ops->request_close(current);
         } else if (maximize) {
             maximize_window(current, !current->maximized);
         } else if (move_display) {
@@ -3145,7 +3177,7 @@ static int layout_coordinate(double coordinate) {
 static void resize_window(struct server *server) {
     struct window *window = server->grabbed_window;
     const struct wlr_box origin = server->resize_origin;
-    const struct window_size_limits limits = window->geometry->get_limits(window);
+    const struct window_size_limits limits = window->ops->get_limits(window);
     double dx = server->cursor->x - server->move_offset_x - origin.x;
     double dy = server->cursor->y - server->move_offset_y - origin.y;
     const uint32_t edges = server->resize_edges;
@@ -3163,7 +3195,7 @@ static void resize_window(struct server *server) {
     }
     server->resize_width = width;
     server->resize_height = height;
-    window->geometry->request_size(window, width, height);
+    window->ops->request_size(window, width, height);
 }
 
 static void pointer_motion(struct server *server, uint32_t time) {
