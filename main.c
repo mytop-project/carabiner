@@ -132,7 +132,13 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
 struct server;
 struct window;
 
-enum { MAX_WINDOW_SHARES = 4 };
+enum { MAX_WINDOW_SHARES = 4, MAX_COMPARTMENT_VIEWS = 4 };
+
+struct compartment_view {
+    int fd;
+    struct wl_client *client;
+    struct wl_listener destroy;
+};
 
 struct window_share {
     struct server *server;
@@ -209,6 +215,8 @@ struct server {
     const char *notifications, *polkit_agent, *activation_environment, *open_home;
     struct window_share shares[MAX_WINDOW_SHARES];
     size_t share_count;
+    struct compartment_view compartment_views[MAX_COMPARTMENT_VIEWS];
+    size_t compartment_view_count;
     const char *portal_launcher, *portal_backend;
     struct wlr_ext_output_image_capture_source_manager_v1 *portal_output_source;
     struct wlr_ext_image_copy_capture_manager_v1 *portal_copy;
@@ -4785,8 +4793,26 @@ static void bind_shell_lock(struct wl_client *client, void *data, uint32_t versi
     }
 }
 
+static bool compartment_view_global(const struct wl_global *global) {
+    const char *name = wl_global_get_interface(global)->name;
+    const char *const allowed[] = {
+        "wl_compositor", "wl_subcompositor", "wl_shm", "wl_output", "wl_seat",
+        "xdg_wm_base", "zxdg_decoration_manager_v1", "zxdg_output_manager_v1",
+        "wp_viewporter", "wp_fractional_scale_manager_v1",
+    };
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        if (strcmp(name, allowed[i]) == 0) return true;
+    }
+    return false;
+}
+
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
+    for (size_t i = 0; i < server->compartment_view_count; i++) {
+        if (client == server->compartment_views[i].client) {
+            return compartment_view_global(global);
+        }
+    }
     bool portal_global = (server->portal_output_source && global == server->portal_output_source->global)
         || (server->portal_copy && global == server->portal_copy->global)
         || global == server->portal_indicator_manager;
@@ -4854,6 +4880,23 @@ static struct wl_client *attach_private_client(struct wl_display *display, int f
         close(fd);
     }
     return client;
+}
+
+static void compartment_view_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct compartment_view *view = wl_container_of(listener, view, destroy);
+    view->client = NULL;
+    wl_list_remove(&view->destroy.link);
+}
+
+static bool attach_compartment_view(struct server *server, struct compartment_view *view) {
+    const int fd = view->fd;
+    view->fd = -1;
+    view->client = attach_private_client(server->display, fd, "--compartment-view-fd");
+    if (!view->client) return false;
+    view->destroy.notify = compartment_view_destroyed;
+    wl_client_add_destroy_listener(view->client, &view->destroy);
+    return true;
 }
 
 static bool attach_lock_client(struct server *server, int fd) {
@@ -5106,6 +5149,16 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             *lock_fd = fd;
+        } else if (strcmp(name, "--compartment-view-fd") == 0 &&
+                server->compartment_view_count < MAX_COMPARTMENT_VIEWS) {
+            char *end;
+            errno = 0;
+            long fd = strtol(value, &end, 10);
+            if (errno || end == value || *end != '\0' || fd < 3 || fd > INT_MAX) return false;
+            for (size_t j = 0; j < server->compartment_view_count; j++) {
+                if (server->compartment_views[j].fd == fd) return false;
+            }
+            server->compartment_views[server->compartment_view_count++].fd = fd;
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
         } else if (strcmp(name, "--direct-logind") == 0 && !server->require_direct_logind && strcmp(value, "on") == 0) {
             server->require_direct_logind = true;
@@ -5212,6 +5265,9 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             return false;
         }
     }
+    for (size_t i = 0; i < server->compartment_view_count; i++) {
+        if (server->compartment_views[i].fd == *lock_fd) return false;
+    }
     return (*lock_fd < 0 || !server->locker)
         && (!!server->portal_launcher == !!server->portal_backend)
         && (!server->portal_launcher || *lock_fd >= 0 || server->locker)
@@ -5231,7 +5287,7 @@ int main(int argc, char *argv[]) {
             "[--launcher PATH | --launcher-output PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--polkit-agent PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--super-launcher-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
-            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... "
+            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... [--compartment-view-fd FD]... "
             "[--portal-capture-launcher PATH --portal-capture-backend PATH]"
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
             " [--direct-logind on]"
@@ -5379,8 +5435,11 @@ int main(int argc, char *argv[]) {
     }
 #endif
     if (server.lock_manager || server.workspaces || server.taskbar || server.share_count > 0
-            || server.portal_copy || server.x11_display) {
+            || server.portal_copy || server.x11_display || server.compartment_view_count > 0) {
         wl_display_set_global_filter(server.display, filter_global, &server);
+    }
+    for (size_t i = 0; i < server.compartment_view_count; i++) {
+        if (!attach_compartment_view(&server, &server.compartment_views[i])) goto cleanup;
     }
 
     listen_wayland(&backend->events.new_output, &server.new_output, new_output);
@@ -5533,6 +5592,9 @@ cleanup:
         wl_list_remove(&server.constraint_keyboard_focus.link);
     }
     wl_display_destroy_clients(server.display);
+    for (size_t i = 0; i < server.compartment_view_count; i++) {
+        if (server.compartment_views[i].fd >= 0) close(server.compartment_views[i].fd);
+    }
     finish_session_children(retiring, retiring_count);
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server.children, link) {
