@@ -180,9 +180,17 @@ The strict backend rejects unreadable configuration and one-line choices
 that do not match a monitor. It ignores restore tokens, requires each new
 session to pass the chooser, and serves ScreenCast without Screenshot.
 The chooser also has a 60-second timeout, with a forced stop after two
-more seconds. Keep ScreenCast disabled until an active-capture indicator
-is wired and the chooser, PipeWire access, and lock and unlock are verified
-with a request or stream in progress.
+more seconds. After explicit approval and before opening a capture session,
+the strict backend requests a compositor indicator for the selected
+monitor. Its bright outline remains while at least one approved capture
+session for that monitor exists. The compositor refuses a capture if it
+cannot place the outline, and revokes the private portal connection if an
+active monitor disappears or can no longer display it. The outline is part
+of the composited monitor and will also appear in an OBS recording.
+
+Keep ScreenCast disabled until the outline on rotated and scaled outputs,
+chooser cancellation, PipeWire access, and lock and unlock have been
+verified with a request or stream in progress.
 
 Any local client in this session can create a layer overlay and request
 exclusive keyboard focus. The seat clipboard is also session-wide. Use this
