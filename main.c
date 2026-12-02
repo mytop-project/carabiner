@@ -231,6 +231,11 @@ struct window_ops {
     void (*set_activated)(struct window *window, bool activated);
     struct window_identity (*get_identity)(const struct window *window);
     void (*request_close)(struct window *window);
+    void (*set_suspended)(struct window *window, bool suspended);
+    void (*set_maximized)(struct window *window, bool maximized);
+    void (*set_fullscreen)(struct window *window, bool fullscreen);
+    void (*schedule_configure)(struct window *window);
+    struct wlr_output *(*fullscreen_output)(const struct window *window);
 };
 
 struct window {
@@ -801,9 +806,7 @@ static void update_window_suspension(struct window *window) {
     if (suspended && server->capture_window == window) {
         stop_capture(server);
     }
-    if (window->handle->scheduled.suspended != suspended) {
-        wlr_xdg_toplevel_set_suspended(window->handle, suspended);
-    }
+    window->ops->set_suspended(window, suspended);
     sync_taskbar_window(window);
 }
 
@@ -1867,7 +1870,7 @@ static void configure_window_on_output(struct window *window, struct output *out
 static void update_window_area(struct window *window) {
     struct wlr_scene_node *node = &window->tree->node;
     struct server *server = window->server;
-    struct wlr_output *preferred = window->fullscreen ? window->handle->requested.fullscreen_output : NULL;
+    struct wlr_output *preferred = window->fullscreen ? window->ops->fullscreen_output(window) : NULL;
     struct output *output = output_for(server, preferred);
     if (!output || !output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)) {
         output = window->fullscreen ? window_output(server, node->x, node->y)
@@ -1964,7 +1967,7 @@ static void maximize_window(struct window *window, bool maximize) {
     if (window->fullscreen) {
         // Fullscreen keeps its current geometry. Remember the state to restore.
         window->maximized = maximize;
-        wlr_xdg_surface_schedule_configure(window->handle->base);
+        window->ops->schedule_configure(window);
         return;
     }
     if (maximize != window->maximized) {
@@ -1981,7 +1984,7 @@ static void maximize_window(struct window *window, bool maximize) {
         }
         window->maximized = maximize;
     }
-    wlr_xdg_toplevel_set_maximized(window->handle, window->maximized);
+    window->ops->set_maximized(window, window->maximized);
     sync_taskbar_window(window);
 }
 
@@ -2021,8 +2024,8 @@ static void fullscreen_window(struct window *window, bool fullscreen) {
     } else if (fullscreen) {
         update_window_area(window);
     }
-    wlr_xdg_toplevel_set_maximized(window->handle, window->maximized && !fullscreen);
-    wlr_xdg_toplevel_set_fullscreen(window->handle, fullscreen);
+    window->ops->set_maximized(window, window->maximized && !fullscreen);
+    window->ops->set_fullscreen(window, fullscreen);
     sync_taskbar_window(window);
 }
 
@@ -2086,15 +2089,10 @@ static void request_resize(struct wl_listener *listener, void *data) {
     wlr_xdg_toplevel_set_resizing(window->handle, true);
 }
 
-static void window_map(struct wl_listener *listener, void *data) {
-    (void)data;
-    struct window *window = wl_container_of(listener, window, map);
+static void map_window(struct window *window, struct window *parent_window,
+        bool initially_maximized, bool initially_fullscreen) {
     struct wlr_box box;
     struct server *server = window->server;
-    struct wlr_xdg_toplevel *parent = window->handle->parent;
-    struct wlr_scene_tree *parent_contents = parent ? parent->base->data : NULL;
-    const struct focus_target *parent_target = parent_contents ? parent_contents->node.parent->node.data : NULL;
-    struct window *parent_window = parent_target ? parent_target->window : NULL;
     window->workspace = parent_window ? parent_window->workspace : server->workspace;
     window->minimized = false;
     wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
@@ -2113,10 +2111,10 @@ static void window_map(struct wl_listener *listener, void *data) {
     position_window(window,
         box.x + display_relative_offset(x_offset, 0, box.width, geometry.width),
         box.y + display_relative_offset(y_offset, 0, box.height, geometry.height));
-    if (window->handle->requested.maximized) {
+    if (initially_maximized) {
         maximize_window(window, true);
     }
-    if (window->handle->requested.fullscreen) {
+    if (initially_fullscreen) {
         fullscreen_window(window, true);
     }
     if (window_visible(window)) {
@@ -2127,9 +2125,17 @@ static void window_map(struct wl_listener *listener, void *data) {
     update_window_suspension(window);
 }
 
-static void window_unmap(struct wl_listener *listener, void *data) {
+static void xdg_window_map(struct wl_listener *listener, void *data) {
     (void)data;
-    struct window *window = wl_container_of(listener, window, unmap);
+    struct window *window = wl_container_of(listener, window, map);
+    struct wlr_xdg_toplevel *parent = window->handle->parent;
+    struct wlr_scene_tree *parent_contents = parent ? parent->base->data : NULL;
+    const struct focus_target *target = parent_contents ? parent_contents->node.parent->node.data : NULL;
+    map_window(window, target ? target->window : NULL,
+        window->handle->requested.maximized, window->handle->requested.fullscreen);
+}
+
+static void unmap_window(struct window *window) {
     struct server *server = window->server;
     if (server->capture_window == window) {
         stop_capture(server);
@@ -2151,6 +2157,12 @@ static void window_unmap(struct wl_listener *listener, void *data) {
         wlr_seat_keyboard_end_grab(server->seat);
         restore_focus(server);
     }
+}
+
+static void xdg_window_unmap(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, unmap);
+    unmap_window(window);
 }
 
 static int layout_coordinate(double coordinate);
@@ -2308,6 +2320,28 @@ static void xdg_window_request_close(struct window *window) {
     wlr_xdg_toplevel_send_close(window->handle);
 }
 
+static void xdg_window_set_suspended(struct window *window, bool suspended) {
+    if (window->handle->scheduled.suspended != suspended) {
+        wlr_xdg_toplevel_set_suspended(window->handle, suspended);
+    }
+}
+
+static void xdg_window_set_maximized(struct window *window, bool maximized) {
+    wlr_xdg_toplevel_set_maximized(window->handle, maximized);
+}
+
+static void xdg_window_set_fullscreen(struct window *window, bool fullscreen) {
+    wlr_xdg_toplevel_set_fullscreen(window->handle, fullscreen);
+}
+
+static void xdg_window_schedule_configure(struct window *window) {
+    wlr_xdg_surface_schedule_configure(window->handle->base);
+}
+
+static struct wlr_output *xdg_window_fullscreen_output(const struct window *window) {
+    return window->handle->requested.fullscreen_output;
+}
+
 static const struct window_ops xdg_window_ops = {
     .get_geometry = xdg_window_geometry,
     .get_limits = xdg_window_size_limits,
@@ -2316,6 +2350,11 @@ static const struct window_ops xdg_window_ops = {
     .set_activated = xdg_window_set_activated,
     .get_identity = xdg_window_identity,
     .request_close = xdg_window_request_close,
+    .set_suspended = xdg_window_set_suspended,
+    .set_maximized = xdg_window_set_maximized,
+    .set_fullscreen = xdg_window_set_fullscreen,
+    .schedule_configure = xdg_window_schedule_configure,
+    .fullscreen_output = xdg_window_fullscreen_output,
 };
 
 static void new_toplevel(struct wl_listener *listener, void *data) {
@@ -2348,8 +2387,8 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     container->node.data = &window->target;
     handle->base->data = contents;
     wl_list_init(&window->mapped_link);
-    listen_wayland(&window->surface->events.map, &window->map, window_map);
-    listen_wayland(&window->surface->events.unmap, &window->unmap, window_unmap);
+    listen_wayland(&window->surface->events.map, &window->map, xdg_window_map);
+    listen_wayland(&window->surface->events.unmap, &window->unmap, xdg_window_unmap);
     listen_wayland(&window->surface->events.commit, &window->commit, window_commit);
     listen_wayland(&handle->events.destroy, &window->destroy, window_destroy);
     listen_wayland(&handle->events.request_maximize, &window->request_maximize, request_maximize);
