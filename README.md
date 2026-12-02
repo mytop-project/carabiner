@@ -93,9 +93,11 @@ rejects a configured scale or rotation, Mytop retries with the session
 scale and the backend's existing orientation.
 
 Set `mode=2560x1440@144000` to select an advertised 2560×1440 mode
-at 144 Hz. Use the exact refresh rate in millihertz, for example
-`59940` for 59.94 Hz. If the mode is unavailable or rejected, Mytop
-tries the preferred mode with the same scale and rotation.
+at 144 Hz. Give the refresh rate in millihertz, for example `59940` for
+59.94 Hz. Mytop prefers an exact match and accepts the nearest advertised
+rate within 100 mHz at the same resolution. If no matching mode is
+available or the backend rejects it, Mytop tries the preferred mode
+with the same scale and rotation.
 The compositor logs the applied `mode=` value, scale, transform and
 logical bounds when a display becomes active or the backend changes its
 geometry. If a requested mode fails, Mytop logs the advertised refresh
