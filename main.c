@@ -4954,6 +4954,11 @@ static void compartment_view_destroyed(struct wl_listener *listener, void *data)
     struct compartment_view *view = wl_container_of(listener, view, destroy);
     view->client = NULL;
     finish_compartment_start(view, "unavailable");
+    if (view->window) {
+        struct window_share *share = share_for_window(view->server, view->window);
+        if (share) stop_capture(share);
+    }
+    if (view->pid > 0) kill(-view->pid, SIGKILL);
     wl_list_remove(&view->destroy.link);
 }
 
@@ -5124,12 +5129,18 @@ static bool start_compartment_requests(struct server *server) {
         close(fd);
         return false;
     }
+    if (chmod(address.sun_path, S_IRUSR | S_IWUSR) == 0) {
+        server->compartment_requests = wl_event_loop_add_fd(wl_display_get_event_loop(server->display),
+            fd, WL_EVENT_READABLE, handle_compartment_request, server);
+    }
+    if (!server->compartment_requests) {
+        close(fd);
+        unlink(address.sun_path);
+        return false;
+    }
     server->compartment_socket = fd;
     memcpy(server->compartment_socket_path, address.sun_path, length + 1);
-    if (chmod(address.sun_path, S_IRUSR | S_IWUSR) < 0) return false;
-    server->compartment_requests = wl_event_loop_add_fd(wl_display_get_event_loop(server->display),
-        fd, WL_EVENT_READABLE, handle_compartment_request, server);
-    return server->compartment_requests != NULL;
+    return true;
 }
 
 static bool attach_lock_client(struct server *server, int fd) {
