@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -136,6 +138,7 @@ enum { MAX_WINDOW_SHARES = 4, MAX_COMPARTMENT_VIEWS = 4 };
 
 struct compartment_view {
     int fd;
+    pid_t pid;
     struct wl_client *client;
     struct wl_listener destroy;
 };
@@ -217,6 +220,10 @@ struct server {
     size_t share_count;
     struct compartment_view compartment_views[MAX_COMPARTMENT_VIEWS];
     size_t compartment_view_count;
+    const char *compartment_viewer;
+    char compartment_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    int compartment_socket;
+    struct wl_event_source *compartment_requests;
     const char *portal_launcher, *portal_backend;
     struct wlr_ext_output_image_capture_source_manager_v1 *portal_output_source;
     struct wlr_ext_image_copy_capture_manager_v1 *portal_copy;
@@ -302,6 +309,7 @@ struct child_process {
     const char *open_home_command;
     bool audio_shortcut;
     struct window_share *share;
+    struct compartment_view *compartment_view;
 };
 
 struct window_size_limits {
@@ -1859,7 +1867,7 @@ static int reap_children(int signal, void *data) {
     bool desktop_session_ended = false;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
-        if (server->portal_pid == child->pid || child->share) {
+        if (server->portal_pid == child->pid || child->share || child->compartment_view) {
             siginfo_t info = {0};
             int result;
             do {
@@ -1870,7 +1878,7 @@ static int reap_children(int signal, void *data) {
             }
             if (result == 0) {
                 // The leader's PID still names our process group until it is reaped.
-                if (child->share) {
+                if (child->share || child->compartment_view) {
                     kill(-child->pid, SIGKILL);
                 } else {
                     stop_portal(server);
@@ -1934,6 +1942,13 @@ static int reap_children(int signal, void *data) {
             wlr_log(WLR_ERROR, "The desktop authentication agent exited");
         } else if (server->notifications_pid == child->pid) {
             server->notifications_pid = 0;
+        } else if (child->compartment_view) {
+            struct compartment_view *view = child->compartment_view;
+            view->pid = 0;
+            if (view->client) wl_client_destroy(view->client);
+            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+                wlr_log(WLR_ERROR, "Compartment viewer exited with status %d", WEXITSTATUS(child_status));
+            }
         } else if (child->share) {
             struct window_share *share = child->share;
             const bool grant_revoked = share->window == NULL;
@@ -4808,7 +4823,7 @@ static bool compartment_view_global(const struct wl_global *global) {
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
-    for (size_t i = 0; i < server->compartment_view_count; i++) {
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
         if (client == server->compartment_views[i].client) {
             return compartment_view_global(global);
         }
@@ -4897,6 +4912,131 @@ static bool attach_compartment_view(struct server *server, struct compartment_vi
     view->destroy.notify = compartment_view_destroyed;
     wl_client_add_destroy_listener(view->client, &view->destroy);
     return true;
+}
+
+static void start_compartment_view(struct server *server, char *id, char *uuid, char *execution) {
+    struct compartment_view *view = NULL;
+    for (size_t i = server->compartment_view_count; i < MAX_COMPARTMENT_VIEWS; i++) {
+        if (!server->compartment_views[i].pid && !server->compartment_views[i].client) {
+            view = &server->compartment_views[i];
+            break;
+        }
+    }
+    if (!view) {
+        wlr_log(WLR_ERROR, "All compartment viewer slots are occupied");
+        return;
+    }
+    struct child_process *child = calloc(1, sizeof(*child));
+    if (!child) return;
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0) {
+        free(child);
+        return;
+    }
+    view->fd = pair[0];
+    if (!attach_compartment_view(server, view)) {
+        close(pair[1]);
+        free(child);
+        return;
+    }
+    char *command[] = {(char *)server->compartment_viewer, id, uuid, execution, NULL};
+    const int result = spawn_session_client(&child->pid, command, NULL, NULL, pair[0], pair[1], true);
+    close(pair[1]);
+    if (result) {
+        wl_client_destroy(view->client);
+        free(child);
+        wlr_log(WLR_ERROR, "Could not start the compartment viewer: %s", strerror(result));
+        return;
+    }
+    view->pid = child->pid;
+    child->compartment_view = view;
+    wl_list_insert(&server->children, &child->link);
+}
+
+static bool valid_compartment_request(const char *id, const char *uuid, const char *execution) {
+    const char *hex = "0123456789abcdef";
+    if (!id || !uuid || !execution || id[0] < 'a' || id[0] > 'z' || strlen(id) > 64
+            || strlen(uuid) != 36 || strlen(execution) != 64
+            || strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(id)
+            || strspn(execution, hex) != 64) return false;
+    for (size_t i = 0; i < 36; i++) {
+        const bool separator = i == 8 || i == 13 || i == 18 || i == 23;
+        if (separator ? uuid[i] != '-' : !strchr(hex, uuid[i])) return false;
+    }
+    return true;
+}
+
+static int handle_compartment_request(int fd, uint32_t mask, void *data) {
+    struct server *server = data;
+    if (!(mask & WL_EVENT_READABLE)) return 0;
+    char record[168];
+    union {
+        struct cmsghdr alignment;
+        char bytes[CMSG_SPACE(sizeof(struct ucred))];
+    } control;
+    struct iovec payload = {.iov_base = record, .iov_len = sizeof(record) - 1};
+    struct msghdr message = {
+        .msg_iov = &payload, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
+    };
+    const ssize_t length = recvmsg(fd, &message, MSG_CMSG_CLOEXEC);
+    if (length <= 0) return 0;
+    bool authenticated = false;
+    bool unexpected = false;
+    for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level != SOL_SOCKET) {
+            unexpected = true;
+        } else if (header->cmsg_type == SCM_CREDENTIALS && header->cmsg_len == CMSG_LEN(sizeof(struct ucred))) {
+            struct ucred credentials;
+            memcpy(&credentials, CMSG_DATA(header), sizeof(credentials));
+            authenticated = credentials.uid == getuid();
+        } else {
+            unexpected = true;
+            if (header->cmsg_type == SCM_RIGHTS && header->cmsg_len >= CMSG_LEN(0)) {
+                const size_t count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                for (size_t i = 0; i < count; i++) {
+                    int received;
+                    memcpy(&received, CMSG_DATA(header) + i * sizeof(int), sizeof(received));
+                    close(received);
+                }
+            }
+        }
+    }
+    if (!authenticated || unexpected || server->locked || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+            || memchr(record, '\0', length)) return 0;
+
+    record[length] = '\0';
+    char *remainder;
+    char *id = strtok_r(record, " ", &remainder);
+    char *uuid = strtok_r(NULL, " ", &remainder);
+    char *execution = strtok_r(NULL, " ", &remainder);
+    if (valid_compartment_request(id, uuid, execution) && !strtok_r(NULL, " ", &remainder)) {
+        start_compartment_view(server, id, uuid, execution);
+    }
+    return 0;
+}
+
+static bool start_compartment_requests(struct server *server) {
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    if (!runtime || runtime[0] != '/') return false;
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    int length = snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s.compartments",
+        runtime, server->display_socket);
+    if (length < 0 || (size_t)length >= sizeof(address.sun_path)) return false;
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return false;
+    int enabled = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) < 0
+            || bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
+        close(fd);
+        return false;
+    }
+    server->compartment_socket = fd;
+    memcpy(server->compartment_socket_path, address.sun_path, length + 1);
+    if (chmod(address.sun_path, S_IRUSR | S_IWUSR) < 0) return false;
+    server->compartment_requests = wl_event_loop_add_fd(wl_display_get_event_loop(server->display),
+        fd, WL_EVENT_READABLE, handle_compartment_request, server);
+    return server->compartment_requests != NULL;
 }
 
 static bool attach_lock_client(struct server *server, int fd) {
@@ -5246,6 +5386,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->portal_launcher = value;
         } else if (strcmp(name, "--portal-capture-backend") == 0 && !server->portal_backend) {
             server->portal_backend = value;
+        } else if (strcmp(name, "--compartment-viewer") == 0 && !server->compartment_viewer) {
+            server->compartment_viewer = value;
         } else if (strcmp(name, "--desktop-session") == 0 && !server->desktop_session) {
             server->desktop_session = value;
         } else if (strcmp(name, "--private-desktop-session") == 0 && !server->desktop_session) {
@@ -5279,7 +5421,7 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
 }
 
 int main(int argc, char *argv[]) {
-    struct server server = {0};
+    struct server server = {.compartment_socket = -1};
     int lock_fd = -1;
     bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
@@ -5287,7 +5429,7 @@ int main(int argc, char *argv[]) {
             "[--launcher PATH | --launcher-output PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--polkit-agent PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--super-launcher-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
-            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... [--compartment-view-fd FD]... "
+            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... [--compartment-view-fd FD]... [--compartment-viewer PATH] "
             "[--portal-capture-launcher PATH --portal-capture-backend PATH]"
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
             " [--direct-logind on]"
@@ -5435,7 +5577,7 @@ int main(int argc, char *argv[]) {
     }
 #endif
     if (server.lock_manager || server.workspaces || server.taskbar || server.share_count > 0
-            || server.portal_copy || server.x11_display || server.compartment_view_count > 0) {
+            || server.portal_copy || server.x11_display || server.compartment_view_count > 0 || server.compartment_viewer) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
     for (size_t i = 0; i < server.compartment_view_count; i++) {
@@ -5482,6 +5624,9 @@ int main(int argc, char *argv[]) {
     server.display_socket = wl_display_add_socket_auto(server.display);
     if (!server.display_socket || !wlr_backend_start(backend)) {
         goto cleanup;
+    }
+    if (server.compartment_viewer && !start_compartment_requests(&server)) {
+        wlr_log(WLR_ERROR, "Could not start the compartment request socket");
     }
     if (!wl_list_empty(&server.outputs)) {
         wlr_log(WLR_INFO, "Display layout after backend startup:");
@@ -5532,6 +5677,9 @@ int main(int argc, char *argv[]) {
     status = server.desktop_session_status;
 
 cleanup:
+    if (server.compartment_requests) wl_event_source_remove(server.compartment_requests);
+    if (server.compartment_socket >= 0) close(server.compartment_socket);
+    if (server.compartment_socket_path[0]) unlink(server.compartment_socket_path);
     sleep_logind_destroy(sleep);
     if (server.audio_timer) {
         wl_event_source_remove(server.audio_timer);
@@ -5549,7 +5697,7 @@ cleanup:
     if (status != EXIT_SUCCESS && server.desktop_session_status == 0) {
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
-    struct session_exit_child retiring[MAX_WINDOW_SHARES + 9] = {
+    struct session_exit_child retiring[MAX_WINDOW_SHARES + MAX_COMPARTMENT_VIEWS + 9] = {
         { server.desktop_session_pid, "Desktop shell" },
         { server.polkit_agent_pid, "Desktop authentication agent" },
         { server.audio_pid, "Audio shortcut" },
@@ -5585,6 +5733,12 @@ cleanup:
         server.xwayland = NULL;
     }
 #endif
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
+        const pid_t pid = server.compartment_views[i].pid;
+        if (pid <= 0) continue;
+        kill(-pid, SIGKILL);
+        retiring[retiring_count++] = (struct session_exit_child){pid, "Compartment viewer"};
+    }
     clear_pointer_constraint(&server);
     if (server.pointer_constraints) {
         wl_list_remove(&server.new_pointer_constraint.link);
