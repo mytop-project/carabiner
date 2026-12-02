@@ -134,6 +134,10 @@ static bool parse_mode(const char *value, struct output_settings *settings) {
 
 static bool parse_settings(struct output_settings *settings, const char *whitespace, char **remainder) {
     const char *x = strtok_r(NULL, whitespace, remainder);
+    if (x && strcmp(x, "disabled") == 0) {
+        settings->disabled = true;
+        return strtok_r(NULL, whitespace, remainder) == NULL;
+    }
     const char *y = strtok_r(NULL, whitespace, remainder);
     if (!parse_position(x, &settings->x) || !parse_position(y, &settings->y)) {
         return false;
@@ -205,7 +209,7 @@ struct output_config *output_config_load(void) {
         }
         struct output_settings settings = {0};
         if (!parse_settings(&settings, whitespace, &remainder)) {
-            wlr_log(WLR_ERROR, "Ignoring Mytop output-layout line %zu: expected CONNECTOR X Y [scale=NUM] [rotation=DEGREES] [mode=WIDTHxHEIGHT@MILLIHZ]",
+            wlr_log(WLR_ERROR, "Ignoring Mytop output-layout line %zu: expected CONNECTOR disabled or CONNECTOR X Y [scale=NUM] [rotation=DEGREES] [mode=WIDTHxHEIGHT@MILLIHZ]",
                 line_number);
             continue;
         }
