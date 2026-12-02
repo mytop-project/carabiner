@@ -2932,6 +2932,21 @@ static bool touch_layout_coordinates(struct device *device, double x, double y,
     return isfinite(*lx) && isfinite(*ly);
 }
 
+static void focus_input_target(struct server *server, struct focus_target *target,
+        struct wlr_surface *surface) {
+    if (server->locked) {
+        if (surface) {
+            focus_lock_surface(server, wlr_surface_get_root_surface(surface));
+        }
+    } else if (target && target->window) {
+        focus_window(server, target->window);
+    } else if (target && target->layer && !exclusive_layer(server)
+            && target->layer->handle->current.keyboard_interactive
+                == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
+        focus_layer(server, target->layer);
+    }
+}
+
 static void touch_down(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_down);
     const struct wlr_touch_down_event *event = data;
@@ -2980,15 +2995,7 @@ static void touch_down(struct wl_listener *listener, void *data) {
     listen_wayland(&node->events.destroy, &contact->node_destroy, touch_node_destroyed);
     listen_wayland(&surface->events.unmap, &contact->surface_unmap, touch_surface_unmapped);
 
-    if (server->locked) {
-        focus_lock_surface(server, wlr_surface_get_root_surface(surface));
-    } else if (target && target->window) {
-        focus_window(server, target->window);
-    } else if (target && target->layer && !exclusive_layer(server)
-            && target->layer->handle->current.keyboard_interactive
-                == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
-        focus_layer(server, target->layer);
-    }
+    focus_input_target(server, target, surface);
 }
 
 static void touch_up(struct wl_listener *listener, void *data) {
@@ -3177,17 +3184,7 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         struct wlr_surface *surface = NULL;
         double sx, sy;
         struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
-        if (server->locked) {
-            if (surface) {
-                focus_lock_surface(server, wlr_surface_get_root_surface(surface));
-            }
-        } else if (target && target->window) {
-            focus_window(server, target->window);
-        } else if (target && target->layer && !exclusive_layer(server)
-                && target->layer->handle->current.keyboard_interactive
-                    == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
-            focus_layer(server, target->layer);
-        }
+        focus_input_target(server, target, surface);
     }
     wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button, event->state);
     if (server->grabbed_window && server->seat->pointer_state.button_count == 0) {
