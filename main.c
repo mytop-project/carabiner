@@ -2380,13 +2380,17 @@ static void recover_floating_window(struct window *window) {
     }
     if (area.width <= 0 || area.height <= 0) return;
     int x = area.x, y = area.y;
-    if (stays_on_output) {
-        if (wlr_box_contains_point(&area, node->x, node->y)) {
-            return;
+    if (stays_on_output && wlr_box_contains_point(&area, node->x, node->y)) {
+        return;
+    }
+    if (tracked) {
+        struct wlr_box origin = area;
+        if (!stays_on_output) {
+            wlr_output_layout_get_box(server->layout, tracked->handle, &origin);
         }
         const struct wlr_box geometry = window_layout_box(window);
-        x += display_relative_offset(node->x, area.x, area.width, geometry.width);
-        y += display_relative_offset(node->y, area.y, area.height, geometry.height);
+        x += display_relative_offset(node->x, origin.x, area.width, geometry.width);
+        y += display_relative_offset(node->y, origin.y, area.height, geometry.height);
     }
     if (server->grabbed_window == window) {
         finish_window_grab(server);
