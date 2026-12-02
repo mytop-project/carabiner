@@ -215,10 +215,21 @@ struct child_process {
     const char *open_home_command;
 };
 
+struct window_size_limits {
+    int32_t min_width, min_height, max_width, max_height;
+};
+
+struct window_geometry_ops {
+    struct wlr_box (*get)(const struct window *window);
+    struct window_size_limits (*get_limits)(const struct window *window);
+    void (*request_size)(struct window *window, int width, int height);
+};
+
 struct window {
     struct server *server;
     struct wlr_surface *surface;
     struct wlr_xdg_toplevel *handle;
+    const struct window_geometry_ops *geometry;
     struct wlr_scene_tree *tree;
     struct focus_target target;
     struct wl_list mapped_link;
@@ -306,13 +317,20 @@ static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
 static void stop_capture(struct server *server);
 
+static struct wlr_box window_layout_box(const struct window *window) {
+    struct wlr_box box = window->geometry->get(window);
+    box.x = window->tree->node.x;
+    box.y = window->tree->node.y;
+    return box;
+}
+
 static bool window_intersects_output(const struct window *window, const struct output *output) {
     if (!output->handle->enabled) return false;
     struct wlr_box bounds;
     wlr_output_layout_get_box(window->server->layout, output->handle, &bounds);
-    const struct wlr_box geometry = window->handle->base->geometry;
-    const int64_t x = window->tree->node.x;
-    const int64_t y = window->tree->node.y;
+    const struct wlr_box geometry = window_layout_box(window);
+    const int64_t x = geometry.x;
+    const int64_t y = geometry.y;
     return bounds.width > 0 && bounds.height > 0 && geometry.width > 0 && geometry.height > 0
         && x < (int64_t)bounds.x + bounds.width && x + geometry.width > bounds.x
         && y < (int64_t)bounds.y + bounds.height && y + geometry.height > bounds.y;
@@ -1799,7 +1817,7 @@ static void recover_floating_window(struct window *window) {
         if (wlr_box_contains_point(&area, node->x, node->y)) {
             return;
         }
-        const struct wlr_box geometry = window->handle->base->geometry;
+        const struct wlr_box geometry = window_layout_box(window);
         x += display_relative_offset(node->x, area.x, area.width, geometry.width);
         y += display_relative_offset(node->y, area.y, area.height, geometry.height);
     }
@@ -1834,7 +1852,7 @@ static void configure_window_on_output(struct window *window, struct output *out
     }
     window->configured_area = area;
     position_window(window, area.x, area.y);
-    wlr_xdg_toplevel_set_size(window->handle, area.width, area.height);
+    window->geometry->request_size(window, area.width, area.height);
 }
 
 static void update_window_area(struct window *window) {
@@ -1885,11 +1903,7 @@ static void move_window_to_display(struct window *window, bool backwards) {
     if (!target) return;
     if (server->grabbed_window == window) finish_window_grab(server);
     window->resize_anchor_edges = WLR_EDGE_NONE;
-    struct wlr_box floating = window->maximized ? window->restored : window->handle->base->geometry;
-    if (!window->maximized) {
-        floating.x = node->x;
-        floating.y = node->y;
-    }
+    struct wlr_box floating = window->maximized ? window->restored : window_layout_box(window);
     int x = target->usable.x;
     int y = target->usable.y;
     if (current) {
@@ -1919,24 +1933,22 @@ static void restore_floating_window(struct window *window) {
     }
     if (previous) {
         const struct wlr_box area = previous->usable;
-        const struct wlr_xdg_toplevel_state *constraints = &window->handle->current;
+        const struct window_size_limits limits = window->geometry->get_limits(window);
         if (restore.width > area.width) {
-            restore.width = constraints->min_width > area.width ? constraints->min_width : area.width;
+            restore.width = limits.min_width > area.width ? limits.min_width : area.width;
         }
         if (restore.height > area.height) {
-            restore.height = constraints->min_height > area.height ? constraints->min_height : area.height;
+            restore.height = limits.min_height > area.height ? limits.min_height : area.height;
         }
         restore.x = area.x + display_relative_offset(restore.x, area.x, area.width, restore.width);
         restore.y = area.y + display_relative_offset(restore.y, area.y, area.height, restore.height);
     }
     position_window(window, restore.x, restore.y);
-    wlr_xdg_toplevel_set_size(window->handle, restore.width, restore.height);
+    window->geometry->request_size(window, restore.width, restore.height);
 }
 
 static void remember_floating_window(struct window *window) {
-    window->restored = window->handle->base->geometry;
-    window->restored.x = window->tree->node.x;
-    window->restored.y = window->tree->node.y;
+    window->restored = window_layout_box(window);
 }
 
 static void maximize_window(struct window *window, bool maximize) {
@@ -2057,9 +2069,7 @@ static void request_resize(struct wl_listener *listener, void *data) {
         return;
     }
     server->resize_edges = event->edges;
-    server->resize_origin = window->handle->base->geometry;
-    server->resize_origin.x = window->tree->node.x;
-    server->resize_origin.y = window->tree->node.y;
+    server->resize_origin = window_layout_box(window);
     window->resize_anchor = server->resize_origin;
     window->resize_anchor_edges = event->edges & (WLR_EDGE_LEFT | WLR_EDGE_TOP);
     server->resize_width = server->resize_origin.width;
@@ -2090,7 +2100,7 @@ static void window_map(struct wl_listener *listener, void *data) {
     int offset = 24 + (wl_list_length(&server->mapped_windows) % 8) * 24;
     int x_offset = offset < box.width / 4 ? offset : box.width / 4;
     int y_offset = offset < box.height / 4 ? offset : box.height / 4;
-    const struct wlr_box geometry = window->handle->base->geometry;
+    const struct wlr_box geometry = window_layout_box(window);
     position_window(window,
         box.x + display_relative_offset(x_offset, 0, box.width, geometry.width),
         box.y + display_relative_offset(y_offset, 0, box.height, geometry.height));
@@ -2252,6 +2262,30 @@ static void new_decoration(struct wl_listener *listener, void *data) {
     choose_decoration_mode(decoration);
 }
 
+static struct wlr_box xdg_window_geometry(const struct window *window) {
+    return window->handle->base->geometry;
+}
+
+static struct window_size_limits xdg_window_size_limits(const struct window *window) {
+    const struct wlr_xdg_toplevel_state *state = &window->handle->current;
+    return (struct window_size_limits){
+        .min_width = state->min_width,
+        .min_height = state->min_height,
+        .max_width = state->max_width,
+        .max_height = state->max_height,
+    };
+}
+
+static void xdg_window_request_size(struct window *window, int width, int height) {
+    wlr_xdg_toplevel_set_size(window->handle, width, height);
+}
+
+static const struct window_geometry_ops xdg_window_geometry_ops = {
+    .get = xdg_window_geometry,
+    .get_limits = xdg_window_size_limits,
+    .request_size = xdg_window_request_size,
+};
+
 static void new_toplevel(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_toplevel);
     struct wlr_xdg_toplevel *handle = data;
@@ -2262,6 +2296,7 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     }
     window->server = server;
     window->handle = handle;
+    window->geometry = &xdg_window_geometry_ops;
     window->surface = handle->base->surface;
     struct wlr_scene_tree *container = wlr_scene_tree_create(server->layers[WINDOWS]);
     if (!container) {
@@ -3110,25 +3145,25 @@ static int layout_coordinate(double coordinate) {
 static void resize_window(struct server *server) {
     struct window *window = server->grabbed_window;
     const struct wlr_box origin = server->resize_origin;
-    const struct wlr_xdg_toplevel_state *hint = &window->handle->current;
+    const struct window_size_limits limits = window->geometry->get_limits(window);
     double dx = server->cursor->x - server->move_offset_x - origin.x;
     double dy = server->cursor->y - server->move_offset_y - origin.y;
     const uint32_t edges = server->resize_edges;
     int width = origin.width, height = origin.height;
     if (edges & (WLR_EDGE_LEFT | WLR_EDGE_RIGHT)) {
         width = clamp_window_size(origin.width + (edges & WLR_EDGE_LEFT ? -dx : dx),
-            hint->min_width, hint->max_width);
+            limits.min_width, limits.max_width);
     }
     if (edges & (WLR_EDGE_TOP | WLR_EDGE_BOTTOM)) {
         height = clamp_window_size(origin.height + (edges & WLR_EDGE_TOP ? -dy : dy),
-            hint->min_height, hint->max_height);
+            limits.min_height, limits.max_height);
     }
     if (width == server->resize_width && height == server->resize_height) {
         return;
     }
     server->resize_width = width;
     server->resize_height = height;
-    wlr_xdg_toplevel_set_size(window->handle, width, height);
+    window->geometry->request_size(window, width, height);
 }
 
 static void pointer_motion(struct server *server, uint32_t time) {
