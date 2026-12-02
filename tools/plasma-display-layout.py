@@ -42,10 +42,15 @@ def convert(snapshot):
         raise ValueError("Lavender cannot preserve mirrored displays")
     if not active or len({row["name"] for row in active}) != len(active):
         raise ValueError("Expected unique names for the active displays")
+    settings = [setting(row) for row in active]
+    # Some snapshots report coincident displays without explicit clone metadata.
+    origins = {(row["pos"]["x"], row["pos"]["y"]) for row in active}
+    if len(origins) != len(active):
+        raise ValueError("Lavender cannot preserve displays with the same origin")
     primary = [row["name"] for row in active if row["priority"] == 1]
     if len(primary) != 1:
         raise ValueError("Expected exactly one primary display")
-    return "\n".join(setting(row) for row in active), primary[0]
+    return "\n".join(settings), primary[0]
 
 
 def main():
