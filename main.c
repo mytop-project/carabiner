@@ -5316,42 +5316,31 @@ cleanup:
     if (status != EXIT_SUCCESS && server.desktop_session_status == 0) {
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
-    if (server.locker_pid) {
-        kill(server.locker_pid, SIGTERM);
-    }
-    if (server.panel_pid) {
-        kill(server.panel_pid, SIGTERM);
-    }
-    if (server.polkit_agent_pid) {
-        kill(server.polkit_agent_pid, SIGTERM);
-    }
-    if (server.notifications_pid) {
-        kill(server.notifications_pid, SIGTERM);
-    }
-    if (server.desktop_session_pid) {
-        kill(server.desktop_session_pid, SIGTERM);
-    }
-    if (server.session_menu_pid) {
-        kill(server.session_menu_pid, SIGTERM);
-    }
-    cancel_touches(&server);
-    stop_portal(&server);
-    stop_all_shares(&server);
-    struct session_exit_child retiring[MAX_WINDOW_SHARES + 3] = {
+    struct session_exit_child retiring[MAX_WINDOW_SHARES + 9] = {
         { server.desktop_session_pid, "Desktop shell" },
         { server.polkit_agent_pid, "Desktop authentication agent" },
         { server.audio_pid, "Audio shortcut" },
+        { server.locker_pid, "Session locker" },
+        { server.panel_pid, "Desktop panel" },
+        { server.notifications_pid, "Notifications daemon" },
+        { server.session_menu_pid, "Session menu" },
     };
+    size_t retiring_count = 7;
+    for (size_t i = 0; i < retiring_count; i++) {
+        if (retiring[i].pid > 0) kill(retiring[i].pid, SIGTERM);
+    }
+    retiring[retiring_count++] = (struct session_exit_child){ server.activation_pid, "Desktop activation helper" };
+    retiring[retiring_count++] = (struct session_exit_child){ server.portal_pid, "ScreenCast backend" };
+    cancel_touches(&server);
+    stop_portal(&server);
+    stop_all_shares(&server);
     for (size_t i = 0; i < server.share_count; i++) {
         struct window_share *share = &server.shares[i];
         if (share->stop_timer) {
             wl_event_source_remove(share->stop_timer);
             share->stop_timer = NULL;
         }
-        retiring[3 + i] = (struct session_exit_child){ share->pid, "Window sharing client" };
-    }
-    if (server.audio_pid) {
-        kill(server.audio_pid, SIGTERM);
+        retiring[retiring_count++] = (struct session_exit_child){ share->pid, "Window sharing client" };
     }
 #if WLR_HAS_XWAYLAND
     if (server.xwayland) {
@@ -5367,7 +5356,7 @@ cleanup:
         wl_list_remove(&server.constraint_keyboard_focus.link);
     }
     wl_display_destroy_clients(server.display);
-    finish_session_children(retiring, 3 + server.share_count);
+    finish_session_children(retiring, retiring_count);
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server.children, link) {
         wl_list_remove(&child->link);
