@@ -154,20 +154,20 @@ Unsupported frames close the grant before another capture is sent.
 
 ### Portal output capture prerequisite
 
-A session supervisor can pass `--portal-capture-fd FD` with its end of a
-connected Unix stream socket for a trusted ScreenCast backend. This
-requires a configured session locker. The other endpoint belongs only to
-the supervised backend as `WAYLAND_SOCKET`. Only that Wayland client can
+A session supervisor can pass an absolute `--portal-capture-launcher PATH`
+and `--portal-capture-backend PATH` for a trusted ScreenCast backend. This
+requires a configured session locker. The compositor creates a socket
+pair and passes only the backend end as `WAYLAND_SOCKET`. Only that Wayland client can
 bind the output capture source and its image-copy manager. It can list
 outputs and allocate shared memory. It has no access to seats, clipboard,
 the locker, or Windowcast's one-window grant.
 
 Locking or disconnecting destroys the private connection and its capture
-resources. This initial interface takes one connection at session startup
-and has no way to attach another while the compositor is running.
-Keep ScreenCast disabled until a supervised portal provides
-an explicit chooser, publishes only the approved PipeWire stream, and
-handles new requests and backend exit through the session lifecycle.
+resources, then terminates the backend process group, including a chooser
+that has not closed. After unlock, the compositor waits for the old
+backend to exit before giving a new backend a new socket. Old portal
+sessions cannot survive this handoff. An unexpected exit while unlocked
+does not trigger a restart loop.
 
 The inactive `packaging/portal-capture-draft/start-wlr-portal` launcher
 expects the supervisor to pass the capture descriptor as `WAYLAND_SOCKET`
@@ -179,10 +179,10 @@ configuration that times out or cancels without selecting an output.
 The strict backend rejects unreadable configuration and one-line choices
 that do not match a monitor. It ignores restore tokens, requires each new
 session to pass the chooser, and serves ScreenCast without Screenshot.
-The draft chooser is bounded by a 60-second timeout with a forced stop
-after two more seconds. The backend's chooser wait is synchronous. Before
-enabling the portal, the supervisor must stop the backend and chooser
-when the private connection is revoked instead of waiting for that timeout.
+The chooser also has a 60-second timeout, with a forced stop after two
+more seconds. Keep ScreenCast disabled until an active-capture indicator
+is wired and the chooser, PipeWire access, and lock and unlock are verified
+with a request or stream in progress.
 
 Any local client in this session can create a layer overlay and request
 exclusive keyboard focus. The seat clipboard is also session-wide. Use this
