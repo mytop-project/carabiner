@@ -123,6 +123,9 @@ cp %{SOURCE2} wlroots/protocol/
 # The Fedora bindir has no spaces, so it needs no Desktop Entry quoting.
 sed -i 's|^Exec="\([^"]*\)" |Exec=\1 |' \
     %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop
+grep -Fx 'Exec=%{_bindir}/mytop-session --native-plasma' \
+    %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop
+test -x %{buildroot}%{_bindir}/mytop-session
 %endif
 %if 0%{?with_obs_capture_draft}
 install -D -m 755 packaging/portal-capture-draft/start-wlr-portal %{buildroot}%{_datadir}/mytop-obs-capture-draft/start-wlr-portal
