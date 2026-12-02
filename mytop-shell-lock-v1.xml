@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="mytop_shell_lock_v1">
-  <interface name="mytop_shell_lock_v1" version="1">
+  <interface name="mytop_shell_lock_v1" version="2">
     <description summary="request a lock from the compositor's private desktop shell">
       The compositor owns authentication and handles the request with its configured
       session locker. This interface is available only on the private desktop
@@ -9,5 +9,11 @@
     <request name="lock">
       <description summary="lock the native session"/>
     </request>
+    <event name="active" since="2">
+      <description summary="current session lock state">
+        Sent on bind and whenever the compositor changes the session lock state.
+      </description>
+      <arg name="locked" type="uint" summary="1 when locked, 0 when unlocked"/>
+    </event>
   </interface>
 </protocol>

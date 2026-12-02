@@ -228,6 +228,7 @@ struct server {
     struct wl_client *lock_client;
     struct wl_client *panel_client;
     struct wl_global *shell_lock_global;
+    struct wl_list shell_lock_resources;
     struct workspace_server *workspaces;
     struct wlr_foreign_toplevel_manager_v1 *taskbar;
     struct wlr_session_lock_v1 *lock;
@@ -1328,7 +1329,16 @@ static void set_locked(struct server *server, bool locked) {
         stop_portal(server);
     }
     cancel_touches(server);
+    const bool lock_changed = server->locked != locked;
     server->locked = locked;
+    if (lock_changed) {
+        struct wl_resource *resource;
+        wl_resource_for_each(resource, &server->shell_lock_resources) {
+            if (wl_resource_get_version(resource) >= MYTOP_SHELL_LOCK_V1_ACTIVE_SINCE_VERSION) {
+                mytop_shell_lock_v1_send_active(resource, locked);
+            }
+        }
+    }
     if (locked) {
         revoke_activation_tokens(server);
     }
@@ -4633,6 +4643,10 @@ static const struct mytop_shell_lock_v1_interface shell_lock_requests = {
     .lock = shell_lock_request,
 };
 
+static void destroy_shell_lock_resource(struct wl_resource *resource) {
+    wl_list_remove(wl_resource_get_link(resource));
+}
+
 static void bind_shell_lock(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     struct server *server = data;
     if (client != server->panel_client) {
@@ -4644,7 +4658,11 @@ static void bind_shell_lock(struct wl_client *client, void *data, uint32_t versi
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(resource, &shell_lock_requests, server, NULL);
+    wl_resource_set_implementation(resource, &shell_lock_requests, server, destroy_shell_lock_resource);
+    wl_list_insert(&server->shell_lock_resources, wl_resource_get_link(resource));
+    if (version >= MYTOP_SHELL_LOCK_V1_ACTIVE_SINCE_VERSION) {
+        mytop_shell_lock_v1_send_active(resource, server->locked);
+    }
 }
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
@@ -5114,6 +5132,7 @@ int main(int argc, char *argv[]) {
     wl_list_init(&server.outputs);
     wl_list_init(&server.layer_surfaces);
     wl_list_init(&server.lock_surfaces);
+    wl_list_init(&server.shell_lock_resources);
     wl_list_init(&server.children);
     server.display = wl_display_create();
     if (!server.display) {
@@ -5204,7 +5223,7 @@ int main(int argc, char *argv[]) {
         }
     }
     if (server.private_desktop_session && server.locker) {
-        server.shell_lock_global = wl_global_create(server.display, &mytop_shell_lock_v1_interface, 1,
+        server.shell_lock_global = wl_global_create(server.display, &mytop_shell_lock_v1_interface, 2,
             &server, bind_shell_lock);
         if (!server.shell_lock_global) {
             goto cleanup;
