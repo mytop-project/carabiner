@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="mytop_shell_lock_v1">
+  <interface name="mytop_shell_lock_v1" version="1">
+    <description summary="request a lock from the compositor's private desktop shell">
+      The compositor owns authentication and handles the request with its configured
+      session locker. This interface is available only on the private desktop
+      connection. It provides no access to lock surfaces or unlock operations.
+    </description>
+    <request name="lock">
+      <description summary="lock the native session"/>
+    </request>
+  </interface>
+</protocol>

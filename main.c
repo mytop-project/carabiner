@@ -62,6 +62,7 @@
 #include "output_order.h"
 #include "session_process.h"
 #include "window_capture.h"
+#include "mytop-shell-lock-v1-server-protocol.h"
 #include "workspace_server.h"
 
 struct window;
@@ -186,6 +187,7 @@ struct server {
     struct wlr_session_lock_manager_v1 *lock_manager;
     struct wl_client *lock_client;
     struct wl_client *panel_client;
+    struct wl_global *shell_lock_global;
     struct workspace_server *workspaces;
     struct wlr_foreign_toplevel_manager_v1 *taskbar;
     struct wlr_session_lock_v1 *lock;
@@ -4088,6 +4090,31 @@ static void start_drag(struct wl_listener *listener, void *data) {
     }
 }
 
+static void shell_lock_request(struct wl_client *client, struct wl_resource *resource) {
+    struct server *server = wl_resource_get_user_data(resource);
+    if (client == server->panel_client && server->private_desktop_session && server->locker) {
+        start_child(server, server->locker, LOCKER_CHILD);
+    }
+}
+
+static const struct mytop_shell_lock_v1_interface shell_lock_requests = {
+    .lock = shell_lock_request,
+};
+
+static void bind_shell_lock(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct server *server = data;
+    if (client != server->panel_client) {
+        wl_client_post_implementation_error(client, "Mytop shell lock is restricted to the private desktop session");
+        return;
+    }
+    struct wl_resource *resource = wl_resource_create(client, &mytop_shell_lock_v1_interface, version, id);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &shell_lock_requests, server, NULL);
+}
+
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
     bool capture_global = window_capture_controls_global(server->capture, global);
@@ -4104,6 +4131,9 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
 #endif
     if (server->lock_manager && global == server->lock_manager->global) {
         return client == server->lock_client;
+    }
+    if (global == server->shell_lock_global) {
+        return client == server->panel_client;
     }
     if (global == workspace_server_global(server->workspaces)) {
         return client == server->panel_client;
@@ -4438,6 +4468,13 @@ int main(int argc, char *argv[]) {
             wlr_log(WLR_ERROR, "Could not create the panel workspace interface");
         }
         if (server.private_desktop_session && (!server.taskbar || !server.workspaces)) {
+            goto cleanup;
+        }
+    }
+    if (server.private_desktop_session && server.locker) {
+        server.shell_lock_global = wl_global_create(server.display, &mytop_shell_lock_v1_interface, 1,
+            &server, bind_shell_lock);
+        if (!server.shell_lock_global) {
             goto cleanup;
         }
     }
