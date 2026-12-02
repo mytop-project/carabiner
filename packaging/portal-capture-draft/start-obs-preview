@@ -85,11 +85,14 @@ bus_guid=${bus_address#"$bus_prefix,guid="}
 
 cleanup() {
     local group
-    for group in $(jobs -p); do
+    local -a groups
+    mapfile -t groups < <(jobs -p)
+    for group in "${groups[@]}"; do
         kill -TERM -- "-$group" 2>/dev/null || :
     done
     sleep 0.5
-    for group in $(jobs -p); do
+    # The shell may forget a completed leader while its descendants still run.
+    for group in "${groups[@]}"; do
         kill -KILL -- "-$group" 2>/dev/null || :
     done
     wait || :
