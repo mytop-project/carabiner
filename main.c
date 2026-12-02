@@ -780,6 +780,9 @@ static bool commit_output_configuration(struct wlr_output *output, bool enabled,
         wlr_output_state_set_scale(&state, settings && settings->scale ? settings->scale : default_scale);
         if (settings && settings->has_transform) {
             wlr_output_state_set_transform(&state, settings->transform);
+        } else if (!settings && output->transform != WL_OUTPUT_TRANSFORM_NORMAL) {
+            // A fallback may re-enable an output with its previous rotation.
+            wlr_output_state_set_transform(&state, WL_OUTPUT_TRANSFORM_NORMAL);
         }
         if (mode) {
             wlr_output_state_set_mode(&state, mode);
