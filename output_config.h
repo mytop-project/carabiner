@@ -8,6 +8,7 @@ struct output_config;
 
 struct output_settings {
     int x, y;
+    int priority;
     float scale;
     int mode_width, mode_height, mode_refresh;
     bool disabled, has_transform;

@@ -989,6 +989,7 @@ static void new_output(struct wl_listener *listener, void *data) {
     output->server = server;
     output->handle = handle;
     output->deferred_enable = server->locked;
+    output->order_entry.priority = settings ? settings->priority : 0;
     wl_list_insert(server->outputs.prev, &output->link);
     listen_wayland(&handle->events.frame, &output->frame, output_frame);
     listen_wayland(&handle->events.present, &output->present, output_present);

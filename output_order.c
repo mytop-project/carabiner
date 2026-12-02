@@ -128,6 +128,9 @@ static bool precedes(const struct output_order *order,
             return first_preferred;
         }
     }
+    if (first->enabled && first->priority != second->priority) {
+        return first->priority > 0 && (second->priority == 0 || first->priority < second->priority);
+    }
     return strcmp(first->name, second->name) < 0;
 }
 

@@ -8,6 +8,7 @@ struct output_order;
 struct output_order_entry {
     struct wl_list link;
     const char *name;
+    int priority;
     bool published, enabled;
 };
 

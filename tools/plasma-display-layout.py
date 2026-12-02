@@ -36,7 +36,11 @@ def setting(output):
     rate = round(mode["refreshRate"] * 1000)
     if any(type(value) is not int or not 0 < value < 2**31 for value in (width, height, rate)):
         raise ValueError(f"Invalid current mode for {name}")
-    return f"{name} {x} {y} scale={scale:.8f} rotation={rotation} mode={width}x{height}@{rate}"
+    priority = output["priority"]
+    if type(priority) is not int or not 0 <= priority <= 32768:
+        raise ValueError(f"Invalid output priority for {name}")
+    order = f" priority={priority}" if priority else ""
+    return f"{name} {x} {y} scale={scale:.8f} rotation={rotation} mode={width}x{height}@{rate}{order}"
 
 
 def convert(snapshot):
