@@ -188,6 +188,7 @@ struct server {
     struct wl_list lock_surfaces;
     struct wl_list children;
     const char *display_socket, *locker, *terminal, *launcher, *runner, *wpctl;
+    bool launcher_takes_output;
     const char *x11_display;
 #if WLR_HAS_XWAYLAND
     bool enable_xwayland, require_xwayland;
@@ -1451,7 +1452,7 @@ static void new_lock(struct wl_listener *listener, void *data) {
 static bool attach_lock_client(struct server *server, int fd);
 static bool attach_panel_client(struct server *server, int fd);
 
-enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, POLKIT_AGENT_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD, SESSION_MENU_CHILD,
+enum child_kind { APP_CHILD, LAUNCHER_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, POLKIT_AGENT_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD, SESSION_MENU_CHILD,
     VOLUME_UP_CHILD, VOLUME_DOWN_CHILD, MUTE_CHILD, MIC_MUTE_CHILD };
 
 static void start_child(struct server *server, const char *path, enum child_kind kind) {
@@ -1494,7 +1495,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
         "PLASMA_PLATFORM", "QT_QUICK_CONTROLS_MOBILE",
     };
     char *command[8 + sizeof(desktop_variables) / sizeof(desktop_variables[0])] = {(char *)path, NULL};
-    const char *x11_display = kind == APP_CHILD || kind == DESKTOP_SESSION_CHILD ||
+    const char *x11_display = kind == APP_CHILD || kind == LAUNCHER_CHILD || kind == DESKTOP_SESSION_CHILD ||
         kind == OPEN_HOME_CHILD || kind == ACTIVATION_ENVIRONMENT_CHILD ? server->x11_display : NULL;
     if (kind == PANEL_CHILD && server->panel_config) {
         command[1] = "--config";
@@ -1521,6 +1522,14 @@ static void start_child(struct server *server, const char *path, enum child_kind
                     command[next++] = desktop_variables[i];
                 }
             }
+        }
+    } else if (kind == LAUNCHER_CHILD && server->launcher_takes_output) {
+        struct window *focused = keyboard_focused_window(server);
+        struct wlr_output *output = focused
+            ? wlr_output_layout_output_at(server->layout, focused->tree->node.x, focused->tree->node.y)
+            : wlr_output_layout_output_at(server->layout, server->cursor->x, server->cursor->y);
+        if (output && output->enabled) {
+            command[1] = output->name;
         }
     } else if (kind == OPEN_HOME_CHILD) {
         command[1] = getenv("HOME");
@@ -3866,6 +3875,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         enum child_kind kind = APP_CHILD;
         if (lock_shortcut) {
             kind = LOCKER_CHILD;
+        } else if (shortcut == LAUNCHER_KEY) {
+            kind = LAUNCHER_CHILD;
         } else if (shortcut == EXIT_KEY) {
             kind = SESSION_MENU_CHILD;
         }
@@ -5069,8 +5080,10 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->locker = value;
         } else if (strcmp(name, "--terminal") == 0 && !server->terminal) {
             server->terminal = value;
-        } else if (strcmp(name, "--launcher") == 0 && !server->launcher) {
+        } else if (!server->launcher &&
+                (strcmp(name, "--launcher") == 0 || strcmp(name, "--launcher-output") == 0)) {
             server->launcher = value;
+            server->launcher_takes_output = strcmp(name, "--launcher-output") == 0;
         } else if (strcmp(name, "--runner") == 0 && !server->runner) {
             server->runner = value;
         } else if (strcmp(name, "--wpctl") == 0 && !server->wpctl) {
@@ -5134,7 +5147,7 @@ int main(int argc, char *argv[]) {
     bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
-            "[--launcher PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
+            "[--launcher PATH | --launcher-output PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--polkit-agent PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... "
