@@ -842,9 +842,8 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
     struct wlr_output_mode *closest = NULL;
     if (enabled && settings && settings->mode_width) {
         struct wlr_output_mode *mode;
-        // Display settings can round 59.94 Hz to 60 Hz. Prefer an exact match
-        // and only consider modes at the requested resolution.
-        long long closest_delta = 101;
+        // Keep the requested resolution when its exact refresh is unavailable.
+        long long closest_delta = LLONG_MAX;
         wl_list_for_each(mode, &output->modes, link) {
             if (mode->width != settings->mode_width || mode->height != settings->mode_height) {
                 continue;
