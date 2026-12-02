@@ -145,6 +145,7 @@ struct compartment_view {
     socklen_t requester_size;
     struct wl_event_source *startup_timer;
     struct wl_client *client;
+    struct window *window;
     struct wl_listener destroy;
 };
 
@@ -345,6 +346,7 @@ struct window_ops {
 
 struct window {
     struct server *server;
+    struct compartment_view *compartment_view;
     struct wlr_surface *surface;
     struct wlr_xdg_toplevel *handle;
     const struct window_ops *ops;
@@ -2197,6 +2199,12 @@ static void start_window_share(struct server *server, struct window *target) {
         wlr_log(WLR_INFO, "Select a supported window in an unlocked session before sharing it");
         return;
     }
+    const struct compartment_view *view = target->compartment_view;
+    if (view && (view->window != target || view->startup_timer ||
+            view->client != wl_resource_get_client(target->surface->resource))) {
+        wlr_log(WLR_INFO, "This compartment viewer is not ready for sharing");
+        return;
+    }
     if (!capture_window_on_output(target)) {
         wlr_log(WLR_INFO, "Move the window onto an enabled output before sharing it");
         return;
@@ -2915,14 +2923,11 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
     const struct focus_target *target = parent_contents ? parent_contents->node.parent->node.data : NULL;
     map_window(window, target ? target->window : NULL,
         window->handle->requested.maximized, window->handle->requested.fullscreen);
-    struct server *server = window->server;
-    struct wl_client *client = wl_resource_get_client(window->surface->resource);
-    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
-        struct compartment_view *view = &server->compartment_views[i];
-        if (view->client != client || !view->startup_timer) continue;
-        finish_compartment_start(view, server->locked ? "locked" : "accepted");
-        if (server->locked && view->pid > 0) kill(-view->pid, SIGKILL);
-        break;
+    struct compartment_view *view = window->compartment_view;
+    if (view && view->startup_timer) {
+        const bool locked = window->server->locked;
+        finish_compartment_start(view, locked ? "locked" : "accepted");
+        if (locked && view->pid > 0) kill(-view->pid, SIGKILL);
     }
 }
 
@@ -3000,6 +3005,9 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     struct window_share *share = share_for_window(window->server, window);
     if (share) {
         stop_capture(share);
+    }
+    if (window->compartment_view) {
+        window->compartment_view->window = NULL;
     }
     drop_taskbar_window(window);
     if (window->server->grabbed_window == window) {
@@ -3148,6 +3156,18 @@ static const struct window_ops xdg_window_ops = {
 static void new_toplevel(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_toplevel);
     struct wlr_xdg_toplevel *handle = data;
+    struct compartment_view *view = NULL;
+    struct wl_client *client = wl_resource_get_client(handle->resource);
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
+        if (server->compartment_views[i].client == client) {
+            view = &server->compartment_views[i];
+            break;
+        }
+    }
+    if (view && view->window) {
+        wlr_xdg_toplevel_send_close(handle);
+        return;
+    }
     struct window *window = calloc(1, sizeof(*window));
     if (!window) {
         wl_resource_post_no_memory(handle->resource);
@@ -3169,6 +3189,10 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
         wlr_scene_node_destroy(&container->node);
         free(window);
         return;
+    }
+    if (view) {
+        view->window = window;
+        window->compartment_view = view;
     }
     window->tree = container;
     window->target.window = window;
@@ -4955,7 +4979,8 @@ static const char *start_compartment_view(struct server *server, char *id, char 
         bool serial, const struct sockaddr_un *sender, socklen_t sender_size) {
     struct compartment_view *view = NULL;
     for (size_t i = server->compartment_view_count; i < MAX_COMPARTMENT_VIEWS; i++) {
-        if (!server->compartment_views[i].pid && !server->compartment_views[i].client) {
+        if (!server->compartment_views[i].pid && !server->compartment_views[i].client &&
+                !server->compartment_views[i].window) {
             view = &server->compartment_views[i];
             break;
         }
