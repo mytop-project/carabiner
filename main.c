@@ -4174,6 +4174,23 @@ static bool attach_panel_client(struct server *server, int fd) {
     return true;
 }
 
+static void finish_desktop_session(pid_t pid) {
+    if (pid <= 0) return;
+    // Give the desktop shell time to disconnect from the shared user bus.
+    // Bound the wait so a stuck shell cannot hold up the next login.
+    const struct timespec interval = { .tv_nsec = 25 * 1000 * 1000L };
+    for (unsigned attempt = 0; attempt < 50; ++attempt) {
+        pid_t result = waitpid(pid, NULL, WNOHANG);
+        if (result == pid || (result < 0 && errno != EINTR)) return;
+        if (attempt == 39) {
+            wlr_log(WLR_INFO, "Desktop session did not exit after SIGTERM, stopping it");
+            kill(pid, SIGKILL);
+        }
+        nanosleep(&interval, NULL);
+    }
+    wlr_log(WLR_ERROR, "Desktop session did not finish before logout");
+}
+
 static int stop(int signal, void *data) {
     (void)signal;
     wl_display_terminate(data);
@@ -4552,6 +4569,7 @@ cleanup:
     }
 #endif
     wl_display_destroy_clients(server.display);
+    finish_desktop_session(server.desktop_session_pid);
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server.children, link) {
         wl_list_remove(&child->link);
