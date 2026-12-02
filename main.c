@@ -1276,6 +1276,7 @@ static void start_portal(struct server *server);
 
 static void set_locked(struct server *server, bool locked) {
     if (locked) {
+        server->audio_pending = 0;
         clear_pointer_constraint(server);
         stop_capture(server);
         server->portal_restart_pending = false;
