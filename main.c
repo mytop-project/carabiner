@@ -83,6 +83,7 @@ enum shortcut_key {
     FULLSCREEN_KEY = 1 << 9, WORKSPACE_KEY = 1 << 10, CAPTURE_KEY = 1 << 15,
     NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17, ALT_CLOSE_KEY = 1 << 18,
     RUNNER_KEY = 1 << 19, PLASMA_LOCK_KEY = 1 << 20,
+    VOLUME_UP_KEY = 1 << 21, VOLUME_DOWN_KEY = 1 << 22, MUTE_KEY = 1 << 23,
 };
 
 #define WORKSPACE_COUNT 5
@@ -97,6 +98,9 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_ENTER: return TERMINAL_KEY;
     case KEY_D: return LAUNCHER_KEY;
     case KEY_SPACE: return RUNNER_KEY;
+    case KEY_VOLUMEUP: return VOLUME_UP_KEY;
+    case KEY_VOLUMEDOWN: return VOLUME_DOWN_KEY;
+    case KEY_MUTE: return MUTE_KEY;
     case KEY_E: return EXIT_KEY;
     case KEY_TAB: return SWITCH_KEY;
     case KEY_Q: return CLOSE_KEY;
@@ -149,7 +153,7 @@ struct server {
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
     struct wl_list children;
-    const char *display_socket, *locker, *terminal, *launcher, *runner;
+    const char *display_socket, *locker, *terminal, *launcher, *runner, *wpctl;
     const char *x11_display;
 #if WLR_HAS_XWAYLAND
     bool enable_xwayland;
@@ -1274,7 +1278,8 @@ static void new_lock(struct wl_listener *listener, void *data) {
 static bool attach_lock_client(struct server *server, int fd);
 static bool attach_panel_client(struct server *server, int fd);
 
-enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD, SESSION_MENU_CHILD };
+enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD, SESSION_MENU_CHILD,
+    VOLUME_UP_CHILD, VOLUME_DOWN_CHILD, MUTE_CHILD };
 
 static void start_child(struct server *server, const char *path, enum child_kind kind) {
     if (kind == PANEL_CHILD && (server->panel_pid || server->panel_client)) {
@@ -1346,6 +1351,16 @@ static void start_child(struct server *server, const char *path, enum child_kind
     } else if (kind == OPEN_HOME_CHILD) {
         command[1] = getenv("HOME");
         child->open_home_command = path;
+    } else if (kind == VOLUME_UP_CHILD || kind == VOLUME_DOWN_CHILD) {
+        command[1] = "set-volume";
+        command[2] = "--limit";
+        command[3] = "1.0";
+        command[4] = "@DEFAULT_AUDIO_SINK@";
+        command[5] = kind == VOLUME_UP_CHILD ? "5%+" : "5%-";
+    } else if (kind == MUTE_CHILD) {
+        command[1] = "set-mute";
+        command[2] = "@DEFAULT_AUDIO_SINK@";
+        command[3] = "toggle";
     }
     int error = spawn_session_client(&child->pid, command, server->display_socket, x11_display,
         connection[0], connection[1]);
@@ -3370,6 +3385,14 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         }
         return true;
     }
+    if (!server->locked && server->wpctl && modifiers == 0 &&
+            (shortcut == VOLUME_UP_KEY || shortcut == VOLUME_DOWN_KEY || shortcut == MUTE_KEY)) {
+        enum child_kind kind = shortcut == MUTE_KEY ? MUTE_CHILD
+            : shortcut == VOLUME_UP_KEY ? VOLUME_UP_CHILD : VOLUME_DOWN_CHILD;
+        device->swallowed_shortcuts |= shortcut;
+        start_child(server, server->wpctl, kind);
+        return true;
+    }
     const char *program = NULL;
     const bool lock_shortcut = shortcut == LOCK_KEY
         || (shortcut == PLASMA_LOCK_KEY && server->plasma_lock_shortcut);
@@ -4245,6 +4268,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->launcher = value;
         } else if (strcmp(name, "--runner") == 0 && !server->runner) {
             server->runner = value;
+        } else if (strcmp(name, "--wpctl") == 0 && !server->wpctl) {
+            server->wpctl = value;
         } else if (strcmp(name, "--panel") == 0 && !server->panel) {
             server->panel = value;
             server->panel_requires_config = true;
@@ -4292,7 +4317,7 @@ int main(int argc, char *argv[]) {
     bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
-            "[--launcher PATH] [--runner PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
+            "[--launcher PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]"
