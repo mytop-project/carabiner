@@ -17,6 +17,12 @@
 #include <wayland-server-protocol.h>
 #include <wlr/backend.h>
 #include <wlr/backend/wayland.h>
+#include <wlr/config.h>
+#if WLR_HAS_XWAYLAND
+#include <wlr/xwayland/server.h>
+#include <wlr/xwayland/shell.h>
+#include <wlr/xwayland/xwayland.h>
+#endif
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
@@ -137,6 +143,12 @@ struct server {
     struct wl_list lock_surfaces;
     struct wl_list children;
     const char *display_socket, *locker, *terminal, *launcher;
+    const char *x11_display;
+#if WLR_HAS_XWAYLAND
+    bool enable_xwayland;
+    struct wlr_xwayland *xwayland;
+    struct wl_listener new_xwayland_surface;
+#endif
     const char *panel, *panel_config, *panel_style;
     bool panel_requires_config;
     bool panel_recovery_attempted, panel_recovery_pending;
@@ -227,11 +239,13 @@ struct window_ops {
     struct wlr_box (*get_geometry)(const struct window *window);
     struct window_size_limits (*get_limits)(const struct window *window);
     void (*request_size)(struct window *window, int width, int height);
+    void (*set_position)(struct window *window, int x, int y);
     bool (*is_activated)(const struct window *window);
     void (*set_activated)(struct window *window, bool activated);
     struct window_identity (*get_identity)(const struct window *window);
     void (*request_close)(struct window *window);
     void (*set_suspended)(struct window *window, bool suspended);
+    void (*set_minimized)(struct window *window, bool minimized);
     void (*set_maximized)(struct window *window, bool maximized);
     void (*set_fullscreen)(struct window *window, bool fullscreen);
     void (*schedule_configure)(struct window *window);
@@ -259,6 +273,12 @@ struct window {
     struct wl_listener request_minimize;
     struct wl_listener title_changed, app_id_changed;
     struct wl_listener task_activate, task_minimize, task_maximize, task_close, task_destroy;
+#if WLR_HAS_XWAYLAND
+    struct wlr_xwayland_surface *xsurface;
+    struct window *xwayland_popup_parent;
+    bool xwayland_activated;
+    struct wl_listener associate, dissociate, request_configure, set_geometry, set_override_redirect, tree_destroy;
+#endif
 };
 
 struct layer {
@@ -371,6 +391,13 @@ static void position_window(struct window *window, int x, int y);
 static struct wlr_surface *popup_root_surface(struct wlr_surface *surface) {
     while (surface) {
         surface = wlr_surface_get_root_surface(surface);
+#if WLR_HAS_XWAYLAND
+        struct wlr_xwayland_surface *xsurface = wlr_xwayland_surface_try_from_wlr_surface(surface);
+        struct window *xwindow = xsurface ? xsurface->data : NULL;
+        if (xwindow && xwindow->xwayland_popup_parent) {
+            return xwindow->xwayland_popup_parent->surface;
+        }
+#endif
         struct wlr_xdg_surface *xdg = wlr_xdg_surface_try_from_wlr_surface(surface);
         if (!xdg || xdg->role != WLR_XDG_SURFACE_ROLE_POPUP || !xdg->popup) {
             return surface;
@@ -806,13 +833,15 @@ static void update_window_suspension(struct window *window) {
     if (suspended && server->capture_window == window) {
         stop_capture(server);
     }
-    window->ops->set_suspended(window, suspended);
+    if (window->ops->set_suspended) {
+        window->ops->set_suspended(window, suspended);
+    }
     sync_taskbar_window(window);
 }
 
 static void finish_window_grab(struct server *server) {
     struct window *window = server->grabbed_window;
-    if (window && server->resize_edges && window->surface->mapped) {
+    if (window && window->handle && server->resize_edges && window->surface->mapped) {
         window->resize_final_serial = wlr_xdg_toplevel_set_resizing(window->handle, false);
         window->resize_ending = true;
     }
@@ -834,6 +863,9 @@ static void minimize_window(struct window *window) {
     }
     cancel_window_touches(window);
     window->minimized = true;
+    if (window->ops->set_minimized) {
+        window->ops->set_minimized(window, true);
+    }
     wl_list_remove(&window->mapped_link);
     wl_list_insert(&server->mapped_windows, &window->mapped_link);
     wlr_scene_node_set_enabled(&window->tree->node, false);
@@ -853,6 +885,9 @@ static void minimize_window(struct window *window) {
 static void restore_window(struct window *window) {
     if (window->minimized) {
         window->minimized = false;
+        if (window->ops->set_minimized) {
+            window->ops->set_minimized(window, false);
+        }
         wlr_scene_node_set_enabled(&window->tree->node, true);
         update_window_suspension(window);
     }
@@ -1166,7 +1201,9 @@ static void start_child(struct server *server, const char *path, enum child_kind
         "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "QT_ACCESSIBILITY", "XDG_MENU_PREFIX",
         "PLASMA_PLATFORM", "QT_QUICK_CONTROLS_MOBILE",
     };
-    char *command[7 + sizeof(desktop_variables) / sizeof(desktop_variables[0])] = {(char *)path, NULL};
+    char *command[8 + sizeof(desktop_variables) / sizeof(desktop_variables[0])] = {(char *)path, NULL};
+    const char *x11_display = kind == APP_CHILD || kind == DESKTOP_SESSION_CHILD ||
+        kind == OPEN_HOME_CHILD || kind == ACTIVATION_ENVIRONMENT_CHILD ? server->x11_display : NULL;
     if (kind == PANEL_CHILD && server->panel_config) {
         command[1] = "--config";
         command[2] = (char *)server->panel_config;
@@ -1181,6 +1218,9 @@ static void start_child(struct server *server, const char *path, enum child_kind
         command[4] = "XDG_SESSION_TYPE";
         command[5] = "XDG_SESSION_DESKTOP";
         size_t next = 6;
+        if (x11_display) {
+            command[next++] = "DISPLAY";
+        }
         for (size_t i = 0; i < sizeof(desktop_variables) / sizeof(desktop_variables[0]); i++) {
             if (getenv(desktop_variables[i])) {
                 command[next++] = desktop_variables[i];
@@ -1190,7 +1230,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
         command[1] = getenv("HOME");
         child->open_home_command = path;
     }
-    int error = spawn_session_client(&child->pid, command, server->display_socket,
+    int error = spawn_session_client(&child->pid, command, server->display_socket, x11_display,
         connection[0], connection[1]);
     if (connection[1] >= 0) {
         close(connection[1]);
@@ -1546,7 +1586,7 @@ static void toggle_capture(struct server *server) {
         return;
     }
     struct window *target = keyboard_focused_window(server);
-    if (!target || !window_capture_capable(target->handle)) {
+    if (!target || !target->handle || !window_capture_capable(target->handle)) {
         wlr_log(WLR_INFO, "Focus a supported window before sharing it");
         return;
     }
@@ -1578,7 +1618,7 @@ static void toggle_capture(struct server *server) {
         return;
     }
     char *command[] = {(char *)server->capture_command, NULL};
-    int result = spawn_session_client(&child->pid, command, NULL,
+    int result = spawn_session_client(&child->pid, command, NULL, NULL,
         connection[0], connection[1]);
     close(connection[1]);
     if (result) {
@@ -1749,6 +1789,9 @@ static void sync_taskbar_output(struct window *window) {
 
 static void position_window(struct window *window, int x, int y) {
     wlr_scene_node_set_position(&window->tree->node, x, y);
+    if (window->ops->set_position) {
+        window->ops->set_position(window, x, y);
+    }
     struct server *server = window->server;
     if (server->capture_window == window && server->capture_indicator) {
         wlr_scene_node_set_position(&server->capture_indicator->node, x, y);
@@ -1870,7 +1913,8 @@ static void configure_window_on_output(struct window *window, struct output *out
 static void update_window_area(struct window *window) {
     struct wlr_scene_node *node = &window->tree->node;
     struct server *server = window->server;
-    struct wlr_output *preferred = window->fullscreen ? window->ops->fullscreen_output(window) : NULL;
+    struct wlr_output *preferred = window->fullscreen && window->ops->fullscreen_output
+        ? window->ops->fullscreen_output(window) : NULL;
     struct output *output = output_for(server, preferred);
     if (!output || !output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)) {
         output = window->fullscreen ? window_output(server, node->x, node->y)
@@ -1967,7 +2011,9 @@ static void maximize_window(struct window *window, bool maximize) {
     if (window->fullscreen) {
         // Fullscreen keeps its current geometry. Remember the state to restore.
         window->maximized = maximize;
-        window->ops->schedule_configure(window);
+        if (window->ops->schedule_configure) {
+            window->ops->schedule_configure(window);
+        }
         return;
     }
     if (maximize != window->maximized) {
@@ -2399,6 +2445,315 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     listen_wayland(&handle->events.set_title, &window->title_changed, window_title_changed);
     listen_wayland(&handle->events.set_app_id, &window->app_id_changed, window_app_id_changed);
 }
+
+#if WLR_HAS_XWAYLAND
+static void configure_xwayland(struct window *window, int x, int y, int width, int height) {
+    wlr_xwayland_surface_configure(window->xsurface,
+        x < INT16_MIN ? INT16_MIN : x > INT16_MAX ? INT16_MAX : x,
+        y < INT16_MIN ? INT16_MIN : y > INT16_MAX ? INT16_MAX : y,
+        width < 1 ? 1 : width > UINT16_MAX ? UINT16_MAX : width,
+        height < 1 ? 1 : height > UINT16_MAX ? UINT16_MAX : height);
+}
+
+static struct wlr_box xwayland_window_geometry(const struct window *window) {
+    return (struct wlr_box){.width = window->xsurface->width, .height = window->xsurface->height};
+}
+
+static struct window_size_limits xwayland_window_size_limits(const struct window *window) {
+    const xcb_size_hints_t *hints = window->xsurface->size_hints;
+    struct window_size_limits limits = {0};
+    if (hints && (hints->flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE)) {
+        limits.min_width = hints->min_width;
+        limits.min_height = hints->min_height;
+    }
+    if (hints && (hints->flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE)) {
+        limits.max_width = hints->max_width;
+        limits.max_height = hints->max_height;
+    }
+    return limits;
+}
+
+static void xwayland_window_request_size(struct window *window, int width, int height) {
+    configure_xwayland(window, window->tree->node.x, window->tree->node.y, width, height);
+}
+
+static void xwayland_window_set_position(struct window *window, int x, int y) {
+    configure_xwayland(window, x, y, window->xsurface->width, window->xsurface->height);
+}
+
+static bool xwayland_window_is_activated(const struct window *window) {
+    return window->xwayland_activated;
+}
+
+static void xwayland_window_set_activated(struct window *window, bool activated) {
+    window->xwayland_activated = activated && !window->server->locked;
+    wlr_xwayland_surface_activate(window->xsurface, window->xwayland_activated);
+}
+
+static struct window_identity xwayland_window_identity(const struct window *window) {
+    return (struct window_identity){.title = window->xsurface->title, .app_id = window->xsurface->class};
+}
+
+static void xwayland_window_request_close(struct window *window) {
+    wlr_xwayland_surface_close(window->xsurface);
+}
+
+static void xwayland_window_set_suspended(struct window *window, bool suspended) {
+    if (suspended && window->xwayland_activated) {
+        xwayland_window_set_activated(window, false);
+    }
+}
+
+static void xwayland_window_set_minimized(struct window *window, bool minimized) {
+    wlr_xwayland_surface_set_minimized(window->xsurface, minimized);
+}
+
+static void xwayland_window_set_maximized(struct window *window, bool maximized) {
+    wlr_xwayland_surface_set_maximized(window->xsurface, maximized, maximized);
+}
+
+static void xwayland_window_set_fullscreen(struct window *window, bool fullscreen) {
+    wlr_xwayland_surface_set_fullscreen(window->xsurface, fullscreen);
+}
+
+static const struct window_ops xwayland_window_ops = {
+    .get_geometry = xwayland_window_geometry,
+    .get_limits = xwayland_window_size_limits,
+    .request_size = xwayland_window_request_size,
+    .set_position = xwayland_window_set_position,
+    .is_activated = xwayland_window_is_activated,
+    .set_activated = xwayland_window_set_activated,
+    .get_identity = xwayland_window_identity,
+    .request_close = xwayland_window_request_close,
+    .set_suspended = xwayland_window_set_suspended,
+    .set_minimized = xwayland_window_set_minimized,
+    .set_maximized = xwayland_window_set_maximized,
+    .set_fullscreen = xwayland_window_set_fullscreen,
+};
+
+static void place_xwayland_popup(struct window *window) {
+    const struct window *parent = window->xwayland_popup_parent;
+    if (parent && window->tree) {
+        wlr_scene_node_set_position(&window->tree->node,
+            window->xsurface->x - parent->tree->node.x, window->xsurface->y - parent->tree->node.y);
+    }
+}
+
+static void xwayland_set_geometry(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, set_geometry);
+    if (window->xsurface->override_redirect) {
+        place_xwayland_popup(window);
+    } else if (window->tree) {
+        sync_taskbar_output(window);
+    }
+}
+
+static void xwayland_request_configure(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, request_configure);
+    const struct wlr_xwayland_surface_configure_event *event = data;
+    struct wlr_xwayland_surface *surface = window->xsurface;
+    int x = event->mask & XCB_CONFIG_WINDOW_X ? event->x : surface->x;
+    int y = event->mask & XCB_CONFIG_WINDOW_Y ? event->y : surface->y;
+    int width = event->mask & XCB_CONFIG_WINDOW_WIDTH ? event->width : surface->width;
+    int height = event->mask & XCB_CONFIG_WINDOW_HEIGHT ? event->height : surface->height;
+    if (window->tree && window->surface->mapped && !surface->override_redirect) {
+        const struct wlr_box box = window_layout_box(window);
+        if (window->fullscreen || window->maximized) {
+            const struct wlr_box area = window->configured_area;
+            configure_xwayland(window, box.x, box.y,
+                area.width > 0 ? area.width : box.width, area.height > 0 ? area.height : box.height);
+            return;
+        }
+        // X11 may choose its own floating dimensions. The compositor owns placement.
+        x = box.x;
+        y = box.y;
+    }
+    configure_xwayland(window, x, y, width, height);
+}
+
+static void xwayland_tree_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, tree_destroy);
+    window->tree = NULL;
+    window->xwayland_popup_parent = NULL;
+    wl_list_remove(&window->tree_destroy.link);
+}
+
+static void xwayland_window_map(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, map);
+    struct wlr_xwayland_surface *surface = window->xsurface;
+    if (!window->tree) {
+        return;
+    }
+    struct window *parent = surface->parent ? surface->parent->data : NULL;
+    if (parent && (!parent->tree || wl_list_empty(&parent->mapped_link))) {
+        parent = NULL;
+    }
+    if (!surface->override_redirect) {
+        map_window(window, parent, surface->maximized_vert && surface->maximized_horz, surface->fullscreen);
+        return;
+    }
+    if (!parent) {
+        parent = keyboard_focused_window(window->server);
+        if (parent && !parent->xsurface) {
+            parent = NULL;
+        }
+    }
+    if (parent) {
+        window->xwayland_popup_parent = parent;
+        window->tree->node.data = &parent->target;
+        wlr_scene_node_reparent(&window->tree->node, parent->tree);
+        place_xwayland_popup(window);
+        wlr_scene_node_set_enabled(&window->tree->node, true);
+    }
+}
+
+static void xwayland_window_unmap(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, unmap);
+    if (!wl_list_empty(&window->mapped_link)) {
+        unmap_window(window);
+    }
+    window->xwayland_activated = false;
+    if (window->tree) {
+        wlr_scene_node_set_enabled(&window->tree->node, false);
+        if (window->xwayland_popup_parent) {
+            window->xwayland_popup_parent = NULL;
+            window->tree->node.data = &window->target;
+            wlr_scene_node_reparent(&window->tree->node, window->server->layers[WINDOWS]);
+        }
+    }
+}
+
+static void xwayland_override_redirect_changed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, set_override_redirect);
+    if (window->surface && window->surface->mapped && window->tree) {
+        xwayland_window_unmap(&window->unmap, NULL);
+        xwayland_window_map(&window->map, NULL);
+    }
+}
+
+static void xwayland_associate(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, associate);
+    window->surface = window->xsurface->surface;
+    listen_wayland(&window->surface->events.map, &window->map, xwayland_window_map);
+    listen_wayland(&window->surface->events.unmap, &window->unmap, xwayland_window_unmap);
+    window->tree = wlr_scene_tree_create(window->server->layers[WINDOWS]);
+    if (!window->tree) {
+        wl_resource_post_no_memory(window->surface->resource);
+        return;
+    }
+    window->tree->node.data = &window->target;
+    listen_wayland(&window->tree->node.events.destroy, &window->tree_destroy, xwayland_tree_destroyed);
+    wlr_scene_node_set_enabled(&window->tree->node, false);
+    if (!wlr_scene_subsurface_tree_create(window->tree, window->surface)) {
+        wlr_scene_node_destroy(&window->tree->node);
+        wl_resource_post_no_memory(window->surface->resource);
+        return;
+    }
+    if (window->surface->mapped) {
+        xwayland_window_map(&window->map, NULL);
+    }
+}
+
+static void xwayland_detach(struct window *window) {
+    if (!window->surface) {
+        return;
+    }
+    xwayland_window_unmap(&window->unmap, NULL);
+    wl_list_remove(&window->map.link);
+    wl_list_remove(&window->unmap.link);
+    if (window->tree) {
+        wlr_scene_node_destroy(&window->tree->node);
+    }
+    window->surface = NULL;
+}
+
+static void xwayland_dissociate(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, dissociate);
+    xwayland_detach(window);
+}
+
+static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, destroy);
+    xwayland_detach(window);
+    window->xsurface->data = NULL;
+    wl_list_remove(&window->associate.link);
+    wl_list_remove(&window->dissociate.link);
+    wl_list_remove(&window->destroy.link);
+    wl_list_remove(&window->title_changed.link);
+    wl_list_remove(&window->app_id_changed.link);
+    wl_list_remove(&window->request_configure.link);
+    wl_list_remove(&window->request_maximize.link);
+    wl_list_remove(&window->request_fullscreen.link);
+    wl_list_remove(&window->request_minimize.link);
+    wl_list_remove(&window->set_geometry.link);
+    wl_list_remove(&window->set_override_redirect.link);
+    free(window);
+}
+
+static void xwayland_request_maximize(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_maximize);
+    if (!wl_list_empty(&window->mapped_link)) {
+        maximize_window(window, window->xsurface->maximized_vert && window->xsurface->maximized_horz);
+    }
+}
+
+static void xwayland_request_fullscreen(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_fullscreen);
+    if (!wl_list_empty(&window->mapped_link)) {
+        fullscreen_window(window, window->xsurface->fullscreen);
+    }
+}
+
+static void xwayland_request_minimize(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, request_minimize);
+    const struct wlr_xwayland_minimize_event *event = data;
+    if (wl_list_empty(&window->mapped_link)) {
+        return;
+    }
+    if (event->minimize) {
+        minimize_window(window);
+    } else if (window->minimized && !window->server->locked && !window->server->focused_layer
+            && window->workspace == window->server->workspace) {
+        activate_task(window);
+    }
+}
+
+static void new_xwayland_surface(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_xwayland_surface);
+    struct wlr_xwayland_surface *surface = data;
+    struct window *window = calloc(1, sizeof(*window));
+    if (!window) {
+        return;
+    }
+    window->server = server;
+    window->xsurface = surface;
+    window->ops = &xwayland_window_ops;
+    window->target.window = window;
+    surface->data = window;
+    wl_list_init(&window->mapped_link);
+    listen_wayland(&surface->events.associate, &window->associate, xwayland_associate);
+    listen_wayland(&surface->events.dissociate, &window->dissociate, xwayland_dissociate);
+    listen_wayland(&surface->events.destroy, &window->destroy, xwayland_destroy_window);
+    listen_wayland(&surface->events.request_configure, &window->request_configure, xwayland_request_configure);
+    listen_wayland(&surface->events.request_maximize, &window->request_maximize, xwayland_request_maximize);
+    listen_wayland(&surface->events.request_fullscreen, &window->request_fullscreen, xwayland_request_fullscreen);
+    listen_wayland(&surface->events.request_minimize, &window->request_minimize, xwayland_request_minimize);
+    listen_wayland(&surface->events.set_title, &window->title_changed, window_title_changed);
+    listen_wayland(&surface->events.set_class, &window->app_id_changed, window_app_id_changed);
+    listen_wayland(&surface->events.set_geometry, &window->set_geometry, xwayland_set_geometry);
+    listen_wayland(&surface->events.set_override_redirect, &window->set_override_redirect, xwayland_override_redirect_changed);
+}
+#endif
 
 static void fit_popup_to_display(struct popup *popup) {
     struct server *server = popup->server;
@@ -3436,6 +3791,11 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     if (capture_global) {
         return false;
     }
+#if WLR_HAS_XWAYLAND
+    if (server->xwayland && server->xwayland->shell_v1 && global == server->xwayland->shell_v1->global) {
+        return server->xwayland->server && client == server->xwayland->server->client;
+    }
+#endif
     if (server->lock_manager && global == server->lock_manager->global) {
         return client == server->lock_client;
     }
@@ -3554,6 +3914,10 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             *lock_fd = fd;
+#if WLR_HAS_XWAYLAND
+        } else if (strcmp(name, "--xwayland") == 0 && !server->enable_xwayland && strcmp(value, "on") == 0) {
+            server->enable_xwayland = true;
+#endif
         } else if (strcmp(name, "--touch-output") == 0 && !server->touch_output) {
             if (!*value) {
                 return false;
@@ -3643,7 +4007,11 @@ int main(int argc, char *argv[]) {
             "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
-            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]\n");
+            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]"
+#if WLR_HAS_XWAYLAND
+            " [--xwayland on]"
+#endif
+            "\n");
         return help ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (!server.output_scale) {
@@ -3707,9 +4075,10 @@ int main(int argc, char *argv[]) {
     struct wlr_xdg_foreign_registry *foreign_registry = wlr_xdg_foreign_registry_create(server.display);
     struct wlr_xdg_decoration_manager_v1 *decorations = wlr_xdg_decoration_manager_v1_create(server.display);
     struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 4);
+    struct wlr_compositor *compositor;
     if (!xdg || !server.activation || !cursor_shape || !decorations || !layer_shell || !foreign_registry
             || !wlr_xdg_foreign_v2_create(server.display, foreign_registry)
-            || !wlr_compositor_create(server.display, 5, server.renderer)
+            || !(compositor = wlr_compositor_create(server.display, 5, server.renderer))
             || !wlr_subcompositor_create(server.display)
             || !wlr_viewporter_create(server.display)
             || !wlr_fractional_scale_manager_v1_create(server.display, 1)
@@ -3741,7 +4110,19 @@ int main(int argc, char *argv[]) {
             goto cleanup;
         }
     }
-    if (server.lock_manager || server.workspaces || server.taskbar || server.capture) {
+#if WLR_HAS_XWAYLAND
+    if (server.enable_xwayland) {
+        server.xwayland = wlr_xwayland_create(server.display, compositor, true);
+        if (!server.xwayland) {
+            wlr_log(WLR_ERROR, "Could not initialize the XWayland preview");
+            goto cleanup;
+        }
+        server.x11_display = server.xwayland->display_name;
+        wlr_xwayland_set_seat(server.xwayland, server.seat);
+        listen_wayland(&server.xwayland->events.new_surface, &server.new_xwayland_surface, new_xwayland_surface);
+    }
+#endif
+    if (server.lock_manager || server.workspaces || server.taskbar || server.capture || server.x11_display) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
 
@@ -3785,6 +4166,9 @@ int main(int argc, char *argv[]) {
         reset_idle_lock(&server);
     }
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
+    if (server.x11_display) {
+        printf("DISPLAY=%s\n", server.x11_display);
+    }
     fflush(stdout);
     if (server.activation_environment) {
         server.activation_timer = wl_event_loop_add_timer(loop, finish_activation, &server);
@@ -3840,6 +4224,13 @@ cleanup:
         server.capture_stop_timer = NULL;
         kill(server.capture_pid, SIGKILL);
     }
+#if WLR_HAS_XWAYLAND
+    if (server.xwayland) {
+        wl_list_remove(&server.new_xwayland_surface.link);
+        wlr_xwayland_destroy(server.xwayland);
+        server.xwayland = NULL;
+    }
+#endif
     wl_display_destroy_clients(server.display);
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server.children, link) {

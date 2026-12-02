@@ -16,7 +16,10 @@ BuildRequires:  pkgconfig(wayland-protocols) >= 1.39
 BuildRequires:  pkgconfig(wayland-scanner)
 BuildRequires:  pkgconfig(wayland-server)
 BuildRequires:  pkgconfig(wlroots-0.19)
+BuildRequires:  pkgconfig(xcb-icccm)
+BuildRequires:  pkgconfig(xcb-ewmh)
 BuildRequires:  pkgconfig(xkbcommon)
+Suggests:       xorg-x11-server-Xwayland
 
 %description
 Mytop's standalone Wayland compositor for native Linux desktops.

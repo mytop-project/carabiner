@@ -46,6 +46,21 @@ The nested example starts from an existing Wayland session. Direct DRM
 operation needs a usable seat and graphics device. For a display-less run,
 wlroots accepts `WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1`.
 
+### X11 applications
+
+When wlroots is built with XWayland, `mytop-compositor --xwayland on`
+enables a lazy XWayland server for trusted local X11 applications. On
+Fedora the optional runtime package is `xorg-x11-server-Xwayland`.
+Mytop prints its new `DISPLAY` and passes it to its desktop shell and
+application launchers. The compositor does not forward a parent
+`DISPLAY` or pass its X11 display to the locker or capture client.
+
+The desktop manages floating X11 windows and their associated popups,
+and supports focus, close, minimize, maximize and fullscreen. X11
+applications share the session's legacy X server. Use a separate
+display and socket namespace for isolated workloads. X11 window capture
+and client-initiated interactive move or resize are outside this preview.
+
 On a direct session, `--touch-output NAME` ties touch devices without an
 output association to a named display such as `eDP-1`. Their input waits
 until that display is connected and enabled.
