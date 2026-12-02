@@ -1490,6 +1490,7 @@ static bool start_desktop_components(struct server *server) {
         if (!server->desktop_session_pid) {
             return false;
         }
+        wlr_log(WLR_INFO, "Started desktop session %s", server->desktop_session);
     }
     if (server->panel) {
         start_child(server, server->panel, PANEL_CHILD);
@@ -5101,6 +5102,7 @@ int main(int argc, char *argv[]) {
         }
         reset_idle_lock(&server);
     }
+    wlr_log(WLR_INFO, "Mytop compositor listening on %s", server.display_socket);
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
     if (server.x11_display) {
         printf("DISPLAY=%s\n", server.x11_display);
