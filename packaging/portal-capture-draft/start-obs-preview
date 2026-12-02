@@ -112,11 +112,19 @@ unset WAYLAND_SOCKET DISPLAY SWAYSOCK PIPEWIRE_CONFIG_DIR PIPEWIRE_CONFIG_PREFIX
     PIPEWIRE_NO_CONFIG PIPEWIRE_DAEMON DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
 mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 
+required_jobs=()
+declare -A service_names=()
+
+track_service() {
+    required_jobs+=("$1")
+    service_names[$1]=$2
+}
+
 check_preview_services() {
     local pid
     for pid in "${required_jobs[@]}"; do
         if ! kill -0 "$pid" 2>/dev/null; then
-            fail "A required OBS preview process exited during startup (PID $pid)."
+            fail "${service_names[$pid]} exited during OBS preview startup."
         fi
     done
 }
@@ -151,25 +159,25 @@ screencast_ready() {
 }
 
 /usr/bin/pipewire -c "$assets/pipewire-preview.conf" &
-required_jobs=("$!")
+track_service "$!" "PipeWire"
 wait_for 'private PipeWire' test -S "$PIPEWIRE_RUNTIME_DIR/$PIPEWIRE_CORE"
 /usr/bin/wireplumber --profile=policy &
-required_jobs+=("$!")
+track_service "$!" "WirePlumber"
 /usr/libexec/xdg-permission-store &
-required_jobs+=("$!")
+track_service "$!" "Permission store"
 wait_for 'private permission store' has_owner org.freedesktop.impl.portal.PermissionStore
 
 WAYLAND_DISPLAY="$parent_display" WLR_BACKENDS=wayland WLR_WL_OUTPUTS=1 \
     "$compositor" --locker /usr/bin/swaylock \
     --portal-capture-launcher "$assets/start-wlr-portal" --portal-capture-backend "$backend" \
     > "$work/compositor.out" &
-required_jobs+=("$!")
+track_service "$!" "Mytop compositor"
 wait_for 'nested Wayland display' nested_ready
 export WAYLAND_DISPLAY="$nested"
 wait_for 'strict private capture backend' has_owner org.freedesktop.impl.portal.desktop.mytop
 
 XDG_DESKTOP_PORTAL_DIR="$assets" /usr/libexec/xdg-desktop-portal &
-required_jobs+=("$!")
+track_service "$!" "Desktop portal"
 wait_for 'monitor ScreenCast portal' screencast_ready
 
 check_preview_services
@@ -182,8 +190,17 @@ else
     QT_QPA_PLATFORM=wayland "$obs" --multi --safe-mode &
 fi
 # Keep recording across the lifetime of apps opened in the preview.
-required_jobs+=("$!")
+track_service "$!" "OBS"
 if (( $# )); then
     QT_QPA_PLATFORM=wayland "$@" &
 fi
-wait -n "${required_jobs[@]}"
+exit_status=0
+wait -n -p stopped "${required_jobs[@]}" || exit_status=$?
+if [[ -z ${stopped:-} ]]; then
+    check_preview_services
+    fail 'Could not monitor the required OBS preview processes.'
+fi
+if [[ ${service_names[$stopped]} != OBS ]]; then
+    fail "${service_names[$stopped]} exited during the OBS preview (status $exit_status)."
+fi
+exit "$exit_status"
