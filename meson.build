@@ -77,12 +77,25 @@ foreign_toplevel_code = custom_target(
   output: 'ext-foreign-toplevel-list-v1-protocol.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
+portal_indicator_xml = 'mytop-portal-capture-indicator-v1.xml'
+portal_indicator_header = custom_target(
+  'portal-indicator-header',
+  input: portal_indicator_xml,
+  output: 'mytop-portal-capture-indicator-v1-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+portal_indicator_code = custom_target(
+  'portal-indicator-code',
+  input: portal_indicator_xml,
+  output: 'mytop-portal-capture-indicator-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
 
 executable(
   'mytop-compositor',
   ['main.c', 'session_process.c', 'workspace_server.c', 'window_capture.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
-   foreign_toplevel_code] + protocol_headers,
+   foreign_toplevel_code, portal_indicator_header, portal_indicator_code] + protocol_headers,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'],
   install: true,

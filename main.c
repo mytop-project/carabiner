@@ -61,6 +61,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "session_process.h"
+#include "mytop-portal-capture-indicator-v1-server-protocol.h"
 #include "window_capture.h"
 #include "workspace_server.h"
 
@@ -166,6 +167,7 @@ struct server {
     struct window_capture *capture;
     struct wlr_ext_output_image_capture_source_manager_v1 *portal_output_source;
     struct wlr_ext_image_copy_capture_manager_v1 *portal_copy;
+    struct wl_global *portal_indicator_manager;
     struct wlr_xdg_output_manager_v1 *output_manager;
     struct wl_client *portal_client;
     struct wl_listener portal_client_destroy;
@@ -208,6 +210,9 @@ struct output {
     struct server *server;
     struct wlr_output *handle;
     struct wlr_box usable;
+    struct wlr_scene_tree *portal_indicator;
+    struct wlr_scene_rect *portal_edges[4];
+    size_t portal_capture_count;
     struct wl_list link;
     uint32_t lock_frame_seq;
     bool lock_frame_pending, lock_frame_presented, deferred_enable;
@@ -362,6 +367,8 @@ static void recover_floating_windows(struct server *server);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
 static void stop_capture(struct server *server);
+static void stop_portal(struct server *server);
+static void update_portal_indicators(struct server *server);
 
 static struct wlr_box window_layout_box(const struct window *window) {
     struct wlr_box box = window->ops->get_geometry(window);
@@ -554,6 +561,7 @@ static void layout_changed(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, layout_change);
     cancel_layout_gestures(server);
     check_capture_output(server);
+    update_portal_indicators(server);
     arrange_layers(server);
     recover_floating_windows(server);
     sync_taskbar_windows(server);
@@ -640,6 +648,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     }
     check_capture_output(output->server);
     if (geometry_changed) {
+        update_portal_indicators(output->server);
         // The absolute touch mapping can change without a layout move.
         cancel_layout_gestures(output->server);
         arrange_layers(output->server);
@@ -660,6 +669,9 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
+    if (output->portal_capture_count) {
+        stop_portal(output->server);
+    }
     cancel_layout_gestures(output->server);
     wl_list_remove(&output->link);
     // Evaluate the grant before desktop recovery moves its window to another display.
@@ -1111,7 +1123,6 @@ static void note_input_activity(struct server *server) {
 
 static void recover_panel(struct server *server);
 static void start_portal(struct server *server);
-static void stop_portal(struct server *server);
 
 static void set_locked(struct server *server, bool locked) {
     if (locked) {
@@ -1588,24 +1599,78 @@ static int reap_children(int signal, void *data) {
     return 0;
 }
 
-static bool size_capture_indicator(struct server *server, struct window *window) {
-    const struct wlr_box bounds = window->handle->base->geometry;
+static bool size_capture_edges(struct wlr_scene_rect *const edges[4], struct wlr_box bounds) {
     const int thickness = 4;
     if (bounds.width < 2 * thickness || bounds.height < 2 * thickness) {
         return false;
     }
-    const struct wlr_box edges[] = {
+    const struct wlr_box positions[] = {
         {0, 0, bounds.width, thickness},
         {0, bounds.height - thickness, bounds.width, thickness},
         {0, 0, thickness, bounds.height},
         {bounds.width - thickness, 0, thickness, bounds.height},
     };
-    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
-        struct wlr_scene_rect *edge = server->capture_edges[i];
-        wlr_scene_rect_set_size(edge, edges[i].width, edges[i].height);
-        wlr_scene_node_set_position(&edge->node, edges[i].x, edges[i].y);
+    for (size_t i = 0; i < sizeof(positions) / sizeof(positions[0]); i++) {
+        struct wlr_scene_rect *edge = edges[i];
+        wlr_scene_rect_set_size(edge, positions[i].width, positions[i].height);
+        wlr_scene_node_set_position(&edge->node, positions[i].x, positions[i].y);
     }
     return true;
+}
+
+static bool size_capture_indicator(struct server *server, struct window *window) {
+    return size_capture_edges(server->capture_edges, window->handle->base->geometry);
+}
+
+static bool place_portal_indicator(struct output *output) {
+    struct server *server = output->server;
+    if (!output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)
+            || !wlr_scene_get_scene_output(server->scene, output->handle)) {
+        return false;
+    }
+    struct wlr_box bounds;
+    wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+    if (!size_capture_edges(output->portal_edges, bounds)) {
+        return false;
+    }
+    wlr_scene_node_set_position(&output->portal_indicator->node, bounds.x, bounds.y);
+    return true;
+}
+
+static void update_portal_indicators(struct server *server) {
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->portal_capture_count && !place_portal_indicator(output)) {
+            stop_portal(server);
+            return;
+        }
+    }
+}
+
+static bool show_portal_indicator(struct output *output) {
+    if (output->portal_indicator) {
+        return place_portal_indicator(output);
+    }
+    struct wlr_scene_tree *indicator = wlr_scene_tree_create(output->server->layers[CAPTURE_INDICATOR]);
+    if (!indicator) {
+        return false;
+    }
+    output->portal_indicator = indicator;
+    const float color[4] = {0.95f, 0.12f, 0.20f, 1.0f};
+    for (size_t i = 0; i < sizeof(output->portal_edges) / sizeof(output->portal_edges[0]); i++) {
+        output->portal_edges[i] = wlr_scene_rect_create(indicator, 0, 0, color);
+        if (!output->portal_edges[i]) {
+            goto fail;
+        }
+    }
+    if (place_portal_indicator(output)) {
+        wlr_output_schedule_frame(output->handle);
+        return true;
+    }
+fail:
+    wlr_scene_node_destroy(&indicator->node);
+    output->portal_indicator = NULL;
+    return false;
 }
 
 static bool show_capture_indicator(struct server *server, struct window *window) {
@@ -4008,7 +4073,8 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     const struct server *server = data;
     bool capture_global = window_capture_controls_global(server->capture, global);
     bool portal_global = (server->portal_output_source && global == server->portal_output_source->global)
-        || (server->portal_copy && global == server->portal_copy->global);
+        || (server->portal_copy && global == server->portal_copy->global)
+        || global == server->portal_indicator_manager;
     if (server->portal_client && client == server->portal_client) {
         const struct wl_interface *interface = wl_global_get_interface(global);
         return !server->locked && (portal_global || global == server->output_manager->global
@@ -4098,10 +4164,73 @@ static void portal_client_destroyed(struct wl_listener *listener, void *data) {
     stop_portal_group(server);
 }
 
+static void destroy_portal_indicator_object(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void release_portal_indicator(struct wl_resource *resource) {
+    struct output *output = wl_resource_get_user_data(resource);
+    if (--output->portal_capture_count == 0) {
+        wlr_scene_node_destroy(&output->portal_indicator->node);
+        output->portal_indicator = NULL;
+    }
+}
+
+static const struct mytop_portal_capture_lease_v1_interface portal_lease_impl = {
+    .destroy = destroy_portal_indicator_object,
+};
+
+static void begin_portal_indicator(struct wl_client *client, struct wl_resource *resource,
+        uint32_t id, struct wl_resource *output_resource) {
+    struct server *server = wl_resource_get_user_data(resource);
+    struct output *output = output_for(server, wlr_output_from_resource(output_resource));
+    if (server->locked || client != server->portal_client || !output) {
+        goto denied;
+    }
+    struct wl_resource *lease = wl_resource_create(client, &mytop_portal_capture_lease_v1_interface, 1, id);
+    if (!lease) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    if (!show_portal_indicator(output)) {
+        wl_resource_destroy(lease);
+        goto denied;
+    }
+    output->portal_capture_count++;
+    wl_resource_set_implementation(lease, &portal_lease_impl, output, release_portal_indicator);
+    return;
+
+denied:
+    wl_resource_post_error(resource, MYTOP_PORTAL_CAPTURE_INDICATOR_V1_ERROR_INDICATOR_UNAVAILABLE,
+        "Cannot show the capture indicator on this output");
+}
+
+static const struct mytop_portal_capture_indicator_v1_interface portal_indicator_impl = {
+    .destroy = destroy_portal_indicator_object,
+    .begin = begin_portal_indicator,
+};
+
+static void bind_portal_indicator(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct server *server = data;
+    if (client != server->portal_client || server->locked) {
+        wl_client_post_implementation_error(client, "The capture indicator is only for the private portal");
+        return;
+    }
+    struct wl_resource *resource = wl_resource_create(client, &mytop_portal_capture_indicator_v1_interface, version, id);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &portal_indicator_impl, server, NULL);
+}
+
 static bool install_portal_capture(struct server *server) {
     server->portal_output_source = wlr_ext_output_image_capture_source_manager_v1_create(server->display, 1);
     server->portal_copy = wlr_ext_image_copy_capture_manager_v1_create(server->display, 1);
-    return server->portal_output_source && server->portal_copy;
+    server->portal_indicator_manager = wl_global_create(server->display,
+        &mytop_portal_capture_indicator_v1_interface, 1, server, bind_portal_indicator);
+    return server->portal_output_source && server->portal_copy && server->portal_indicator_manager;
 }
 
 static void start_portal(struct server *server) {
@@ -4558,6 +4687,9 @@ cleanup:
         wl_list_remove(&server.new_lock.link);
     }
     wl_display_set_global_filter(server.display, NULL, NULL);
+    if (server.portal_indicator_manager) {
+        wl_global_destroy(server.portal_indicator_manager);
+    }
     window_capture_destroy(server.capture);
     workspace_server_destroy(server.workspaces);
     if (listening) {
