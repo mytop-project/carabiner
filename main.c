@@ -2187,13 +2187,42 @@ static void maximize_window(struct window *window, bool maximize) {
     sync_taskbar_window(window);
 }
 
+// Configure the requested startup state before the client allocates its first buffer.
+static void configure_unmapped_toplevel(struct window *window) {
+    struct server *server = window->server;
+    struct wlr_xdg_toplevel *toplevel = window->handle;
+    const struct wlr_xdg_toplevel_requested *requested = &toplevel->requested;
+    struct wlr_box area = {0};
+    struct output *output = usable_window_output(server, server->cursor->x, server->cursor->y);
+    if (requested->fullscreen) {
+        struct output *preferred = output_for(server, requested->fullscreen_output);
+        if (preferred && preferred->handle->enabled) {
+            output = preferred;
+        } else if (!output) {
+            output = window_output(server, server->cursor->x, server->cursor->y);
+        }
+        if (output) {
+            wlr_output_layout_get_box(server->layout, output->handle, &area);
+        }
+    } else if (requested->maximized && output) {
+        area = output->usable;
+    }
+
+    wlr_xdg_toplevel_set_fullscreen(toplevel, requested->fullscreen);
+    wlr_xdg_toplevel_set_maximized(toplevel, requested->maximized && !requested->fullscreen);
+    wlr_xdg_toplevel_set_size(toplevel, area.width, area.height);
+    if (output && !toplevel->parent && !requested->fullscreen && !requested->maximized) {
+        wlr_xdg_toplevel_set_bounds(toplevel, output->usable.width, output->usable.height);
+    }
+}
+
 static void request_maximize(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, request_maximize);
     if (window->surface->mapped) {
         maximize_window(window, window->handle->requested.maximized);
     } else if (window->handle->base->initialized) {
-        wlr_xdg_surface_schedule_configure(window->handle->base);
+        configure_unmapped_toplevel(window);
     }
 }
 
@@ -2234,7 +2263,7 @@ static void request_fullscreen(struct wl_listener *listener, void *data) {
     if (window->surface->mapped) {
         fullscreen_window(window, window->handle->requested.fullscreen);
     } else if (window->handle->base->initialized) {
-        wlr_xdg_surface_schedule_configure(window->handle->base);
+        configure_unmapped_toplevel(window);
     }
 }
 
@@ -2383,13 +2412,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
         wlr_xdg_toplevel_set_wm_capabilities(window->handle,
             WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
                 | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE);
-        struct server *server = window->server;
-        struct output *output = usable_window_output(server, server->cursor->x, server->cursor->y);
-        if (output && !window->handle->parent &&
-                !window->handle->requested.fullscreen && !window->handle->requested.maximized) {
-            wlr_xdg_toplevel_set_bounds(window->handle, output->usable.width, output->usable.height);
-        }
-        wlr_xdg_toplevel_set_size(window->handle, 0, 0);
+        configure_unmapped_toplevel(window);
     }
     if (window->resize_anchor_edges && window->surface->mapped) {
         const struct wlr_box anchor = window->resize_anchor;
