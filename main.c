@@ -694,7 +694,11 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     if (output->server->locked && (output->deferred_enable
             || ((event->state->committed & WLR_OUTPUT_STATE_ENABLED)
                 && event->state->enabled != output->handle->enabled))) {
-        output->deferred_enable |= event->state->enabled;
+        // A backend disable can cancel a pending hotplug enable. A geometry-only
+        // request does not carry an enabled value.
+        if (event->state->committed & WLR_OUTPUT_STATE_ENABLED) {
+            output->deferred_enable = event->state->enabled;
+        }
         return;
     }
     if (!wlr_output_commit_state(output->handle, event->state)) {
