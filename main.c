@@ -1728,6 +1728,10 @@ static void start_child(struct server *server, const char *path, enum child_kind
 }
 
 static bool start_desktop_components(struct server *server) {
+    if (server->desktop_session && server->activation_environment && !server->activation_ready) {
+        wlr_log(WLR_ERROR, "Cannot start the desktop session because its display was not published");
+        return false;
+    }
     if (server->portal_launcher && server->activation_environment && !server->activation_ready) {
         wlr_log(WLR_ERROR, "ScreenCast disabled because the desktop activation environment was not published");
     }
