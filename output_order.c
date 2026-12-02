@@ -36,6 +36,10 @@ static void broadcast(void *data) {
         wl_list_empty(&order->entries) ? NULL : wl_container_of(order->entries.next, primary, link);
     if (primary && primary->enabled) {
         wlr_log(WLR_INFO, "Plasma primary display: %s", primary->name);
+        if (order->preferred && strcmp(primary->name, order->preferred) != 0) {
+            wlr_log(WLR_INFO, "Preferred display %s is unavailable, using %s",
+                order->preferred, primary->name);
+        }
     } else {
         wlr_log(WLR_INFO, "Plasma primary display: no enabled outputs");
     }
