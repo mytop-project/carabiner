@@ -793,8 +793,9 @@ static bool commit_output_configuration(struct wlr_output *output, bool enabled,
 static bool configure_output(struct wlr_output *output, bool enabled, float default_scale,
         const struct output_settings *settings) {
     struct wlr_output_mode *preferred = enabled ? wlr_output_preferred_mode(output) : NULL;
+    struct wlr_output_mode *closest = NULL;
     if (enabled && settings && settings->mode_width) {
-        struct wlr_output_mode *closest = NULL, *mode;
+        struct wlr_output_mode *mode;
         // Display settings can round 59.94 Hz to 60 Hz. Prefer an exact match
         // and only consider modes at the requested resolution.
         long long closest_delta = 101;
@@ -829,6 +830,12 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
             return true;
         }
         wlr_log(WLR_ERROR, "Could not apply the configured scale and rotation to %s, trying defaults", output->name);
+        if (closest && closest != preferred
+                && commit_output_configuration(output, true, default_scale, NULL, closest)) {
+            wlr_log(WLR_INFO, "Keeping %dx%d@%d mHz on %s with default scale and rotation",
+                closest->width, closest->height, closest->refresh, output->name);
+            return true;
+        }
     }
     return commit_output_configuration(output, enabled, default_scale, NULL, preferred);
 }
