@@ -4980,7 +4980,7 @@ static int handle_compartment_request(int fd, uint32_t mask, void *data) {
         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
     };
     const ssize_t length = recvmsg(fd, &message, MSG_CMSG_CLOEXEC);
-    if (length <= 0) return 0;
+    if (length < 0) return 0;
     bool authenticated = false;
     bool unexpected = false;
     for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header)) {
