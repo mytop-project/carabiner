@@ -237,6 +237,9 @@ const char *output_config_primary(char *storage, size_t capacity) {
         return NULL;
     }
     bool valid = fgets(storage, capacity, file) && (strchr(storage, '\n') || feof(file));
+    if (!valid && !feof(file)) {
+        wlr_log(WLR_ERROR, "Ignoring Mytop primary-output: could not read one complete connector line");
+    }
     fclose(file);
     if (!valid) {
         return NULL;
