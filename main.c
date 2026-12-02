@@ -2702,6 +2702,16 @@ static struct output *next_window_display(struct server *server, struct output *
     return target ? output_for(server, target->output) : NULL;
 }
 
+static void fit_floating_size(struct window *window, struct wlr_box *geometry, struct wlr_box area) {
+    const struct window_size_limits limits = window->ops->get_limits(window);
+    if (geometry->width > area.width) {
+        geometry->width = limits.min_width > area.width ? limits.min_width : area.width;
+    }
+    if (geometry->height > area.height) {
+        geometry->height = limits.min_height > area.height ? limits.min_height : area.height;
+    }
+}
+
 static void move_window_to_display(struct window *window, bool backwards) {
     struct server *server = window->server;
     const struct wlr_scene_node *node = &window->tree->node;
@@ -2716,6 +2726,11 @@ static void move_window_to_display(struct window *window, bool backwards) {
     if (area.width <= 0 || area.height <= 0) {
         wlr_output_layout_get_box(server->layout, target->handle, &area);
     }
+    if (area.width <= 0 || area.height <= 0) return;
+    const struct wlr_box previous = floating;
+    if (!has_restore) {
+        fit_floating_size(window, &floating, area);
+    }
     int x = area.x;
     int y = area.y;
     if (current) {
@@ -2729,6 +2744,9 @@ static void move_window_to_display(struct window *window, bool backwards) {
         configure_window_on_output(window, target);
     } else {
         position_window(window, x, y);
+        if (floating.width != previous.width || floating.height != previous.height) {
+            window->ops->request_size(window, floating.width, floating.height);
+        }
     }
 }
 
@@ -2757,13 +2775,7 @@ static void restore_floating_window(struct window *window) {
         }
     }
     if (area.width > 0 && area.height > 0) {
-        const struct window_size_limits limits = window->ops->get_limits(window);
-        if (restore.width > area.width) {
-            restore.width = limits.min_width > area.width ? limits.min_width : area.width;
-        }
-        if (restore.height > area.height) {
-            restore.height = limits.min_height > area.height ? limits.min_height : area.height;
-        }
+        fit_floating_size(window, &restore, area);
         restore.x = area.x + display_relative_offset(restore.x, area.x, area.width, restore.width);
         restore.y = area.y + display_relative_offset(restore.y, area.y, area.height, restore.height);
     }
