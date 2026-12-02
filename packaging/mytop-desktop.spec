@@ -60,6 +60,7 @@ Requires:       mytop-session-common = %{version}-%{release}
 Requires:       plasma-desktop
 Requires:       plasma-pa
 Requires:       plasma-workspace
+Requires:       /usr/bin/busctl
 Requires:       /usr/bin/kreadconfig6
 Requires:       /usr/bin/wpctl
 Requires:       /usr/libexec/kf6/polkit-kde-authentication-agent-1
