@@ -260,29 +260,31 @@ const char *output_config_primary(char *storage, size_t capacity) {
     if (!file) {
         return NULL;
     }
-    const char *primary = NULL;
-    while (fgets(storage, capacity, file)) {
-        if (!strchr(storage, '\n') && !feof(file)) {
-            wlr_log(WLR_ERROR, "Ignoring Mytop primary-output: could not read one complete connector line");
-            break;
-        }
-        storage[strcspn(storage, "#\r\n")] = '\0';
-        char *name = storage + strspn(storage, " \t");
+    bool found = false;
+    bool valid = true;
+    size_t line_capacity = 0;
+    char *line = NULL;
+    while (getline(&line, &line_capacity, file) >= 0) {
+        line[strcspn(line, "#\r\n")] = '\0';
+        const char *name = line + strspn(line, " \t");
         if (!*name) {
             continue;
         }
         size_t length = strcspn(name, " \t");
-        if (name[length + strspn(name + length, " \t")]) {
+        if (found || length >= capacity || name[length + strspn(name + length, " \t")]) {
             wlr_log(WLR_ERROR, "Ignoring Mytop primary-output: expected one connector name");
+            valid = false;
             break;
         }
-        name[length] = '\0';
-        primary = name;
-        break;
+        memcpy(storage, name, length);
+        storage[length] = '\0';
+        found = true;
     }
     if (ferror(file)) {
         wlr_log_errno(WLR_ERROR, "Cannot read Mytop primary-output");
+        valid = false;
     }
+    free(line);
     fclose(file);
-    return primary;
+    return valid && found ? storage : NULL;
 }
