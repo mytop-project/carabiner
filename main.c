@@ -1726,7 +1726,15 @@ static int reap_children(int signal, void *data) {
                 wl_client_destroy(server->lock_client);
             }
             if (server->locked && !server->resume_locker_pending) {
-                wlr_log(WLR_ERROR, "Locker exited while locked; press Super+Escape to retry");
+                if (exited == child->pid && WIFEXITED(child_status)) {
+                    wlr_log(WLR_ERROR, "Locker exited with status %d while locked; press Super+Escape to retry",
+                        WEXITSTATUS(child_status));
+                } else if (exited == child->pid && WIFSIGNALED(child_status)) {
+                    wlr_log(WLR_ERROR, "Locker was terminated by signal %d while locked; press Super+Escape to retry",
+                        WTERMSIG(child_status));
+                } else {
+                    wlr_log(WLR_ERROR, "Locker exited while locked; press Super+Escape to retry");
+                }
             }
         } else if (server->panel_pid == child->pid) {
             panel_exited = true;
