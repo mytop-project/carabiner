@@ -5076,7 +5076,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->polkit_agent = value;
         } else if (strcmp(name, "--notifications") == 0 && !server->notifications) {
             server->notifications = value;
-        } else if (strcmp(name, "--capture-client") == 0 && server->share_count < MAX_WINDOW_SHARES) {
+        } else if (strcmp(name, "--capture-client") == 0 &&
+                value[0] == '/' && server->share_count < MAX_WINDOW_SHARES) {
             for (size_t share = 0; share < server->share_count; share++) {
                 if (strcmp(server->shares[share].command, value) == 0) return false;
             }
