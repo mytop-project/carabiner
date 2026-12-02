@@ -35,6 +35,7 @@ Requires:       qt6-qtwayland
 Requires:       swaylock
 Requires:       xdg-utils
 Recommends:     xdg-desktop-portal-lxqt
+Recommends:     xdg-desktop-portal-gtk
 Recommends:     mytop-container-tools
 
 %description -n mytop-desktop-session
@@ -68,6 +69,9 @@ session_manifest="%{_builddir}/mytop-preview-session.files"
 : > "$session_manifest"
 if [ -f "%{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop" ]; then
     printf '%s\n' '%{_datadir}/wayland-sessions/mytop-native-plasma.desktop' >> "$session_manifest"
+fi
+if [ -f "%{buildroot}%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf" ]; then
+    printf '%s\n' '%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf' >> "$session_manifest"
 fi
 rm %{buildroot}%{_datadir}/wayland-sessions/mytop.desktop \
    %{buildroot}%{_datadir}/wayland-sessions/mytop-lxqt.desktop \
