@@ -861,7 +861,7 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
             }
             return true;
         }
-        wlr_log(WLR_ERROR, "Could not use %dx%d@%d mHz on %s, trying the preferred mode",
+        wlr_log(WLR_ERROR, "Could not apply the configured mode %dx%d@%d mHz on %s",
             settings->mode_width, settings->mode_height, settings->mode_refresh, output->name);
         wl_list_for_each(mode, &output->modes, link) {
             if (mode->width == settings->mode_width && mode->height == settings->mode_height) {
@@ -871,7 +871,8 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
         }
     }
     if (enabled && settings && (settings->scale || settings->has_transform)) {
-        if (commit_output_configuration(output, true, default_scale, settings, preferred)) {
+        if ((!closest || preferred != closest)
+                && commit_output_configuration(output, true, default_scale, settings, preferred)) {
             return true;
         }
         wlr_log(WLR_ERROR, "Could not apply the configured scale and rotation to %s, trying defaults", output->name);
