@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Convert a stock Plasma kscreen-doctor --json snapshot into Lavender settings."""
 
 import argparse

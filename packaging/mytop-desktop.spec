@@ -127,6 +127,8 @@ cp %{SOURCE2} wlroots/protocol/
 # The Fedora bindir has no spaces, so it needs no Desktop Entry quoting.
 sed -i 's|^Exec="\([^"]*\)" |Exec=\1 |' \
     %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop
+install -m 755 tools/plasma-display-layout.py %{buildroot}%{_bindir}/lavender-display-layout
+test -x %{buildroot}%{_bindir}/lavender-display-layout
 preview_entry=%{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop
 grep -Fx 'Exec=%{_bindir}/mytop-session --native-plasma' "$preview_entry"
 grep -Fx 'Name=Lavender (Preview)' "$preview_entry"
@@ -195,6 +197,7 @@ fi
 %if 0%{?with_plasma_preview}
 %files -n mytop-plasma-session
 %license desktop/LICENSE
+%{_bindir}/lavender-display-layout
 %{_datadir}/mytop-session/mytop-plasma-shell
 %{_datadir}/mytop-session/mytop-plasma-launcher
 %{_datadir}/mytop-session/mytop-plasma-lock
