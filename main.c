@@ -63,6 +63,7 @@
 #include "session_process.h"
 #include "window_capture.h"
 #include "mytop-shell-lock-v1-server-protocol.h"
+#include "sleep_veil.h"
 #include "workspace_server.h"
 
 struct window;
@@ -192,6 +193,7 @@ struct server {
     struct wlr_foreign_toplevel_manager_v1 *taskbar;
     struct wlr_session_lock_v1 *lock;
     bool locked, lock_acknowledged, untracked_output;
+    bool sleep_veil, resume_locker_pending;
     struct wl_listener new_output, new_input, new_toplevel, new_popup;
     struct wl_listener new_decoration;
     struct wlr_xdg_activation_v1 *activation;
@@ -564,15 +566,26 @@ static void layout_changed(struct wl_listener *listener, void *data) {
     arrange_lock_surfaces(server);
 }
 
-static void acknowledge_lock(struct server *server) {
-    if (!server->lock || server->lock_acknowledged || server->untracked_output) {
-        return;
+static bool lock_frames_presented(struct server *server) {
+    if (!server->locked || server->untracked_output) {
+        return false;
     }
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
         if (output->handle->enabled && !output->lock_frame_presented) {
-            return;
+            return false;
         }
+    }
+    return true;
+}
+
+bool sleep_veil_ready(struct server *server) {
+    return server->sleep_veil && lock_frames_presented(server);
+}
+
+static void acknowledge_lock(struct server *server) {
+    if (!server->lock || server->lock_acknowledged || !lock_frames_presented(server)) {
+        return;
     }
     server->lock_acknowledged = true;
     wlr_session_lock_v1_send_locked(server->lock);
@@ -1221,6 +1234,13 @@ static void set_locked(struct server *server, bool locked) {
             }
         }
         if (output->handle->enabled) {
+            if (locked) {
+                struct wlr_scene_output *view = wlr_scene_get_scene_output(server->scene, output->handle);
+                if (view) {
+                    // A new lock epoch needs a presentation even if its scene was already hidden.
+                    wlr_damage_ring_add_whole(&view->damage_ring);
+                }
+            }
             wlr_output_schedule_frame(output->handle);
         }
     }
@@ -1243,7 +1263,9 @@ static void set_locked(struct server *server, bool locked) {
 static void lock_unlocked(struct wl_listener *listener, void *data) {
     (void)data;
     struct server *server = wl_container_of(listener, server, lock_unlock);
-    set_locked(server, false);
+    if (!server->sleep_veil) {
+        set_locked(server, false);
+    }
 }
 
 static void lock_destroyed(struct wl_listener *listener, void *data) {
@@ -1513,6 +1535,44 @@ static void recover_panel(struct server *server) {
     start_child(server, server->panel, PANEL_CHILD);
 }
 
+static void restart_locker_after_resume(struct server *server) {
+    if (!server->resume_locker_pending || server->sleep_veil ||
+            server->locker_pid || server->lock_client || server->lock) {
+        return;
+    }
+    server->resume_locker_pending = false;
+    start_child(server, server->locker, LOCKER_CHILD);
+}
+
+bool sleep_veil_begin(struct server *server) {
+    if (!server->locker) {
+        return false;
+    }
+    if (!server->sleep_veil) {
+        server->sleep_veil = true;
+        server->resume_locker_pending = false;
+        set_locked(server, true);
+        start_child(server, server->locker, LOCKER_CHILD);
+    }
+    return true;
+}
+
+void sleep_veil_end(struct server *server) {
+    if (!server->sleep_veil) {
+        return;
+    }
+    // Reject any queued pre-resume authentication before dropping the veil guard.
+    if (server->lock_client) {
+        wl_client_destroy(server->lock_client);
+    }
+    if (server->locker_pid) {
+        kill(server->locker_pid, SIGTERM);
+    }
+    server->sleep_veil = false;
+    server->resume_locker_pending = true;
+    restart_locker_after_resume(server);
+}
+
 static int reap_children(int signal, void *data) {
     (void)signal;
     struct server *server = data;
@@ -1621,6 +1681,7 @@ static int reap_children(int signal, void *data) {
     if (server->activation_timer && !server->activation_pid) {
         finish_activation(server);
     }
+    restart_locker_after_resume(server);
     // A panel and its desktop session can exit in the same signal batch.
     recover_panel(server);
     if (panel_exited && !server->panel_pid && !server->panel_recovery_pending &&
