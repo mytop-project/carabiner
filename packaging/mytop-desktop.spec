@@ -64,7 +64,7 @@ Requires:       /usr/libexec/kf6/polkit-kde-authentication-agent-1
 Requires:       xdg-desktop-portal-gtk
 Recommends:     fuzzel
 Recommends:     plasma-nm
-Recommends:     xorg-x11-server-Xwayland
+Requires:       xorg-x11-server-Xwayland
 
 %description -n mytop-plasma-session
 Display manager entry, launchers, and portal preferences for running
