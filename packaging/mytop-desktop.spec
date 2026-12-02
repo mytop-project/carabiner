@@ -59,6 +59,7 @@ Requires:       mytop-session-common = %{version}-%{release}
 Requires:       plasma-workspace
 Recommends:     fuzzel
 Recommends:     xdg-desktop-portal-gtk
+Recommends:     xorg-x11-server-Xwayland
 
 %description -n mytop-plasma-session
 Display manager entry, launchers, and portal preferences for running

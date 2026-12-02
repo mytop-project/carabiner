@@ -132,6 +132,12 @@ jobs:
             test -x /usr/share/mytop-session/mytop-plasma-shell
             test -x /usr/share/mytop-session/mytop-plasma-launcher
             test -r /usr/share/xdg-desktop-portal/mytop-plasma-portals.conf
+            command -v Xwayland
+            compositor_help=$(mytop-compositor --help)
+            if ! printf '%s\n' "$compositor_help" | grep -Fq -- '--xwayland auto'; then
+              printf '%s\n' 'The Fedora 45 compositor lacks optional XWayland startup support.' >&2
+              exit 1
+            fi
           fi
           dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-desktop-session mytop-container-tools
           dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-container-agent-vm
