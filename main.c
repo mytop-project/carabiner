@@ -3646,7 +3646,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             && server->session_menu) {
         program = server->session_menu;
     } else if (shortcut != EXIT_KEY || modifiers != (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
-            || !(server->terminal || server->launcher)) {
+            || !(server->exit_shortcut || server->terminal || server->launcher)) {
         return false;
     }
     device->swallowed_shortcuts |= shortcut;
