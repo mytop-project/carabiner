@@ -85,7 +85,8 @@ uses no Sway IPC modules.
 If Waybar exits, the compositor revokes the private connection and
 keeps the keyboard shortcuts and applications available. Alt+Tab or
 Super+Tab cycles through visible windows on the active workspace. Hold
-Shift as well to cycle in reverse. Super+Up maximizes
+Shift as well to cycle in reverse. Alt+F4 or Super+Shift+Q closes the
+focused window. Super+Up maximizes
 the focused window or restores its previous size. Super+F toggles fullscreen.
 Super+Shift+Right and Super+Shift+Left move the focused floating or maximized
 window to the next or previous enabled display. Leave fullscreen before using

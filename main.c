@@ -73,7 +73,7 @@ enum shortcut_key {
     SWITCH_KEY = 1 << 4, CLOSE_KEY = 1 << 5,
     MINIMIZE_KEY = 1 << 6, PANEL_KEY = 1 << 7, MAXIMIZE_KEY = 1 << 8,
     FULLSCREEN_KEY = 1 << 9, WORKSPACE_KEY = 1 << 10, CAPTURE_KEY = 1 << 15,
-    NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17,
+    NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17, ALT_CLOSE_KEY = 1 << 18,
 };
 
 #define WORKSPACE_COUNT 5
@@ -89,6 +89,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_E: return EXIT_KEY;
     case KEY_TAB: return SWITCH_KEY;
     case KEY_Q: return CLOSE_KEY;
+    case KEY_F4: return ALT_CLOSE_KEY;
     case KEY_M: return MINIMIZE_KEY;
     case KEY_S: return CAPTURE_KEY;
     case KEY_P: return PANEL_KEY;
@@ -2625,7 +2626,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         }
         return true;
     }
-    const bool close_window = shortcut == CLOSE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
+    const bool close_window = (shortcut == CLOSE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT))
+        || (shortcut == ALT_CLOSE_KEY && modifiers == WLR_MODIFIER_ALT);
     const bool maximize = shortcut == MAXIMIZE_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool fullscreen = shortcut == FULLSCREEN_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool move_display = (shortcut == NEXT_DISPLAY_KEY || shortcut == PREVIOUS_DISPLAY_KEY) && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
