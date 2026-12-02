@@ -4543,11 +4543,12 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     if (portal_global) {
         return false;
     }
-    if (window_capture_is_client(server->capture, client)) {
-        return capture_global || wl_global_get_interface(global) == &wl_shm_interface;
-    }
+    const bool capture_client = window_capture_is_client(server->capture, client);
     if (capture_global) {
-        return false;
+        return !server->locked && capture_client;
+    }
+    if (capture_client) {
+        return !server->locked && wl_global_get_interface(global) == &wl_shm_interface;
     }
 #if WLR_HAS_XWAYLAND
     if (server->xwayland && server->xwayland->shell_v1 && global == server->xwayland->shell_v1->global) {
