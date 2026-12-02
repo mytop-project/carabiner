@@ -163,6 +163,7 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
 
 %if 0%{?with_plasma_preview}
 %check
+/bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-plasma-shell"
 preview_help=$("%{buildroot}%{_bindir}/mytop-compositor" --help)
 if ! grep -Fq -- '[--xwayland auto]' <<< "$preview_help"; then
     printf '%s\n' 'The Fedora Plasma preview requires a compositor built with XWayland support.' >&2
