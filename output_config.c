@@ -199,6 +199,10 @@ struct output_config *output_config_load(void) {
                 line_number);
             continue;
         }
+        if (find_entry(config, name)) {
+            wlr_log(WLR_INFO, "Mytop output-layout line %zu replaces an earlier entry for %s",
+                line_number, name);
+        }
         if (!save_settings(config, name, &settings)) {
             wlr_log(WLR_ERROR, "Could not store the Mytop output-layout entry on line %zu", line_number);
             break;
