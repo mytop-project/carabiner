@@ -4861,21 +4861,39 @@ static bool attach_panel_client(struct server *server, int fd) {
     return true;
 }
 
-static void finish_session_child(pid_t pid, const char *name) {
-    if (pid <= 0) return;
-    // Give the child time to release its session registrations.
-    // Bound the wait so a stuck process cannot hold up the next login.
+struct session_exit_child {
+    pid_t pid;
+    const char *name;
+};
+
+static void finish_session_children(struct session_exit_child *children, size_t count) {
+    // Wait for already-signalled children together so adding shares does
+    // not multiply the time the next login must wait.
     const struct timespec interval = { .tv_nsec = 25 * 1000 * 1000L };
     for (unsigned attempt = 0; attempt < 50; ++attempt) {
-        pid_t result = waitpid(pid, NULL, WNOHANG);
-        if (result == pid || (result < 0 && errno != EINTR)) return;
-        if (attempt == 39) {
-            wlr_log(WLR_INFO, "%s did not exit after SIGTERM, stopping it", name);
-            kill(pid, SIGKILL);
+        bool waiting = false;
+        for (size_t i = 0; i < count; ++i) {
+            pid_t pid = children[i].pid;
+            if (pid <= 0) continue;
+            pid_t result = waitpid(pid, NULL, WNOHANG);
+            if (result == pid || (result < 0 && errno != EINTR)) {
+                children[i].pid = 0;
+                continue;
+            }
+            waiting = true;
+            if (attempt == 39) {
+                wlr_log(WLR_INFO, "%s did not exit after SIGTERM, stopping it", children[i].name);
+                kill(pid, SIGKILL);
+            }
         }
+        if (!waiting) return;
         nanosleep(&interval, NULL);
     }
-    wlr_log(WLR_ERROR, "%s did not finish before logout", name);
+    for (size_t i = 0; i < count; ++i) {
+        if (children[i].pid > 0) {
+            wlr_log(WLR_ERROR, "%s did not finish before logout", children[i].name);
+        }
+    }
 }
 
 static int stop(int signal, void *data) {
@@ -5319,17 +5337,21 @@ cleanup:
     cancel_touches(&server);
     stop_portal(&server);
     stop_all_shares(&server);
+    struct session_exit_child retiring[MAX_WINDOW_SHARES + 3] = {
+        { server.desktop_session_pid, "Desktop shell" },
+        { server.polkit_agent_pid, "Desktop authentication agent" },
+        { server.audio_pid, "Audio shortcut" },
+    };
     for (size_t i = 0; i < server.share_count; i++) {
         struct window_share *share = &server.shares[i];
         if (share->stop_timer) {
             wl_event_source_remove(share->stop_timer);
             share->stop_timer = NULL;
         }
-        finish_session_child(share->pid, "Window sharing client");
+        retiring[3 + i] = (struct session_exit_child){ share->pid, "Window sharing client" };
     }
     if (server.audio_pid) {
         kill(server.audio_pid, SIGTERM);
-        finish_session_child(server.audio_pid, "Audio shortcut");
     }
 #if WLR_HAS_XWAYLAND
     if (server.xwayland) {
@@ -5345,8 +5367,7 @@ cleanup:
         wl_list_remove(&server.constraint_keyboard_focus.link);
     }
     wl_display_destroy_clients(server.display);
-    finish_session_child(server.desktop_session_pid, "Desktop shell");
-    finish_session_child(server.polkit_agent_pid, "Desktop authentication agent");
+    finish_session_children(retiring, 3 + server.share_count);
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server.children, link) {
         wl_list_remove(&child->link);
