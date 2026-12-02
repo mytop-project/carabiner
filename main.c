@@ -157,7 +157,7 @@ struct server {
     const char *display_socket, *locker, *terminal, *launcher, *runner, *wpctl;
     const char *x11_display;
 #if WLR_HAS_XWAYLAND
-    bool enable_xwayland;
+    bool enable_xwayland, require_xwayland;
     struct wlr_xwayland *xwayland;
     struct wl_listener new_xwayland_surface;
     struct window *xwayland_press_window;
@@ -4268,8 +4268,12 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             }
             *lock_fd = fd;
 #if WLR_HAS_XWAYLAND
-        } else if (strcmp(name, "--xwayland") == 0 && !server->enable_xwayland && strcmp(value, "on") == 0) {
+        } else if (strcmp(name, "--xwayland") == 0 && !server->enable_xwayland) {
+            if (strcmp(value, "on") != 0 && strcmp(value, "auto") != 0) {
+                return false;
+            }
             server->enable_xwayland = true;
+            server->require_xwayland = strcmp(value, "on") == 0;
 #endif
         } else if (strcmp(name, "--touch-output") == 0 && !server->touch_output) {
             if (!*value) {
@@ -4369,7 +4373,7 @@ int main(int argc, char *argv[]) {
             "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]"
 #if WLR_HAS_XWAYLAND
-            " [--xwayland on]"
+            " [--xwayland on] [--xwayland auto]"
 #endif
             "\n");
         return help ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -4488,12 +4492,15 @@ int main(int argc, char *argv[]) {
     if (server.enable_xwayland) {
         server.xwayland = wlr_xwayland_create(server.display, compositor, true);
         if (!server.xwayland) {
-            wlr_log(WLR_ERROR, "Could not initialize the XWayland preview");
-            goto cleanup;
+            wlr_log(WLR_ERROR, "Could not initialize XWayland");
+            if (server.require_xwayland) {
+                goto cleanup;
+            }
+        } else {
+            server.x11_display = server.xwayland->display_name;
+            wlr_xwayland_set_seat(server.xwayland, server.seat);
+            listen_wayland(&server.xwayland->events.new_surface, &server.new_xwayland_surface, new_xwayland_surface);
         }
-        server.x11_display = server.xwayland->display_name;
-        wlr_xwayland_set_seat(server.xwayland, server.seat);
-        listen_wayland(&server.xwayland->events.new_surface, &server.new_xwayland_surface, new_xwayland_surface);
     }
 #endif
     if (server.lock_manager || server.workspaces || server.taskbar || server.capture || server.x11_display) {
