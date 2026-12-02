@@ -1523,7 +1523,12 @@ static void new_lock(struct wl_listener *listener, void *data) {
     listen_wayland(&lock->events.new_surface, &server->lock_surface, new_lock_surface);
     listen_wayland(&lock->events.unlock, &server->lock_unlock, lock_unlocked);
     listen_wayland(&lock->events.destroy, &server->lock_destroy, lock_destroyed);
-    set_locked(server, true);
+    // The supervisor may already have presented the lock veil while the
+    // client was starting. Starting the protocol must not erase those
+    // presentation results or require damage on an otherwise unchanged output.
+    if (!server->locked) {
+        set_locked(server, true);
+    }
     acknowledge_lock(server);
 }
 
