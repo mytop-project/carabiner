@@ -10,7 +10,7 @@
 extern char **environ;
 
 int spawn_session_client(pid_t *pid, char *const command[], const char *display,
-        const char *x11_display, int compositor_fd, int client_fd) {
+        const char *x11_display, int compositor_fd, int client_fd, bool new_process_group) {
     char display_variable[128];
     if (display) {
         int n = snprintf(display_variable, sizeof(display_variable), "WAYLAND_DISPLAY=%s", display);
@@ -79,8 +79,13 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
             sigset_t unblocked;
             sigemptyset(&unblocked);
             result = posix_spawnattr_setsigmask(&attr, &unblocked);
+            short flags = POSIX_SPAWN_SETSIGMASK;
+            if (!result && new_process_group) {
+                result = posix_spawnattr_setpgroup(&attr, 0);
+                flags |= POSIX_SPAWN_SETPGROUP;
+            }
             if (!result) {
-                result = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+                result = posix_spawnattr_setflags(&attr, flags);
             }
             if (!result) {
                 result = posix_spawn(pid, command[0], &files, &attr, command, environment);

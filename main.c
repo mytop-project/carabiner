@@ -162,12 +162,15 @@ struct server {
     bool exit_shortcut;
     const char *notifications, *activation_environment, *open_home;
     const char *capture_command;
+    const char *portal_launcher, *portal_backend;
     struct window_capture *capture;
     struct wlr_ext_output_image_capture_source_manager_v1 *portal_output_source;
     struct wlr_ext_image_copy_capture_manager_v1 *portal_copy;
     struct wlr_xdg_output_manager_v1 *output_manager;
     struct wl_client *portal_client;
     struct wl_listener portal_client_destroy;
+    pid_t portal_pid;
+    bool portal_restart_pending;
     struct window *capture_window;
     struct wlr_scene_tree *capture_indicator;
     struct wlr_scene_rect *capture_edges[4];
@@ -1107,13 +1110,14 @@ static void note_input_activity(struct server *server) {
 }
 
 static void recover_panel(struct server *server);
+static void start_portal(struct server *server);
+static void stop_portal(struct server *server);
 
 static void set_locked(struct server *server, bool locked) {
     if (locked) {
         stop_capture(server);
-        if (server->portal_client) {
-            wl_client_destroy(server->portal_client);
-        }
+        server->portal_restart_pending = false;
+        stop_portal(server);
     }
     cancel_touches(server);
     server->locked = locked;
@@ -1176,6 +1180,11 @@ static void set_locked(struct server *server, bool locked) {
         }
         restore_focus(server);
         recover_panel(server);
+        if (server->portal_pid) {
+            server->portal_restart_pending = true;
+        } else {
+            start_portal(server);
+        }
     }
 }
 
@@ -1288,7 +1297,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
         child->open_home_command = path;
     }
     int error = spawn_session_client(&child->pid, command, server->display_socket, x11_display,
-        connection[0], connection[1]);
+        connection[0], connection[1], false);
     if (connection[1] >= 0) {
         close(connection[1]);
     }
@@ -1333,6 +1342,7 @@ static bool start_desktop_components(struct server *server) {
     if (server->notifications) {
         start_child(server, server->notifications, NOTIFICATIONS_CHILD);
     }
+    start_portal(server);
     return true;
 }
 
@@ -1440,8 +1450,25 @@ static int reap_children(int signal, void *data) {
     (void)signal;
     struct server *server = data;
     bool panel_exited = false;
+    bool restart_portal = false;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
+        if (server->portal_pid == child->pid) {
+            siginfo_t info = {0};
+            int result;
+            do {
+                result = waitid(P_PID, child->pid, &info, WEXITED | WNOHANG | WNOWAIT);
+            } while (result < 0 && errno == EINTR);
+            if (result == 0 && info.si_pid == 0) {
+                continue;
+            }
+            if (result == 0) {
+                // The leader's PID still names our process group until it is reaped.
+                stop_portal(server);
+            } else if (errno != ECHILD) {
+                continue;
+            }
+        }
         int child_status;
         pid_t exited;
         do {
@@ -1498,6 +1525,11 @@ static int reap_children(int signal, void *data) {
                     wlr_log(WLR_ERROR, "Window sharing client was terminated by signal %d", signal_number);
                 }
             }
+        } else if (server->portal_pid == child->pid) {
+            server->portal_pid = 0;
+            stop_portal(server);
+            restart_portal = server->portal_restart_pending;
+            server->portal_restart_pending = false;
         } else if (server->session_menu_pid == child->pid) {
             server->session_menu_pid = 0;
             if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
@@ -1543,6 +1575,9 @@ static int reap_children(int signal, void *data) {
     }
     if (server->activation_timer && !server->activation_pid) {
         finish_activation(server);
+    }
+    if (restart_portal && (!server->desktop_session || server->desktop_session_pid)) {
+        start_portal(server);
     }
     // A panel and its desktop session can exit in the same signal batch.
     recover_panel(server);
@@ -1676,7 +1711,7 @@ static void toggle_capture(struct server *server) {
     }
     char *command[] = {(char *)server->capture_command, NULL};
     int result = spawn_session_client(&child->pid, command, NULL, NULL,
-        connection[0], connection[1]);
+        connection[0], connection[1], false);
     close(connection[1]);
     if (result) {
         stop_capture(server);
@@ -4041,27 +4076,69 @@ static bool attach_lock_client(struct server *server, int fd) {
     return true;
 }
 
+static void stop_portal_group(struct server *server) {
+    if (server->portal_pid && kill(-server->portal_pid, SIGKILL) < 0 && errno != ESRCH) {
+        wlr_log(WLR_ERROR, "Could not stop the portal process group: %s", strerror(errno));
+    }
+}
+
+static void stop_portal(struct server *server) {
+    if (server->portal_client) {
+        wl_client_destroy(server->portal_client);
+    } else {
+        stop_portal_group(server);
+    }
+}
+
 static void portal_client_destroyed(struct wl_listener *listener, void *data) {
     (void)data;
     struct server *server = wl_container_of(listener, server, portal_client_destroy);
     server->portal_client = NULL;
     wl_list_remove(&server->portal_client_destroy.link);
+    stop_portal_group(server);
 }
 
-static bool install_portal_capture(struct server *server, int fd) {
+static bool install_portal_capture(struct server *server) {
     server->portal_output_source = wlr_ext_output_image_capture_source_manager_v1_create(server->display, 1);
     server->portal_copy = wlr_ext_image_copy_capture_manager_v1_create(server->display, 1);
-    if (!server->portal_output_source || !server->portal_copy) {
-        close(fd);
-        return false;
+    return server->portal_output_source && server->portal_copy;
+}
+
+static void start_portal(struct server *server) {
+    if (!server->portal_launcher || !server->portal_copy || server->locked || server->portal_pid) {
+        return;
     }
-    server->portal_client = attach_private_client(server->display, fd, "--portal-capture-fd");
+    struct child_process *child = calloc(1, sizeof(*child));
+    if (!child) {
+        wlr_log(WLR_ERROR, "Could not track the portal capture launcher");
+        return;
+    }
+    int connection[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
+        wlr_log(WLR_ERROR, "Could not open the private portal capture socket: %s", strerror(errno));
+        free(child);
+        return;
+    }
+    server->portal_client = attach_private_client(server->display, connection[0], "--portal-capture-launcher");
     if (!server->portal_client) {
-        return false;
+        close(connection[1]);
+        free(child);
+        return;
     }
     server->portal_client_destroy.notify = portal_client_destroyed;
     wl_client_add_destroy_listener(server->portal_client, &server->portal_client_destroy);
-    return true;
+    char *command[] = {(char *)server->portal_launcher, (char *)server->portal_backend, NULL};
+    int result = spawn_session_client(&child->pid, command, server->display_socket, NULL,
+        connection[0], connection[1], true);
+    close(connection[1]);
+    if (result) {
+        stop_portal(server);
+        free(child);
+        wlr_log(WLR_ERROR, "Could not start the portal capture launcher: %s", strerror(result));
+        return;
+    }
+    server->portal_pid = child->pid;
+    wl_list_insert(&server->children, &child->link);
 }
 
 static bool install_session_lock(struct server *server, int fd) {
@@ -4125,7 +4202,7 @@ static bool valid_option_file(const char *name, const char *path, int mode) {
     return false;
 }
 
-static bool parse_options(struct server *server, int *lock_fd, int *portal_fd, int argc, char *argv[]) {
+static bool parse_options(struct server *server, int *lock_fd, int argc, char *argv[]) {
     if (argc % 2 != 1) {
         return false;
     }
@@ -4133,15 +4210,14 @@ static bool parse_options(struct server *server, int *lock_fd, int *portal_fd, i
     for (int i = 1; i < argc; i += 2) {
         const char *name = argv[i];
         const char *value = argv[i + 1];
-        if (strcmp(name, "--lock-fd") == 0 || strcmp(name, "--portal-capture-fd") == 0) {
-            int *destination = strcmp(name, "--lock-fd") == 0 ? lock_fd : portal_fd;
+        if (strcmp(name, "--lock-fd") == 0 && *lock_fd < 0) {
             char *end;
             errno = 0;
             long fd = strtol(value, &end, 10);
-            if (*destination >= 0 || errno || end == value || *end != '\0' || fd < 3 || fd > INT_MAX) {
+            if (errno || end == value || *end != '\0' || fd < 3 || fd > INT_MAX) {
                 return false;
             }
-            *destination = fd;
+            *lock_fd = fd;
 #if WLR_HAS_XWAYLAND
         } else if (strcmp(name, "--xwayland") == 0 && !server->enable_xwayland && strcmp(value, "on") == 0) {
             server->enable_xwayland = true;
@@ -4197,6 +4273,10 @@ static bool parse_options(struct server *server, int *lock_fd, int *portal_fd, i
             server->notifications = value;
         } else if (strcmp(name, "--capture-client") == 0 && !server->capture_command) {
             server->capture_command = value;
+        } else if (strcmp(name, "--portal-capture-launcher") == 0 && !server->portal_launcher) {
+            server->portal_launcher = value;
+        } else if (strcmp(name, "--portal-capture-backend") == 0 && !server->portal_backend) {
+            server->portal_backend = value;
         } else if (strcmp(name, "--desktop-session") == 0 && !server->desktop_session) {
             server->desktop_session = value;
         } else if (strcmp(name, "--private-desktop-session") == 0 && !server->desktop_session) {
@@ -4219,7 +4299,8 @@ static bool parse_options(struct server *server, int *lock_fd, int *portal_fd, i
         }
     }
     return (*lock_fd < 0 || !server->locker)
-        && (*portal_fd < 0 || (*portal_fd != *lock_fd && (*lock_fd >= 0 || server->locker)))
+        && (!!server->portal_launcher == !!server->portal_backend)
+        && (!server->portal_launcher || *lock_fd >= 0 || server->locker)
         && (!server->idle_lock_delay_ms || server->locker)
         && (!server->private_desktop_session || !server->panel)
         && (!server->exit_shortcut || !server->session_menu)
@@ -4229,15 +4310,15 @@ static bool parse_options(struct server *server, int *lock_fd, int *portal_fd, i
 
 int main(int argc, char *argv[]) {
     struct server server = {0};
-    int lock_fd = -1, portal_fd = -1;
+    int lock_fd = -1;
     bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
-    if (help || !parse_options(&server, &lock_fd, &portal_fd, argc, argv)) {
+    if (help || !parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH] "
-            "[--portal-capture-fd FD]"
+            "[--portal-capture-launcher PATH --portal-capture-backend PATH]"
 #if WLR_HAS_XWAYLAND
             " [--xwayland on]"
 #endif
@@ -4320,7 +4401,7 @@ int main(int argc, char *argv[]) {
     if ((lock_fd >= 0 || server.locker) && !install_session_lock(&server, lock_fd)) {
         goto cleanup;
     }
-    if (portal_fd >= 0 && !install_portal_capture(&server, portal_fd)) {
+    if (server.portal_launcher && !install_portal_capture(&server)) {
         wlr_log(WLR_ERROR, "Could not initialize the private portal capture connection");
         goto cleanup;
     }
@@ -4357,7 +4438,7 @@ int main(int argc, char *argv[]) {
     }
 #endif
     if (server.lock_manager || server.workspaces || server.taskbar || server.capture
-            || server.portal_client || server.x11_display) {
+            || server.portal_copy || server.x11_display) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
 
@@ -4453,6 +4534,7 @@ cleanup:
         kill(server.session_menu_pid, SIGTERM);
     }
     cancel_touches(&server);
+    stop_portal(&server);
     stop_capture(&server);
     if (server.capture_stop_timer) {
         wl_event_source_remove(server.capture_stop_timer);
