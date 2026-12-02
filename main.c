@@ -4914,7 +4914,7 @@ static bool attach_compartment_view(struct server *server, struct compartment_vi
     return true;
 }
 
-static void start_compartment_view(struct server *server, char *id, char *uuid, char *execution) {
+static void start_compartment_view(struct server *server, char *id, char *uuid, char *execution, bool serial) {
     struct compartment_view *view = NULL;
     for (size_t i = server->compartment_view_count; i < MAX_COMPARTMENT_VIEWS; i++) {
         if (!server->compartment_views[i].pid && !server->compartment_views[i].client) {
@@ -4939,7 +4939,12 @@ static void start_compartment_view(struct server *server, char *id, char *uuid, 
         free(child);
         return;
     }
-    char *command[] = {(char *)server->compartment_viewer, id, uuid, execution, NULL};
+    char *command[6] = {(char *)server->compartment_viewer};
+    size_t next = 1;
+    if (serial) command[next++] = "--serial";
+    command[next++] = id;
+    command[next++] = uuid;
+    command[next] = execution;
     const int result = spawn_session_client(&child->pid, command, NULL, NULL, pair[0], pair[1], true);
     close(pair[1]);
     if (result) {
@@ -4969,7 +4974,7 @@ static bool valid_compartment_request(const char *id, const char *uuid, const ch
 static int handle_compartment_request(int fd, uint32_t mask, void *data) {
     struct server *server = data;
     if (!(mask & WL_EVENT_READABLE)) return 0;
-    char record[168];
+    char record[176];
     union {
         struct cmsghdr alignment;
         char bytes[CMSG_SPACE(sizeof(struct ucred))];
@@ -5010,8 +5015,10 @@ static int handle_compartment_request(int fd, uint32_t mask, void *data) {
     char *id = strtok_r(record, " ", &remainder);
     char *uuid = strtok_r(NULL, " ", &remainder);
     char *execution = strtok_r(NULL, " ", &remainder);
-    if (valid_compartment_request(id, uuid, execution) && !strtok_r(NULL, " ", &remainder)) {
-        start_compartment_view(server, id, uuid, execution);
+    char *mode = strtok_r(NULL, " ", &remainder);
+    if (valid_compartment_request(id, uuid, execution)
+            && (!mode || strcmp(mode, "serial") == 0) && !strtok_r(NULL, " ", &remainder)) {
+        start_compartment_view(server, id, uuid, execution, mode != NULL);
     }
     return 0;
 }
