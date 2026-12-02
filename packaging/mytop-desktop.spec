@@ -134,7 +134,10 @@ preview_entry=%{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.deskt
 grep -Fx 'Exec=%{_bindir}/mytop-session --native-plasma' "$preview_entry"
 grep -Fx 'Name=Lavender (Preview)' "$preview_entry"
 grep -Fx 'Icon=mytop-preview' "$preview_entry"
+grep -Fx 'TryExec=plasmashell' "$preview_entry"
+grep -Fx 'DesktopNames=Mytop-Plasma;Mytop;KDE;' "$preview_entry"
 test -x %{buildroot}%{_bindir}/mytop-session
+test -x %{buildroot}%{_bindir}/mytop-compositor
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-plasma-shell
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-plasma-launcher
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-plasma-lock
