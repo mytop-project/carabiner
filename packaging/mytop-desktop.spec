@@ -63,14 +63,15 @@ Plasma Shell on the native Mytop compositor.
 %endif
 
 %package -n mytop-container-tools
-Summary:        Native desktop controls for Mytop containers
+Summary:        Native desktop controls for Mytop containers and virtual machines
 Requires:       mytop-container-agent
 Requires:       jq
 Requires:       kdialog
 
 %description -n mytop-container-tools
-Desktop launcher for inspecting, starting, and stopping the container
-configured in the Mytop user service.
+Desktop launcher for discovering, enrolling, inspecting, starting,
+and stopping workloads in the Mytop user service. Supports rootless
+Podman containers and libvirt QEMU session virtual machines.
 
 %prep
 %setup -q -n compositor
