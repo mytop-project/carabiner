@@ -245,5 +245,6 @@ hidden until a fresh unlock after wake. Logind can suspend when its delay
 expires even when no locked frame was confirmed. If the system bus is
 lost, Mytop discards the old delay and reconnects with backoff. An active
 sleep veil stays in place until the authenticated logind service reports
-that sleep preparation has ended. Check the session log for degraded
-operation and use the manual locker if the delay is unavailable.
+that sleep preparation has ended. The session log reports when the delay
+is armed. If logind reports no usable delay or denies the request, Mytop
+logs that manual locking is required.

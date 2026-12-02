@@ -42,6 +42,7 @@ struct sleep_logind {
     int inhibitor;
     char *session_id, *owner;
     bool preparing, veil, owns_seat, delay_known, match_failed;
+    bool arm_failure_reported;
     unsigned installed_matches;
     uint64_t reconnect_at_usec, reconnect_delay_usec;
     uint64_t delay_usec, started_usec, retry_usec;
@@ -144,6 +145,13 @@ static int owner_reply(sd_bus_message *message, void *data, sd_bus_error *error)
     return 0;
 }
 
+static void report_unarmed(struct sleep_logind *sleep, const char *reason) {
+    if (!sleep->arm_failure_reported) {
+        wlr_log(WLR_ERROR, "%s; lock manually before suspending", reason);
+        sleep->arm_failure_reported = true;
+    }
+}
+
 static int inhibitor_reply(sd_bus_message *message, void *data, sd_bus_error *error) {
     (void)error;
     struct sleep_logind *sleep = data;
@@ -154,10 +162,11 @@ static int inhibitor_reply(sd_bus_message *message, void *data, sd_bus_error *er
             && sd_bus_message_read(message, "h", &borrowed) > 0) {
         sleep->inhibitor = fcntl(borrowed, F_DUPFD_CLOEXEC, 3);
     }
-    if (sleep->inhibitor < 0) {
-        wlr_log(WLR_ERROR, "Could not arm the Mytop logind sleep delay");
-    } else {
+    if (sleep->inhibitor >= 0) {
+        sleep->arm_failure_reported = false;
         wlr_log(WLR_INFO, "Mytop logind sleep delay armed");
+    } else if (!sleep->preparing && session_active(sleep)) {
+        report_unarmed(sleep, "Could not arm the Mytop logind sleep delay");
     }
     return 0;
 }
@@ -173,11 +182,15 @@ static int preparing_reply(sd_bus_message *message, void *data, sd_bus_error *er
         return 0;
     }
     prepare(sleep, preparing);
-    if (!preparing && sleep->delay_known && sleep->delay_usec > 0 && session_active(sleep)) {
+    if (!preparing && session_active(sleep)) {
+        if (!sleep->delay_known || sleep->delay_usec == 0) {
+            report_unarmed(sleep, "Logind did not report a usable Mytop sleep delay");
+            return 0;
+        }
         if (sd_bus_call_method_async(sleep->bus, &sleep->request, sleep->owner, LOGIN1_PATH,
                 LOGIN1_MANAGER, "Inhibit", inhibitor_reply, sleep, "ssss", "sleep",
                 "Mytop Env", "Present the session lock before sleep", "delay") < 0) {
-            wlr_log(WLR_ERROR, "Could not request the Mytop logind sleep delay");
+            report_unarmed(sleep, "Could not request the Mytop logind sleep delay");
         }
     }
     return 0;
