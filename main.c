@@ -5096,6 +5096,11 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             server->idle_lock_delay_ms = (int)seconds * 1000;
+        } else if (strcmp(name, "--exit-shortcut") == 0 && !server->exit_shortcut && strcmp(value, "on") == 0) {
+            server->exit_shortcut = true;
+        } else if (strcmp(name, "--plasma-lock-shortcut") == 0
+                && !server->plasma_lock_shortcut && strcmp(value, "on") == 0) {
+            server->plasma_lock_shortcut = true;
         } else if (strcmp(name, "--panel-config") == 0 && !server->panel_config) {
             if (!valid_option_file(name, value, R_OK)) {
                 return false;
@@ -5146,11 +5151,6 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->private_desktop_session = true;
         } else if (strcmp(name, "--session-menu") == 0 && !server->session_menu) {
             server->session_menu = value;
-        } else if (strcmp(name, "--exit-shortcut") == 0 && !server->exit_shortcut && strcmp(value, "on") == 0) {
-            server->exit_shortcut = true;
-        } else if (strcmp(name, "--plasma-lock-shortcut") == 0
-                && !server->plasma_lock_shortcut && strcmp(value, "on") == 0) {
-            server->plasma_lock_shortcut = true;
         } else if (strcmp(name, "--activation-environment") == 0 && !server->activation_environment) {
             server->activation_environment = value;
         } else if (strcmp(name, "--open-home") == 0 && !server->open_home) {
