@@ -63,6 +63,7 @@
 #include "session_process.h"
 #include "window_capture.h"
 #include "mytop-shell-lock-v1-server-protocol.h"
+#include "direct_logind.h"
 #include "sleep_veil.h"
 #include "workspace_server.h"
 
@@ -194,6 +195,7 @@ struct server {
     struct wlr_session_lock_v1 *lock;
     bool locked, lock_acknowledged, untracked_output;
     bool sleep_veil, resume_locker_pending;
+    bool require_direct_logind;
     struct wl_listener new_output, new_input, new_toplevel, new_popup;
     struct wl_listener new_decoration;
     struct wlr_xdg_activation_v1 *activation;
@@ -4328,6 +4330,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             *lock_fd = fd;
+        } else if (strcmp(name, "--direct-logind") == 0 && !server->require_direct_logind && strcmp(value, "on") == 0) {
+            server->require_direct_logind = true;
 #if WLR_HAS_XWAYLAND
         } else if (strcmp(name, "--xwayland") == 0 && !server->enable_xwayland) {
             if (strcmp(value, "on") != 0 && strcmp(value, "auto") != 0) {
@@ -4432,7 +4436,7 @@ int main(int argc, char *argv[]) {
             "[--launcher PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
-            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]"
+            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH] [--direct-logind on]"
 #if WLR_HAS_XWAYLAND
             " [--xwayland on] [--xwayland auto]"
 #endif
@@ -4460,7 +4464,8 @@ int main(int argc, char *argv[]) {
         return status;
     }
     struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
-    struct wlr_backend *backend = wlr_backend_autocreate(loop, NULL);
+    struct wlr_backend *backend = server.require_direct_logind
+        ? direct_logind_backend_create(loop) : wlr_backend_autocreate(loop, NULL);
     if (!backend) {
         goto cleanup;
     }

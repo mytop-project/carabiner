@@ -6,6 +6,7 @@ wlroots = dependency('wlroots-0.19', version: ['>=0.19.0', '<0.20.0'])
 xkbcommon = dependency('xkbcommon')
 libdrm = dependency('libdrm')
 pixman = dependency('pixman-1')
+systemd = dependency('libsystemd', required: false)
 scanner = find_program('wayland-scanner')
 cc = meson.get_compiler('c')
 
@@ -107,12 +108,12 @@ shell_lock_code = custom_target(
 
 executable(
   'mytop-compositor',
-  ['main.c', 'session_process.c', 'workspace_server.c', 'window_capture.c',
+  ['main.c', 'direct_logind.c', 'session_process.c', 'workspace_server.c', 'window_capture.c',
    'output_config.c', 'output_order.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    shell_lock_header, shell_lock_code] + protocol_headers,
-  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman],
-  c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'],
+  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, systemd],
+  c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : []),
   install: true,
 )

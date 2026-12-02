@@ -234,3 +234,11 @@ session socket. These paths have received static review only.
 
 See [tracker #919](https://github.com/mytop-project/tracker/issues/919) and the
 [wlroots API reference](https://wlroots.pages.freedesktop.org/wlroots/).
+
+
+`--direct-logind on` is an explicit direct-login mode. It requires a
+local active logind user session for the compositor process and opens
+only its DRM seat using libseat's logind backend. Nested, headless and
+alternate libseat backends use the regular launch path. This option
+verifies ownership for future sleep integration. It does not acquire a
+sleep inhibitor or lock the session before suspend.
