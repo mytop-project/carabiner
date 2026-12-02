@@ -794,15 +794,26 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
         const struct output_settings *settings) {
     struct wlr_output_mode *preferred = enabled ? wlr_output_preferred_mode(output) : NULL;
     if (enabled && settings && settings->mode_width) {
-        struct wlr_output_mode *mode;
+        struct wlr_output_mode *closest = NULL, *mode;
+        // Display settings can round 59.94 Hz to 60 Hz. Prefer an exact match
+        // and only consider modes at the requested resolution.
+        long long closest_delta = 101;
         wl_list_for_each(mode, &output->modes, link) {
-            if (mode->width == settings->mode_width && mode->height == settings->mode_height
-                    && mode->refresh == settings->mode_refresh) {
-                if (commit_output_configuration(output, true, default_scale, settings, mode)) {
-                    return true;
-                }
-                break;
+            if (mode->width != settings->mode_width || mode->height != settings->mode_height) {
+                continue;
             }
+            long long delta = llabs((long long)mode->refresh - settings->mode_refresh);
+            if (delta < closest_delta) {
+                closest = mode;
+                closest_delta = delta;
+            }
+        }
+        if (closest && commit_output_configuration(output, true, default_scale, settings, closest)) {
+            if (closest_delta) {
+                wlr_log(WLR_INFO, "Using %dx%d@%d mHz on %s (requested %d mHz)",
+                    closest->width, closest->height, closest->refresh, output->name, settings->mode_refresh);
+            }
+            return true;
         }
         wlr_log(WLR_ERROR, "Could not use %dx%d@%d mHz on %s, trying the preferred mode",
             settings->mode_width, settings->mode_height, settings->mode_refresh, output->name);
