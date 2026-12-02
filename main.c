@@ -2568,6 +2568,16 @@ static int display_relative_offset(int position, int origin, int available, int 
     return offset < limit ? (int)offset : limit;
 }
 
+static void fit_floating_size(struct window *window, struct wlr_box *geometry, struct wlr_box area) {
+    const struct window_size_limits limits = window->ops->get_limits(window);
+    if (geometry->width > area.width) {
+        geometry->width = limits.min_width > area.width ? limits.min_width : area.width;
+    }
+    if (geometry->height > area.height) {
+        geometry->height = limits.min_height > area.height ? limits.min_height : area.height;
+    }
+}
+
 static void recover_floating_window(struct window *window) {
     struct server *server = window->server;
     struct wlr_scene_node *node = &window->tree->node;
@@ -2593,12 +2603,16 @@ static void recover_floating_window(struct window *window) {
     if (stays_on_output && wlr_box_contains_point(&area, node->x, node->y)) {
         return;
     }
+    const struct wlr_box previous = window_layout_box(window);
+    struct wlr_box geometry = previous;
+    if (target != tracked) {
+        fit_floating_size(window, &geometry, area);
+    }
     if (tracked) {
         struct wlr_box origin = area;
         if (!stays_on_output) {
             wlr_output_layout_get_box(server->layout, tracked->handle, &origin);
         }
-        const struct wlr_box geometry = window_layout_box(window);
         x += display_relative_offset(node->x, origin.x, area.width, geometry.width);
         y += display_relative_offset(node->y, origin.y, area.height, geometry.height);
     }
@@ -2607,6 +2621,9 @@ static void recover_floating_window(struct window *window) {
     }
     window->resize_anchor_edges = WLR_EDGE_NONE;
     position_window(window, x, y);
+    if (geometry.width != previous.width || geometry.height != previous.height) {
+        window->ops->request_size(window, geometry.width, geometry.height);
+    }
 }
 
 static void recover_floating_windows(struct server *server) {
@@ -2700,16 +2717,6 @@ static struct output *next_window_display(struct server *server, struct output *
     }
     const struct wlr_output_layout_output *target = next ? next : wrap;
     return target ? output_for(server, target->output) : NULL;
-}
-
-static void fit_floating_size(struct window *window, struct wlr_box *geometry, struct wlr_box area) {
-    const struct window_size_limits limits = window->ops->get_limits(window);
-    if (geometry->width > area.width) {
-        geometry->width = limits.min_width > area.width ? limits.min_width : area.width;
-    }
-    if (geometry->height > area.height) {
-        geometry->height = limits.min_height > area.height ? limits.min_height : area.height;
-    }
 }
 
 static void move_window_to_display(struct window *window, bool backwards) {
