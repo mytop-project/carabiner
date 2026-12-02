@@ -4007,7 +4007,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         enum child_kind kind = APP_CHILD;
         if (lock_shortcut) {
             if (shortcut == LOCK_KEY && server->locked && !server->sleep_veil &&
-                    !server->lock_acknowledged && server->locker_pid) {
+                    (!server->lock || !server->lock_acknowledged) && server->locker_pid) {
                 // A foreground locker can stall before it presents a lock.
                 // Revoke its private client before asking the reaper to replace it.
                 if (server->lock_client) {
