@@ -82,8 +82,8 @@ lavender-display-layout primary-output < plasma-displays.json
 From a source checkout, use `python3 tools/plasma-display-layout.py` in place
 of `lavender-display-layout`. Save the two results under the corresponding names in Mytop's configuration
 directory after checking the connector names. The converter preserves active
-display positions, scale, rotation, current mode and the primary connector.
-Mirroring and disabled displays require separate handling.
+display positions, scale, rotation, current mode and display priority. It also
+records connected disabled outputs. The converter rejects mirrored layouts.
 
 
 Put one `CONNECTOR X Y` entry per monitor in
@@ -141,8 +141,10 @@ are allowed around the connector. For a one-session override, set
 The compositor publishes the desktop output order through
 [KDE's output-order protocol](https://github.com/KDE/plasma-wayland-protocols/blob/cd65734cccdf2c60b2e446b0e6416400e697755d/src/protocols/kde-output-order-v1.xml).
 Plasma uses the first output as its primary display. If the configured
-connector is unavailable, the first enabled connector by name takes
-precedence until the configured display returns. The compositor publishes
+connector is unavailable, the next enabled connector by saved `priority=NUM`
+takes precedence until the configured display returns. Connectors without a
+priority are ordered by name after those with a priority. The session log
+records the complete order published to Plasma after output changes. The compositor publishes
 display names and their order without changing saved Plasma panel settings.
 
 ## Session and integration boundaries
