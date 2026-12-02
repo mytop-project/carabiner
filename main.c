@@ -204,6 +204,9 @@ struct server {
     struct wlr_scene_rect *capture_edges[4];
     pid_t locker_pid, panel_pid, notifications_pid, polkit_agent_pid;
     pid_t capture_pid;
+    pid_t audio_pid;
+    unsigned audio_queue[16];
+    size_t audio_pending;
     struct wl_event_source *capture_stop_timer;
     pid_t desktop_session_pid, session_menu_pid;
     pid_t activation_pid;
@@ -1518,6 +1521,9 @@ static void start_child(struct server *server, const char *path, enum child_kind
     } else if (kind == SESSION_MENU_CHILD) {
         server->session_menu_pid = child->pid;
     }
+    if (child->audio_shortcut) {
+        server->audio_pid = child->pid;
+    }
     wl_list_insert(&server->children, &child->link);
 }
 
@@ -1691,6 +1697,20 @@ void sleep_veil_end(struct server *server) {
     restart_locker_after_resume(server);
 }
 
+static void run_pending_audio(struct server *server) {
+    if (server->locked || (server->desktop_session && !server->desktop_session_pid)) {
+        server->audio_pending = 0;
+        return;
+    }
+    while (!server->audio_pid && server->audio_pending) {
+        enum child_kind next = server->audio_queue[0];
+        --server->audio_pending;
+        memmove(server->audio_queue, server->audio_queue + 1,
+            server->audio_pending * sizeof(server->audio_queue[0]));
+        start_child(server, server->wpctl, next);
+    }
+}
+
 static int reap_children(int signal, void *data) {
     (void)signal;
     struct server *server = data;
@@ -1820,11 +1840,12 @@ static int reap_children(int signal, void *data) {
                 wlr_log(WLR_ERROR, "Could not determine the desktop session exit status");
             }
             wl_display_terminate(server->display);
-        } else if (child->audio_shortcut && exited == child->pid) {
-            if (WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+        } else if (child->audio_shortcut) {
+            server->audio_pid = 0;
+            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
                 wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl exited with status %d",
                     WEXITSTATUS(child_status));
-            } else if (WIFSIGNALED(child_status)) {
+            } else if (exited == child->pid && WIFSIGNALED(child_status)) {
                 wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl was terminated by signal %d",
                     WTERMSIG(child_status));
             }
@@ -1840,6 +1861,7 @@ static int reap_children(int signal, void *data) {
         wl_list_remove(&child->link);
         free(child);
     }
+    run_pending_audio(server);
     if (server->activation_timer && !server->activation_pid) {
         finish_activation(server);
     }
@@ -3681,7 +3703,10 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         default: kind = MIC_MUTE_CHILD; break;
         }
         device->swallowed_shortcuts |= shortcut;
-        start_child(server, server->wpctl, kind);
+        if (server->audio_pending < sizeof(server->audio_queue) / sizeof(server->audio_queue[0])) {
+            server->audio_queue[server->audio_pending++] = kind;
+            run_pending_audio(server);
+        }
         return true;
     }
     const char *program = NULL;
@@ -5226,6 +5251,10 @@ cleanup:
         server.capture_stop_timer = NULL;
     }
     finish_session_child(server.capture_pid, "Window sharing client");
+    if (server.audio_pid) {
+        kill(server.audio_pid, SIGTERM);
+        finish_session_child(server.audio_pid, "Audio shortcut");
+    }
 #if WLR_HAS_XWAYLAND
     if (server.xwayland) {
         wl_list_remove(&server.new_xwayland_surface.link);
