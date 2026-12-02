@@ -192,6 +192,16 @@ Keep ScreenCast disabled until the outline on rotated and scaled outputs,
 chooser cancellation, PipeWire access, and lock and unlock have been
 verified with a request or stream in progress.
 
+The RPM spec can include the inactive launcher and chooser configuration
+as a separate `mytop-obs-capture-draft` package when a local builder sets
+`with_obs_capture_draft=1`. The strict portal backend and its registration
+are supplied separately. To evaluate it in an isolated session, supply
+the matching strict backend binary as `--portal-capture-backend` and the
+draft launcher as `--portal-capture-launcher`. An OBS runtime also needs
+the user PipeWire session and a session-specific ScreenCast portal routing
+to that supervised backend. Verify that the stock wlr backend cannot take
+over after a lock or crash before enabling that routing.
+
 Any local client in this session can create a layer overlay and request
 exclusive keyboard focus. The seat clipboard is also session-wide. Use this
 configuration only for mutually trusted clients. A cross-compartment display

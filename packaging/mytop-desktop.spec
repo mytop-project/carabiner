@@ -76,6 +76,19 @@ Desktop launcher for discovering, enrolling, inspecting, starting,
 and stopping workloads in the Mytop user service. Supports rootless
 Podman containers and libvirt QEMU session virtual machines.
 
+%if 0%{?with_obs_capture_draft}
+%package -n mytop-obs-capture-draft
+Summary:        Local opt-in launch files for the Mytop ScreenCast draft
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+Requires:       /usr/bin/slurp
+Requires:       /usr/bin/timeout
+
+%description -n mytop-obs-capture-draft
+Draft launcher and monitor chooser configuration for a separately supplied
+strict wlroots portal backend. Installing these files does not change the
+desktop portal configuration or start the backend.
+%endif
+
 %prep
 %setup -q -n compositor
 tar -xf %{SOURCE1}
@@ -89,6 +102,10 @@ cp %{SOURCE2} wlroots/protocol/
 %install
 %meson_install
 %make_install -C desktop/desktop-linux PREFIX=%{_prefix}
+%if 0%{?with_obs_capture_draft}
+install -D -m 755 packaging/portal-capture-draft/start-wlr-portal %{buildroot}%{_datadir}/mytop-obs-capture-draft/start-wlr-portal
+install -D -m 644 packaging/portal-capture-draft/wlr-portal.conf %{buildroot}%{_datadir}/mytop-obs-capture-draft/wlr-portal.conf
+%endif
 %if ! 0%{?with_plasma_preview}
 rm -f %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop \
    %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf \
@@ -131,3 +148,9 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
 %license desktop/LICENSE
 %{_bindir}/mytop-containers
 %{_datadir}/applications/mytop-containers.desktop
+
+%if 0%{?with_obs_capture_draft}
+%files -n mytop-obs-capture-draft
+%license LICENSE
+%{_datadir}/mytop-obs-capture-draft/
+%endif
