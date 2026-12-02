@@ -142,7 +142,8 @@ install -m 644 packaging/portal-capture-draft/mytop-plasma-screencast-portals.co
 rm -f %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop \
    %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf \
    %{buildroot}%{_datadir}/mytop-session/mytop-plasma-shell \
-   %{buildroot}%{_datadir}/mytop-session/mytop-plasma-launcher
+   %{buildroot}%{_datadir}/mytop-session/mytop-plasma-launcher \
+   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
 %endif
 rm %{buildroot}%{_datadir}/wayland-sessions/mytop.desktop \
    %{buildroot}%{_datadir}/wayland-sessions/mytop-lxqt.desktop \
@@ -182,6 +183,7 @@ fi
 %{_datadir}/mytop-session/mytop-plasma-shell
 %{_datadir}/mytop-session/mytop-plasma-launcher
 %{_datadir}/wayland-sessions/mytop-native-plasma.desktop
+%{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
 %{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf
 %endif
 
