@@ -6,6 +6,7 @@
 #include <linux/input-event-codes.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4914,7 +4915,7 @@ static bool attach_compartment_view(struct server *server, struct compartment_vi
     return true;
 }
 
-static void start_compartment_view(struct server *server, char *id, char *uuid, char *execution, bool serial) {
+static const char *start_compartment_view(struct server *server, char *id, char *uuid, char *execution, bool serial) {
     struct compartment_view *view = NULL;
     for (size_t i = server->compartment_view_count; i < MAX_COMPARTMENT_VIEWS; i++) {
         if (!server->compartment_views[i].pid && !server->compartment_views[i].client) {
@@ -4923,21 +4924,20 @@ static void start_compartment_view(struct server *server, char *id, char *uuid, 
         }
     }
     if (!view) {
-        wlr_log(WLR_ERROR, "All compartment viewer slots are occupied");
-        return;
+        return "busy";
     }
     struct child_process *child = calloc(1, sizeof(*child));
-    if (!child) return;
+    if (!child) return "failed";
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0) {
         free(child);
-        return;
+        return "failed";
     }
     view->fd = pair[0];
     if (!attach_compartment_view(server, view)) {
         close(pair[1]);
         free(child);
-        return;
+        return "failed";
     }
     char *command[6] = {(char *)server->compartment_viewer};
     size_t next = 1;
@@ -4951,11 +4951,12 @@ static void start_compartment_view(struct server *server, char *id, char *uuid, 
         wl_client_destroy(view->client);
         free(child);
         wlr_log(WLR_ERROR, "Could not start the compartment viewer: %s", strerror(result));
-        return;
+        return "failed";
     }
     view->pid = child->pid;
     child->compartment_view = view;
     wl_list_insert(&server->children, &child->link);
+    return "accepted";
 }
 
 static bool valid_compartment_request(const char *id, const char *uuid, const char *execution) {
@@ -4980,7 +4981,9 @@ static int handle_compartment_request(int fd, uint32_t mask, void *data) {
         char bytes[CMSG_SPACE(sizeof(struct ucred))];
     } control;
     struct iovec payload = {.iov_base = record, .iov_len = sizeof(record) - 1};
+    struct sockaddr_un sender = {0};
     struct msghdr message = {
+        .msg_name = &sender, .msg_namelen = sizeof(sender),
         .msg_iov = &payload, .msg_iovlen = 1,
         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
     };
@@ -5007,18 +5010,28 @@ static int handle_compartment_request(int fd, uint32_t mask, void *data) {
             }
         }
     }
-    if (!authenticated || unexpected || server->locked || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+    if (!authenticated || unexpected || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
             || memchr(record, '\0', length)) return 0;
 
-    record[length] = '\0';
-    char *remainder;
-    char *id = strtok_r(record, " ", &remainder);
-    char *uuid = strtok_r(NULL, " ", &remainder);
-    char *execution = strtok_r(NULL, " ", &remainder);
-    char *mode = strtok_r(NULL, " ", &remainder);
-    if (valid_compartment_request(id, uuid, execution)
-            && (!mode || strcmp(mode, "serial") == 0) && !strtok_r(NULL, " ", &remainder)) {
-        start_compartment_view(server, id, uuid, execution, mode != NULL);
+    const char *reply = server->locked ? "locked" : "invalid";
+    if (!server->locked) {
+        record[length] = '\0';
+        char *remainder;
+        char *id = strtok_r(record, " ", &remainder);
+        char *uuid = strtok_r(NULL, " ", &remainder);
+        char *execution = strtok_r(NULL, " ", &remainder);
+        char *mode = strtok_r(NULL, " ", &remainder);
+        if (valid_compartment_request(id, uuid, execution)
+                && (!mode || strcmp(mode, "serial") == 0) && !strtok_r(NULL, " ", &remainder)) {
+            reply = start_compartment_view(server, id, uuid, execution, mode != NULL);
+        }
+    }
+    // Replies go only to the requester's temporary abstract socket.
+    if (sender.sun_family == AF_UNIX && sender.sun_path[0] == '\0'
+            && message.msg_namelen > offsetof(struct sockaddr_un, sun_path) + 1
+            && message.msg_namelen <= sizeof(sender)) {
+        sendto(fd, reply, strlen(reply), MSG_DONTWAIT,
+            (struct sockaddr *)&sender, message.msg_namelen);
     }
     return 0;
 }
