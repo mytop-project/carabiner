@@ -68,8 +68,9 @@ Recommends:     plasma-nm
 Requires:       xorg-x11-server-Xwayland
 
 %description -n mytop-plasma-session
-Lavender is the Mytop project desktop preview based on KDE Plasma. Includes the login
-entry, Mytop branding, launchers, and portal settings for the Mytop
+Lavender is a desktop environment preview based on KDE Plasma and part of
+Onii Rainbow by Onii Mediaworks. This package includes the Lavender login
+entry, branding, launchers, and portal settings for the Carabiner
 compositor. KDE Plasma retains its upstream credits and licensing.
 %endif
 
