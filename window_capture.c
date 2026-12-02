@@ -43,7 +43,9 @@ static struct wlr_texture *primary_texture(struct wlr_xdg_toplevel *target) {
     if (!texture || !texture->width || !texture->height
             || texture->width > MAX_CAPTURE_WIDTH || texture->height > MAX_CAPTURE_HEIGHT
             || surface->current.transform != WL_OUTPUT_TRANSFORM_NORMAL
-            || surface->current.viewport.has_src || surface->current.viewport.has_dst
+            // A destination size can scale the full buffer. A source rectangle
+            // may hide pixels that a raw buffer copy would expose.
+            || surface->current.viewport.has_src
             || !wl_list_empty(&surface->current.subsurfaces_below)
             || !wl_list_empty(&surface->current.subsurfaces_above)
             || !wl_list_empty(&target->base->popups)) {
