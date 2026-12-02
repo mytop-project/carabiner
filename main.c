@@ -1795,7 +1795,7 @@ static int reap_children(int signal, void *data) {
     bool desktop_session_ended = false;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
-        if (server->portal_pid == child->pid) {
+        if (server->portal_pid == child->pid || child->share) {
             siginfo_t info = {0};
             int result;
             do {
@@ -1806,7 +1806,11 @@ static int reap_children(int signal, void *data) {
             }
             if (result == 0) {
                 // The leader's PID still names our process group until it is reaped.
-                stop_portal(server);
+                if (child->share) {
+                    kill(-child->pid, SIGKILL);
+                } else {
+                    stop_portal(server);
+                }
             } else if (errno != ECHILD) {
                 continue;
             }
@@ -2072,7 +2076,7 @@ static int force_stop_capture_client(void *data) {
     share->stop_timer = NULL;
     if (share->pid) {
         wlr_log(WLR_ERROR, "Window sharing client did not exit after its grant was revoked");
-        kill(share->pid, SIGKILL);
+        kill(-share->pid, SIGKILL);
     }
     return 0;
 }
@@ -2086,11 +2090,11 @@ static void stop_capture(struct window_share *share) {
     }
     window_capture_revoke(share->capture);
     if (active && share->pid) {
-        kill(share->pid, SIGTERM);
+        kill(-share->pid, SIGTERM);
         struct wl_event_loop *loop = wl_display_get_event_loop(share->server->display);
         share->stop_timer = wl_event_loop_add_timer(loop, force_stop_capture_client, share);
         if (!share->stop_timer) {
-            kill(share->pid, SIGKILL);
+            kill(-share->pid, SIGKILL);
         } else if (wl_event_source_timer_update(share->stop_timer, 3000) != 0) {
             force_stop_capture_client(share);
         }
@@ -2160,7 +2164,7 @@ static void toggle_capture(struct server *server) {
     }
     char *command[] = {(char *)share->command, NULL};
     int result = spawn_session_client(&child->pid, command, NULL, NULL,
-        connection[0], connection[1], false);
+        connection[0], connection[1], true);
     close(connection[1]);
     if (result) {
         stop_capture(share);
@@ -5411,6 +5415,9 @@ cleanup:
         if (share->stop_timer) {
             wl_event_source_remove(share->stop_timer);
             share->stop_timer = NULL;
+        }
+        if (share->pid > 0) {
+            kill(-share->pid, SIGKILL);
         }
         retiring[retiring_count++] = (struct session_exit_child){ share->pid, "Window sharing client" };
     }
