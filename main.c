@@ -2400,6 +2400,13 @@ static void layer_map(struct wl_listener *listener, void *data) {
     struct layer *exclusive = exclusive_layer(layer->server);
     if (exclusive) {
         focus_layer(layer->server, exclusive);
+    } else if (!layer->server->locked && layer->server->private_desktop_session
+            && layer_of(layer) == OVERLAY
+            && layer->handle->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+            && wl_resource_get_client(layer->handle->resource) == layer->server->panel_client) {
+        // A supervised shell can open a task switcher from its navigation bar.
+        // Give the overlay keyboard focus before the first click inside it.
+        focus_layer(layer->server, layer);
     }
 }
 
