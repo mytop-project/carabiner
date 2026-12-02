@@ -87,11 +87,13 @@ jobs:
             https://gitlab.freedesktop.org/wlroots/wlroots/-/raw/0.19.3/protocol/wlr-layer-shell-unstable-v1.xml \
             -o "$top/SOURCES/wlr-layer-shell-unstable-v1.xml"
           plasma_preview=0
-          if test "$(rpm -E '%fedora')" = 45 &&
-             test -f desktop/desktop-linux/mytop-native-plasma.desktop &&
-             test -f desktop/desktop-linux/mytop-plasma-shell &&
-             test -f desktop/desktop-linux/mytop-plasma-launcher &&
-             test -f desktop/desktop-linux/mytop-plasma-portals.conf; then
+          if test "$(rpm -E '%fedora')" = 45; then
+            for asset in mytop-native-plasma.desktop mytop-plasma-shell mytop-plasma-launcher mytop-plasma-portals.conf; do
+              if ! test -f "desktop/desktop-linux/$asset"; then
+                printf 'Droidtop revision %s lacks required Plasma preview asset %s\n' "$DESKTOP_REVISION" "$asset" >&2
+                exit 1
+              fi
+            done
             plasma_preview=1
           fi
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
@@ -120,7 +122,7 @@ jobs:
       - name: Check install and session registration
         run: |
           set -eu
-          if ls repository/mytop-plasma-session-[0-9]*.rpm >/dev/null 2>&1; then
+          if test "$(rpm -E '%fedora')" = 45; then
             dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-plasma-session
             if rpm -q lxqt-session; then
               printf '%s\n' 'The Plasma preview must install without LXQt.' >&2
