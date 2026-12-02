@@ -1656,7 +1656,9 @@ void sleep_veil_end(struct server *server) {
         wl_client_destroy(server->lock_client);
     }
     if (server->locker_pid) {
-        kill(server->locker_pid, SIGTERM);
+        // This locker cannot authenticate after its private client is revoked.
+        // A hung helper must not prevent the replacement from starting.
+        kill(server->locker_pid, SIGKILL);
     }
     server->sleep_veil = false;
     server->resume_locker_pending = true;
@@ -1700,7 +1702,7 @@ static int reap_children(int signal, void *data) {
                 // Revoke the connection even if the locker passed its fd to a subprocess.
                 wl_client_destroy(server->lock_client);
             }
-            if (server->locked) {
+            if (server->locked && !server->resume_locker_pending) {
                 wlr_log(WLR_ERROR, "Locker exited while locked; press Super+Escape to retry");
             }
         } else if (server->panel_pid == child->pid) {
