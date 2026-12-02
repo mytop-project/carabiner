@@ -141,6 +141,10 @@ struct compartment_view {
     struct server *server;
     int fd;
     pid_t pid;
+    char id[65];
+    char uuid[37];
+    char execution[65];
+    bool serial;
     struct sockaddr_un requester;
     socklen_t requester_size;
     struct wl_event_source *startup_timer;
@@ -4984,10 +4988,13 @@ static const char *start_compartment_view(struct server *server, char *id, char 
         bool serial, const struct sockaddr_un *sender, socklen_t sender_size) {
     struct compartment_view *view = NULL;
     for (size_t i = server->compartment_view_count; i < MAX_COMPARTMENT_VIEWS; i++) {
-        if (!server->compartment_views[i].pid && !server->compartment_views[i].client &&
-                !server->compartment_views[i].window) {
-            view = &server->compartment_views[i];
-            break;
+        struct compartment_view *slot = &server->compartment_views[i];
+        if (slot->pid && slot->serial == serial && strcmp(slot->id, id) == 0 &&
+                strcmp(slot->uuid, uuid) == 0 && strcmp(slot->execution, execution) == 0) {
+            return "duplicate";
+        }
+        if (!view && !slot->pid && !slot->client && !slot->window) {
+            view = slot;
         }
     }
     if (!view) {
@@ -5021,6 +5028,10 @@ static const char *start_compartment_view(struct server *server, char *id, char 
         return "failed";
     }
     view->pid = child->pid;
+    snprintf(view->id, sizeof(view->id), "%s", id);
+    snprintf(view->uuid, sizeof(view->uuid), "%s", uuid);
+    snprintf(view->execution, sizeof(view->execution), "%s", execution);
+    view->serial = serial;
     child->compartment_view = view;
     wl_list_insert(&server->children, &child->link);
     if (sender_size) {
