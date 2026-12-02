@@ -2571,6 +2571,7 @@ static void maximize_window(struct window *window, bool maximize) {
     }
     if (maximize != window->maximized) {
         window->resize_anchor_edges = WLR_EDGE_NONE;
+        window->maximized = maximize;
         if (maximize) {
             if (window->server->grabbed_window == window) {
                 finish_window_grab(window->server);
@@ -2581,7 +2582,6 @@ static void maximize_window(struct window *window, bool maximize) {
         } else {
             restore_floating_window(window);
         }
-        window->maximized = maximize;
     }
     window->ops->set_maximized(window, window->maximized);
     sync_taskbar_window(window);
