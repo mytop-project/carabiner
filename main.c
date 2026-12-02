@@ -138,8 +138,12 @@ struct window;
 enum { MAX_WINDOW_SHARES = 4, MAX_COMPARTMENT_VIEWS = 4 };
 
 struct compartment_view {
+    struct server *server;
     int fd;
     pid_t pid;
+    struct sockaddr_un requester;
+    socklen_t requester_size;
+    struct wl_event_source *startup_timer;
     struct wl_client *client;
     struct wl_listener destroy;
 };
@@ -2889,6 +2893,20 @@ static void map_window(struct window *window, struct window *parent_window,
     update_window_suspension(window);
 }
 
+static void finish_compartment_start(struct compartment_view *view, const char *reply) {
+    if (view->startup_timer) {
+        wl_event_source_remove(view->startup_timer);
+        view->startup_timer = NULL;
+    }
+    if (view->requester_size) {
+        if (view->server->compartment_socket >= 0) {
+            sendto(view->server->compartment_socket, reply, strlen(reply), MSG_DONTWAIT,
+                (struct sockaddr *)&view->requester, view->requester_size);
+        }
+        view->requester_size = 0;
+    }
+}
+
 static void xdg_window_map(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, map);
@@ -2897,6 +2915,15 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
     const struct focus_target *target = parent_contents ? parent_contents->node.parent->node.data : NULL;
     map_window(window, target ? target->window : NULL,
         window->handle->requested.maximized, window->handle->requested.fullscreen);
+    struct server *server = window->server;
+    struct wl_client *client = wl_resource_get_client(window->surface->resource);
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
+        struct compartment_view *view = &server->compartment_views[i];
+        if (view->client != client || !view->startup_timer) continue;
+        finish_compartment_start(view, server->locked ? "locked" : "accepted");
+        if (server->locked && view->pid > 0) kill(-view->pid, SIGKILL);
+        break;
+    }
 }
 
 static void unmap_window(struct window *window) {
@@ -4902,12 +4929,14 @@ static void compartment_view_destroyed(struct wl_listener *listener, void *data)
     (void)data;
     struct compartment_view *view = wl_container_of(listener, view, destroy);
     view->client = NULL;
+    finish_compartment_start(view, "unavailable");
     wl_list_remove(&view->destroy.link);
 }
 
 static bool attach_compartment_view(struct server *server, struct compartment_view *view) {
     const int fd = view->fd;
     view->fd = -1;
+    view->server = server;
     view->client = attach_private_client(server->display, fd, "--compartment-view-fd");
     if (!view->client) return false;
     view->destroy.notify = compartment_view_destroyed;
@@ -4915,7 +4944,15 @@ static bool attach_compartment_view(struct server *server, struct compartment_vi
     return true;
 }
 
-static const char *start_compartment_view(struct server *server, char *id, char *uuid, char *execution, bool serial) {
+static int compartment_start_timeout(void *data) {
+    struct compartment_view *view = data;
+    finish_compartment_start(view, "timeout");
+    if (view->pid > 0) kill(-view->pid, SIGKILL);
+    return 0;
+}
+
+static const char *start_compartment_view(struct server *server, char *id, char *uuid, char *execution,
+        bool serial, const struct sockaddr_un *sender, socklen_t sender_size) {
     struct compartment_view *view = NULL;
     for (size_t i = server->compartment_view_count; i < MAX_COMPARTMENT_VIEWS; i++) {
         if (!server->compartment_views[i].pid && !server->compartment_views[i].client) {
@@ -4956,7 +4993,16 @@ static const char *start_compartment_view(struct server *server, char *id, char 
     view->pid = child->pid;
     child->compartment_view = view;
     wl_list_insert(&server->children, &child->link);
-    return "accepted";
+    if (sender_size) {
+        view->requester = *sender;
+        view->requester_size = sender_size;
+    }
+    view->startup_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+        compartment_start_timeout, view);
+    if (!view->startup_timer || wl_event_source_timer_update(view->startup_timer, 35000) < 0) {
+        compartment_start_timeout(view);
+    }
+    return NULL;
 }
 
 static bool valid_compartment_request(const char *id, const char *uuid, const char *execution) {
@@ -5013,6 +5059,9 @@ static int handle_compartment_request(int fd, uint32_t mask, void *data) {
     if (!authenticated || unexpected || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
             || memchr(record, '\0', length)) return 0;
 
+    const bool can_reply = sender.sun_family == AF_UNIX && sender.sun_path[0] == '\0'
+        && message.msg_namelen > offsetof(struct sockaddr_un, sun_path) + 1
+        && message.msg_namelen <= sizeof(sender);
     const char *reply = server->locked ? "locked" : "invalid";
     if (!server->locked) {
         record[length] = '\0';
@@ -5023,13 +5072,12 @@ static int handle_compartment_request(int fd, uint32_t mask, void *data) {
         char *mode = strtok_r(NULL, " ", &remainder);
         if (valid_compartment_request(id, uuid, execution)
                 && (!mode || strcmp(mode, "serial") == 0) && !strtok_r(NULL, " ", &remainder)) {
-            reply = start_compartment_view(server, id, uuid, execution, mode != NULL);
+            reply = start_compartment_view(server, id, uuid, execution, mode != NULL,
+                &sender, can_reply ? message.msg_namelen : 0);
         }
     }
     // Replies go only to the requester's temporary abstract socket.
-    if (sender.sun_family == AF_UNIX && sender.sun_path[0] == '\0'
-            && message.msg_namelen > offsetof(struct sockaddr_un, sun_path) + 1
-            && message.msg_namelen <= sizeof(sender)) {
+    if (reply && can_reply) {
         sendto(fd, reply, strlen(reply), MSG_DONTWAIT,
             (struct sockaddr *)&sender, message.msg_namelen);
     }
@@ -5698,7 +5746,11 @@ int main(int argc, char *argv[]) {
 
 cleanup:
     if (server.compartment_requests) wl_event_source_remove(server.compartment_requests);
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
+        finish_compartment_start(&server.compartment_views[i], "unavailable");
+    }
     if (server.compartment_socket >= 0) close(server.compartment_socket);
+    server.compartment_socket = -1;
     if (server.compartment_socket_path[0]) unlink(server.compartment_socket_path);
     sleep_logind_destroy(sleep);
     if (server.audio_timer) {
