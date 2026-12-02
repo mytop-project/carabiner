@@ -2019,6 +2019,7 @@ static void toggle_capture(struct server *server) {
     if (!window_capture_grant(server->capture, target->handle, connection[0])) {
         close(connection[1]);
         free(child);
+        wlr_log(WLR_ERROR, "Could not attach the private capture connection to the selected window");
         return;
     }
     if (!show_capture_indicator(server, target)) {
