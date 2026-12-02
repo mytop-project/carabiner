@@ -1266,9 +1266,8 @@ static void start_child(struct server *server, const char *path, enum child_kind
         command[4] = "XDG_SESSION_TYPE";
         command[5] = "XDG_SESSION_DESKTOP";
         size_t next = 6;
-        if (x11_display) {
-            command[next++] = "DISPLAY";
-        }
+        // The user bus can retain DISPLAY from an earlier desktop session.
+        command[next++] = x11_display ? "DISPLAY" : "DISPLAY=";
         for (size_t i = 0; i < sizeof(desktop_variables) / sizeof(desktop_variables[0]); i++) {
             if (getenv(desktop_variables[i])) {
                 command[next++] = desktop_variables[i];
