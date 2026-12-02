@@ -79,6 +79,7 @@ Summary:        Native desktop controls for Mytop containers and virtual machine
 Requires:       mytop-container-agent
 Requires:       jq
 Requires:       kdialog
+Recommends:     /usr/bin/notify-send
 
 %description -n mytop-container-tools
 Desktop launcher for discovering, enrolling, inspecting, starting,
