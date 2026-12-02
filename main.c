@@ -726,6 +726,14 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
     return commit_output_configuration(output, enabled, default_scale, NULL, preferred);
 }
 
+static void log_output_configuration(struct server *server, struct wlr_output *output) {
+    struct wlr_box bounds;
+    wlr_output_layout_get_box(server->layout, output, &bounds);
+    wlr_log(WLR_INFO, "Display %s: mode=%dx%d@%d, scale=%.2f, transform=%d, logical=%dx%d at %d,%d",
+        output->name, output->width, output->height, output->refresh, output->scale,
+        (int)output->transform, bounds.width, bounds.height, bounds.x, bounds.y);
+}
+
 static void new_output(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_output);
     struct wlr_output *handle = data;
@@ -787,6 +795,8 @@ static void new_output(struct wl_listener *listener, void *data) {
     sync_taskbar_windows(server);
     if (server->locked) {
         wlr_output_schedule_frame(handle);
+    } else if (handle->enabled) {
+        log_output_configuration(server, handle);
     }
 }
 
@@ -1187,6 +1197,7 @@ static void set_locked(struct server *server, bool locked) {
                 output_order_update(server->output_order, &output->order_entry,
                     output->handle->name, output->handle->global != NULL, true);
                 enabled_output = true;
+                log_output_configuration(server, output->handle);
             } else {
                 wlr_log(WLR_ERROR, "Could not enable %s after unlock", output->handle->name);
             }
