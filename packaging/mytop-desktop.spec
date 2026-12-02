@@ -28,7 +28,8 @@ Mytop's standalone Wayland compositor for native Linux desktops.
 %package -n mytop-session-common
 Summary:        Common files for native Mytop desktop sessions
 Requires:       %{name}%{?_isa} = %{version}-%{release}
-Requires:       dbus-tools
+Requires:       /usr/bin/dbus-run-session
+Requires:       /usr/bin/dbus-update-activation-environment
 Requires:       foot
 Requires:       qt6-qtwayland
 Requires:       swaylock
