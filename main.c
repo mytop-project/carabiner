@@ -1333,9 +1333,14 @@ static void start_child(struct server *server, const char *path, enum child_kind
         size_t next = 6;
         // The user bus can retain DISPLAY from an earlier desktop session.
         command[next++] = x11_display ? "DISPLAY" : "DISPLAY=";
-        for (size_t i = 0; i < sizeof(desktop_variables) / sizeof(desktop_variables[0]); i++) {
-            if (getenv(desktop_variables[i])) {
-                command[next++] = desktop_variables[i];
+        // Plasma's toolkit and shell overrides belong to this session's children.
+        // The systemd user manager can survive logout and start stock Plasma later.
+        const char *desktop = getenv("XDG_SESSION_DESKTOP");
+        if (!desktop || strcmp(desktop, "mytop-native-plasma") != 0) {
+            for (size_t i = 0; i < sizeof(desktop_variables) / sizeof(desktop_variables[0]); i++) {
+                if (getenv(desktop_variables[i])) {
+                    command[next++] = desktop_variables[i];
+                }
             }
         }
     } else if (kind == OPEN_HOME_CHILD) {
