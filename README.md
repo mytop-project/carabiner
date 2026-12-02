@@ -56,10 +56,11 @@ application launchers. The compositor does not forward a parent
 `DISPLAY` or pass its X11 display to the locker or capture client.
 
 The desktop manages floating X11 windows and their associated popups,
-and supports focus, close, minimize, maximize and fullscreen. X11
-applications share the session's legacy X server. Use a separate
-display and socket namespace for isolated workloads. X11 window capture
-and client-initiated interactive move or resize are outside this preview.
+and supports focus, close, minimize, maximize and fullscreen. A focused
+X11 window can request an interactive move or resize during its primary
+pointer press. X11 applications share the session's legacy X server. Use a separate
+display and socket namespace for isolated workloads. The preview does
+not provide X11 window capture.
 
 On a direct session, `--touch-output NAME` ties touch devices without an
 output association to a named display such as `eDP-1`. Their input waits

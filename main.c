@@ -148,6 +148,8 @@ struct server {
     bool enable_xwayland;
     struct wlr_xwayland *xwayland;
     struct wl_listener new_xwayland_surface;
+    struct window *xwayland_press_window;
+    uint32_t xwayland_press_serial;
 #endif
     const char *panel, *panel_config, *panel_style;
     bool panel_requires_config;
@@ -239,6 +241,7 @@ struct window_ops {
     struct wlr_box (*get_geometry)(const struct window *window);
     struct window_size_limits (*get_limits)(const struct window *window);
     void (*request_size)(struct window *window, int width, int height);
+    void (*request_resize_box)(struct window *window, const struct wlr_box *box);
     void (*set_position)(struct window *window, int x, int y);
     bool (*is_activated)(const struct window *window);
     void (*set_activated)(struct window *window, bool activated);
@@ -847,6 +850,9 @@ static void finish_window_grab(struct server *server) {
     }
     server->grabbed_window = NULL;
     server->resize_edges = WLR_EDGE_NONE;
+#if WLR_HAS_XWAYLAND
+    server->xwayland_press_window = NULL;
+#endif
 }
 
 static void minimize_window(struct window *window) {
@@ -2115,24 +2121,30 @@ static void request_minimize(struct wl_listener *listener, void *data) {
     minimize_window(window);
 }
 
+static bool valid_resize_edges(uint32_t edges) {
+    const uint32_t horizontal = WLR_EDGE_LEFT | WLR_EDGE_RIGHT;
+    const uint32_t vertical = WLR_EDGE_TOP | WLR_EDGE_BOTTOM;
+    return edges && !(edges & ~(horizontal | vertical))
+        && (edges & horizontal) != horizontal && (edges & vertical) != vertical;
+}
+
+static void start_window_resize(struct window *window, uint32_t edges) {
+    struct server *server = window->server;
+    server->resize_edges = edges;
+    server->resize_origin = window_layout_box(window);
+    window->resize_anchor = server->resize_origin;
+    window->resize_anchor_edges = window->handle ? edges & (WLR_EDGE_LEFT | WLR_EDGE_TOP) : WLR_EDGE_NONE;
+    server->resize_width = server->resize_origin.width;
+    server->resize_height = server->resize_origin.height;
+}
+
 static void request_resize(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, request_resize);
     const struct wlr_xdg_toplevel_resize_event *event = data;
-    struct server *server = window->server;
-    const uint32_t horizontal = WLR_EDGE_LEFT | WLR_EDGE_RIGHT;
-    const uint32_t vertical = WLR_EDGE_TOP | WLR_EDGE_BOTTOM;
-    if (!event->edges || (event->edges & ~(horizontal | vertical))
-            || (event->edges & horizontal) == horizontal || (event->edges & vertical) == vertical
-            || !begin_window_grab(window, event->seat, event->serial)) {
-        return;
+    if (valid_resize_edges(event->edges) && begin_window_grab(window, event->seat, event->serial)) {
+        start_window_resize(window, event->edges);
+        wlr_xdg_toplevel_set_resizing(window->handle, true);
     }
-    server->resize_edges = event->edges;
-    server->resize_origin = window_layout_box(window);
-    window->resize_anchor = server->resize_origin;
-    window->resize_anchor_edges = event->edges & (WLR_EDGE_LEFT | WLR_EDGE_TOP);
-    server->resize_width = server->resize_origin.width;
-    server->resize_height = server->resize_origin.height;
-    wlr_xdg_toplevel_set_resizing(window->handle, true);
 }
 
 static void map_window(struct window *window, struct window *parent_window,
@@ -2461,20 +2473,30 @@ static struct wlr_box xwayland_window_geometry(const struct window *window) {
 
 static struct window_size_limits xwayland_window_size_limits(const struct window *window) {
     const xcb_size_hints_t *hints = window->xsurface->size_hints;
-    struct window_size_limits limits = {0};
+    struct window_size_limits limits = {.max_width = UINT16_MAX, .max_height = UINT16_MAX};
     if (hints && (hints->flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE)) {
-        limits.min_width = hints->min_width;
-        limits.min_height = hints->min_height;
+        limits.min_width = hints->min_width <= UINT16_MAX ? hints->min_width : UINT16_MAX;
+        limits.min_height = hints->min_height <= UINT16_MAX ? hints->min_height : UINT16_MAX;
     }
     if (hints && (hints->flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE)) {
-        limits.max_width = hints->max_width;
-        limits.max_height = hints->max_height;
+        if (hints->max_width > 0 && hints->max_width < limits.max_width) {
+            limits.max_width = hints->max_width;
+        }
+        if (hints->max_height > 0 && hints->max_height < limits.max_height) {
+            limits.max_height = hints->max_height;
+        }
     }
     return limits;
 }
 
 static void xwayland_window_request_size(struct window *window, int width, int height) {
     configure_xwayland(window, window->tree->node.x, window->tree->node.y, width, height);
+}
+
+static void xwayland_window_request_resize_box(struct window *window, const struct wlr_box *box) {
+    configure_xwayland(window, box->x, box->y, box->width, box->height);
+    wlr_scene_node_set_position(&window->tree->node, window->xsurface->x, window->xsurface->y);
+    sync_taskbar_output(window);
 }
 
 static void xwayland_window_set_position(struct window *window, int x, int y) {
@@ -2520,6 +2542,7 @@ static const struct window_ops xwayland_window_ops = {
     .get_geometry = xwayland_window_geometry,
     .get_limits = xwayland_window_size_limits,
     .request_size = xwayland_window_request_size,
+    .request_resize_box = xwayland_window_request_resize_box,
     .set_position = xwayland_window_set_position,
     .is_activated = xwayland_window_is_activated,
     .set_activated = xwayland_window_set_activated,
@@ -2559,6 +2582,10 @@ static void xwayland_request_configure(struct wl_listener *listener, void *data)
     int height = event->mask & XCB_CONFIG_WINDOW_HEIGHT ? event->height : surface->height;
     if (window->tree && window->surface->mapped && !surface->override_redirect) {
         const struct wlr_box box = window_layout_box(window);
+        if (window->server->grabbed_window == window) {
+            configure_xwayland(window, box.x, box.y, box.width, box.height);
+            return;
+        }
         if (window->fullscreen || window->maximized) {
             const struct wlr_box area = window->configured_area;
             configure_xwayland(window, box.x, box.y,
@@ -2613,6 +2640,9 @@ static void xwayland_window_map(struct wl_listener *listener, void *data) {
 static void xwayland_window_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, unmap);
+    if (window->server->xwayland_press_window == window) {
+        window->server->xwayland_press_window = NULL;
+    }
     if (!wl_list_empty(&window->mapped_link)) {
         unmap_window(window);
     }
@@ -2693,6 +2723,8 @@ static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
     wl_list_remove(&window->request_maximize.link);
     wl_list_remove(&window->request_fullscreen.link);
     wl_list_remove(&window->request_minimize.link);
+    wl_list_remove(&window->request_move.link);
+    wl_list_remove(&window->request_resize.link);
     wl_list_remove(&window->set_geometry.link);
     wl_list_remove(&window->set_override_redirect.link);
     free(window);
@@ -2728,6 +2760,36 @@ static void xwayland_request_minimize(struct wl_listener *listener, void *data) 
     }
 }
 
+static bool begin_xwayland_grab(struct window *window) {
+    struct server *server = window->server;
+    const struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
+    // X11 requests carry no Wayland serial of their own. Match the primary
+    // press delivered to this toplevel and require that it still owns focus.
+    if (server->xwayland_press_window != window || !window->surface
+            || window->xsurface->override_redirect || window->minimized
+            || keyboard_focused_window(server) != window || !pointer->focused_client
+            || pointer->grab_button != BTN_LEFT || wlr_seat_pointer_has_grab(server->seat)
+            || !begin_window_grab(window, pointer->focused_client, server->xwayland_press_serial)) {
+        return false;
+    }
+    server->xwayland_press_window = NULL;
+    return true;
+}
+
+static void xwayland_request_move(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_move);
+    begin_xwayland_grab(window);
+}
+
+static void xwayland_request_resize(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, request_resize);
+    const struct wlr_xwayland_resize_event *event = data;
+    if (valid_resize_edges(event->edges) && begin_xwayland_grab(window)) {
+        start_window_resize(window, event->edges);
+    }
+}
+
 static void new_xwayland_surface(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_xwayland_surface);
     struct wlr_xwayland_surface *surface = data;
@@ -2748,6 +2810,8 @@ static void new_xwayland_surface(struct wl_listener *listener, void *data) {
     listen_wayland(&surface->events.request_maximize, &window->request_maximize, xwayland_request_maximize);
     listen_wayland(&surface->events.request_fullscreen, &window->request_fullscreen, xwayland_request_fullscreen);
     listen_wayland(&surface->events.request_minimize, &window->request_minimize, xwayland_request_minimize);
+    listen_wayland(&surface->events.request_move, &window->request_move, xwayland_request_move);
+    listen_wayland(&surface->events.request_resize, &window->request_resize, xwayland_request_resize);
     listen_wayland(&surface->events.set_title, &window->title_changed, window_title_changed);
     listen_wayland(&surface->events.set_class, &window->app_id_changed, window_app_id_changed);
     listen_wayland(&surface->events.set_geometry, &window->set_geometry, xwayland_set_geometry);
@@ -3589,7 +3653,18 @@ static void resize_window(struct server *server) {
     }
     server->resize_width = width;
     server->resize_height = height;
-    window->ops->request_size(window, width, height);
+    if (window->ops->request_resize_box) {
+        struct wlr_box resize = {.x = origin.x, .y = origin.y, .width = width, .height = height};
+        if (edges & WLR_EDGE_LEFT) {
+            resize.x = layout_coordinate((double)origin.x + origin.width - width);
+        }
+        if (edges & WLR_EDGE_TOP) {
+            resize.y = layout_coordinate((double)origin.y + origin.height - height);
+        }
+        window->ops->request_resize_box(window, &resize);
+    } else {
+        window->ops->request_size(window, width, height);
+    }
 }
 
 static void pointer_motion(struct server *server, uint32_t time) {
@@ -3639,6 +3714,9 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
     note_input_activity(server);
     struct wlr_pointer_button_event *event = data;
+#if WLR_HAS_XWAYLAND
+    struct window *press_window = NULL;
+#endif
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED &&
             !wlr_seat_pointer_has_grab(server->seat)) {
         pointer_motion(server, event->time_msec);
@@ -3646,9 +3724,31 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         double sx, sy;
         struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
         focus_input_target(server, target, surface);
+#if WLR_HAS_XWAYLAND
+        if (event->button == BTN_LEFT && !server->locked && !server->grabbed_window && target && target->window
+                && !server->seat->pointer_state.button_count && target->window->xsurface && surface
+                && wlr_surface_get_root_surface(surface) == target->window->surface
+                && server->seat->pointer_state.focused_surface == surface) {
+            press_window = target->window;
+        }
+#endif
     }
-    wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button, event->state);
-    if (server->grabbed_window && server->seat->pointer_state.button_count == 0) {
+    const uint32_t serial = wlr_seat_pointer_notify_button(server->seat,
+        event->time_msec, event->button, event->state);
+    bool finish_grab = server->seat->pointer_state.button_count == 0;
+#if WLR_HAS_XWAYLAND
+    if (event->button == BTN_LEFT) {
+        server->xwayland_press_window = serial ? press_window : NULL;
+        server->xwayland_press_serial = serial;
+        if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && server->grabbed_window
+                && server->grabbed_window->xsurface) {
+            finish_grab = true;
+        }
+    }
+#else
+    (void)serial;
+#endif
+    if (server->grabbed_window && finish_grab) {
         finish_window_grab(server);
     }
     if (event->state == WL_POINTER_BUTTON_STATE_RELEASED &&
