@@ -935,23 +935,40 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
 
 struct unmanaged_output {
     struct server *server;
-    struct wl_listener destroy;
+    struct wlr_output *handle;
+    bool enabled;
+    struct wl_listener commit, destroy;
 };
+
+static void unmanaged_output_committed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct unmanaged_output *output = wl_container_of(listener, output, commit);
+    if (output->enabled == output->handle->enabled) {
+        return;
+    }
+    output->enabled = output->handle->enabled;
+    if (output->enabled) {
+        ++output->server->unmanaged_enabled_outputs;
+    } else {
+        --output->server->unmanaged_enabled_outputs;
+        acknowledge_lock(output->server);
+    }
+}
 
 static void unmanaged_output_destroyed(struct wl_listener *listener, void *data) {
     (void)data;
     struct unmanaged_output *output = wl_container_of(listener, output, destroy);
     struct server *server = output->server;
+    wl_list_remove(&output->commit.link);
     wl_list_remove(&output->destroy.link);
+    if (output->enabled) {
+        --server->unmanaged_enabled_outputs;
+        acknowledge_lock(server);
+    }
     free(output);
-    --server->unmanaged_enabled_outputs;
-    acknowledge_lock(server);
 }
 
 static void remember_unmanaged_output(struct server *server, struct wlr_output *handle) {
-    if (!handle->enabled) {
-        return;
-    }
     struct unmanaged_output *output = calloc(1, sizeof(*output));
     if (!output) {
         // Remain fail-closed when we cannot track the lifetime of this output.
@@ -959,7 +976,12 @@ static void remember_unmanaged_output(struct server *server, struct wlr_output *
         return;
     }
     output->server = server;
-    ++server->unmanaged_enabled_outputs;
+    output->handle = handle;
+    output->enabled = handle->enabled;
+    if (output->enabled) {
+        ++server->unmanaged_enabled_outputs;
+    }
+    listen_wayland(&handle->events.commit, &output->commit, unmanaged_output_committed);
     listen_wayland(&handle->events.destroy, &output->destroy, unmanaged_output_destroyed);
 }
 
