@@ -138,6 +138,23 @@ capture client disconnects. To share again, return to the window, focus it,
 and press **Super+Shift+S**.
 Unsupported frames close the grant before another capture is sent.
 
+### Portal output capture prerequisite
+
+A session supervisor can pass `--portal-capture-fd FD` with its end of a
+connected Unix stream socket for a trusted ScreenCast backend. This
+requires a configured session locker. The other endpoint belongs only to
+the supervised backend as `WAYLAND_SOCKET`. Only that Wayland client can
+bind the output capture source and its image-copy manager. It can list
+outputs and allocate shared memory. It has no access to seats, clipboard,
+the locker, or Windowcast's one-window grant.
+
+Locking or disconnecting destroys the private connection and its capture
+resources. This initial interface takes one connection at session startup
+and has no way to attach another while the compositor is running.
+Keep ScreenCast disabled until a supervised portal provides
+an explicit chooser, publishes only the approved PipeWire stream, and
+handles new requests and backend exit through the session lifecycle.
+
 Any local client in this session can create a layer overlay and request
 exclusive keyboard focus. The seat clipboard is also session-wide. Use this
 configuration only for mutually trusted clients. A cross-compartment display
