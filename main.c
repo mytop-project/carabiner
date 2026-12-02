@@ -232,6 +232,7 @@ struct server {
     struct wlr_foreign_toplevel_manager_v1 *taskbar;
     struct wlr_session_lock_v1 *lock;
     bool locked, lock_acknowledged, untracked_output;
+    bool locker_recovery_attempted;
     bool sleep_veil, resume_locker_pending;
     bool require_direct_logind;
     struct wl_listener new_output, new_input, new_toplevel, new_popup;
@@ -1315,6 +1316,7 @@ static void recover_panel(struct server *server);
 static void start_portal(struct server *server);
 
 static void set_locked(struct server *server, bool locked) {
+    if (locked && !server->locked) server->locker_recovery_attempted = false;
     if (locked) {
         server->audio_pending = 0;
         clear_pointer_constraint(server);
@@ -1757,6 +1759,7 @@ static int reap_children(int signal, void *data) {
     struct server *server = data;
     bool panel_exited = false;
     bool restart_portal = false;
+    bool recover_locker = false;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
         if (server->portal_pid == child->pid) {
@@ -1790,6 +1793,10 @@ static int reap_children(int signal, void *data) {
                 wl_client_destroy(server->lock_client);
             }
             if (server->locked && !server->resume_locker_pending) {
+                if (!server->sleep_veil && !server->locker_recovery_attempted) {
+                    server->locker_recovery_attempted = true;
+                    recover_locker = true;
+                }
                 if (exited == child->pid && WIFEXITED(child_status)) {
                     wlr_log(WLR_ERROR, "Locker exited with status %d while locked; press Super+Escape to retry",
                         WEXITSTATUS(child_status));
@@ -1902,6 +1909,10 @@ static int reap_children(int signal, void *data) {
         }
         wl_list_remove(&child->link);
         free(child);
+    }
+    if (recover_locker && server->locker) {
+        wlr_log(WLR_INFO, "Restarting the locker once without revealing the desktop");
+        start_child(server, server->locker, LOCKER_CHILD);
     }
     run_pending_audio(server);
     if (server->activation_timer && !server->activation_pid) {
