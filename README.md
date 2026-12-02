@@ -169,6 +169,21 @@ Keep ScreenCast disabled until a supervised portal provides
 an explicit chooser, publishes only the approved PipeWire stream, and
 handles new requests and backend exit through the session lifecycle.
 
+The inactive `packaging/portal-capture-draft/start-wlr-portal` launcher
+expects the supervisor to pass the capture descriptor as `WAYLAND_SOCKET`
+and the ordinary display name as `WAYLAND_DISPLAY`. The backend consumes
+the private descriptor while Slurp opens its chooser on the ordinary
+display. The launcher requires a backend with the draft
+`--require-chooser` mode against xdg-desktop-portal-wlr 0.9.0. It pins a
+configuration that times out or cancels without selecting an output.
+The strict backend rejects unreadable configuration and one-line choices
+that do not match a monitor. It ignores restore tokens, requires each new
+session to pass the chooser, and serves ScreenCast without Screenshot.
+The draft chooser is bounded by a 60-second timeout with a forced stop
+after two more seconds. The backend's chooser wait is synchronous. Before
+enabling the portal, the supervisor must stop the backend and chooser
+when the private connection is revoked instead of waiting for that timeout.
+
 Any local client in this session can create a layer overlay and request
 exclusive keyboard focus. The seat clipboard is also session-wide. Use this
 configuration only for mutually trusted clients. A cross-compartment display
