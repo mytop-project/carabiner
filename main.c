@@ -1760,6 +1760,7 @@ static int reap_children(int signal, void *data) {
     bool panel_exited = false;
     bool restart_portal = false;
     bool recover_locker = false;
+    bool desktop_session_ended = false;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
         if (server->portal_pid == child->pid) {
@@ -1873,6 +1874,7 @@ static int reap_children(int signal, void *data) {
             }
         } else if (server->desktop_session_pid == child->pid) {
             server->desktop_session_pid = 0;
+            desktop_session_ended = true;
             if (server->private_desktop_session && server->panel_client) {
                 wl_client_destroy(server->panel_client);
             }
@@ -1910,6 +1912,7 @@ static int reap_children(int signal, void *data) {
         wl_list_remove(&child->link);
         free(child);
     }
+    if (desktop_session_ended) return 0;
     if (recover_locker && server->locker) {
         wlr_log(WLR_INFO, "Restarting the locker once without revealing the desktop");
         start_child(server, server->locker, LOCKER_CHILD);
