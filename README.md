@@ -187,7 +187,8 @@ To share more than one window, repeat `--capture-client` with up to four
 distinct trusted launchers. Configure each launcher with its own listener
 address and state directory. In a multi-launcher session the shortcut
 toggles the focused window's share. From a focused panel, it stops all
-active shares. Session lock and logout also revoke every share.
+active shares. Press **Ctrl+Super+Shift+S** to stop all shares from anywhere
+in the unlocked session. Session lock and logout also revoke every share.
 A red border marks the window with an active capture grant and stays out of
 the video. The production Droidtop Agent logs separately when its listener
 is ready for trusted devices.

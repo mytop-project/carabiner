@@ -3650,6 +3650,12 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL;
     modifiers &= shortcut_modifiers;
     const bool can_navigate = !server->focused_layer || panel_owns_on_demand_focus(server);
+    if (shortcut == CAPTURE_KEY && modifiers == (WLR_MODIFIER_CTRL | WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
+            && server->share_count > 0 && !server->locked) {
+        device->swallowed_shortcuts |= shortcut;
+        stop_all_shares(server);
+        return true;
+    }
     if (shortcut == CAPTURE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
             && server->share_count > 0 && !server->locked
             && (!server->focused_layer || any_active_share(server))) {
