@@ -4006,6 +4006,18 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     if (program) {
         enum child_kind kind = APP_CHILD;
         if (lock_shortcut) {
+            if (shortcut == LOCK_KEY && server->locked && !server->sleep_veil &&
+                    !server->lock_acknowledged && server->locker_pid) {
+                // A foreground locker can stall before it presents a lock.
+                // Revoke its private client before asking the reaper to replace it.
+                if (server->lock_client) {
+                    wl_client_destroy(server->lock_client);
+                }
+                server->locker_recovery_attempted = false;
+                wlr_log(WLR_INFO, "Retrying the locker while the desktop remains hidden");
+                kill(server->locker_pid, SIGKILL);
+                return true;
+            }
             kind = LOCKER_CHILD;
         } else if (shortcut == LAUNCHER_KEY) {
             kind = LAUNCHER_CHILD;
