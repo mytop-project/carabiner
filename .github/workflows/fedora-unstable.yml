@@ -75,6 +75,16 @@ jobs:
           mytop-compositor --help
           test -x /usr/bin/mytop-session
           test -r /usr/share/wayland-sessions/mytop-native-lxqt.desktop
+          if test -f desktop/desktop-linux/mytop-native-plasma.desktop; then
+            test -r /usr/share/wayland-sessions/mytop-native-plasma.desktop
+            test -x /usr/share/mytop-session/mytop-plasma-shell
+          fi
+          if test -f desktop/desktop-linux/mytop-plasma-launcher; then
+            test -x /usr/share/mytop-session/mytop-plasma-launcher
+          fi
+          if test -f desktop/desktop-linux/mytop-plasma-portals.conf; then
+            test -r /usr/share/xdg-desktop-portal/mytop-plasma-portals.conf
+          fi
           test -r /usr/lib/systemd/user/mytop-container-agent.service
           test -x /usr/bin/mytop-containers
           runtime=$(mktemp -d)
