@@ -7,6 +7,7 @@
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
 #include "sleep_veil.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
@@ -25,10 +26,13 @@
 #define LOGIN1_MANAGER LOGIN1 ".Manager"
 #define DBUS "org.freedesktop.DBus"
 #define DBUS_PATH "/org/freedesktop/DBus"
+#define BUS_RETRY_INITIAL_USEC UINT64_C(1000000)
+#define BUS_RETRY_MAX_USEC UINT64_C(16000000)
 
 struct sleep_logind {
     struct server *server;
     struct wlr_session *session;
+    struct wl_event_loop *loop;
     struct wl_event_source *bus_source, *timer;
     struct wl_listener active_listener, destroy_listener;
     bool watching_activity;
@@ -37,7 +41,9 @@ struct sleep_logind {
     sd_bus_slot *prepare_slot, *owner_slot, *request;
     int inhibitor;
     char *session_id, *owner;
-    bool preparing, veil, owns_seat, delay_known, bus_lost;
+    bool preparing, veil, owns_seat, delay_known, match_failed;
+    unsigned installed_matches;
+    uint64_t reconnect_at_usec, reconnect_delay_usec;
     uint64_t delay_usec, started_usec, retry_usec;
 };
 
@@ -83,12 +89,16 @@ static void prepare(struct sleep_logind *sleep, bool preparing) {
     wl_event_source_timer_update(sleep->timer, 1);
 }
 
+static bool is_logind_message(const struct sleep_logind *sleep, sd_bus_message *message) {
+    const char *sender = sd_bus_message_get_sender(message);
+    return sleep->owner && sender && strcmp(sender, sleep->owner) == 0;
+}
+
 static int sleep_signal(sd_bus_message *message, void *data, sd_bus_error *error) {
     (void)error;
     struct sleep_logind *sleep = data;
-    const char *sender = sd_bus_message_get_sender(message);
     int preparing;
-    if (sleep->owner && sender && strcmp(sender, sleep->owner) == 0
+    if (is_logind_message(sleep, message)
             && sd_bus_message_read(message, "b", &preparing) > 0) {
         prepare(sleep, preparing);
     }
@@ -103,6 +113,9 @@ static void replace_owner(struct sleep_logind *sleep, const char *owner) {
     close_inhibitor(sleep);
     sleep->delay_known = false;
     sleep->retry_usec = 0;
+    if (next) {
+        sleep->reconnect_delay_usec = BUS_RETRY_INITIAL_USEC;
+    }
 }
 
 static int owner_signal(sd_bus_message *message, void *data, sd_bus_error *error) {
@@ -136,7 +149,7 @@ static int inhibitor_reply(sd_bus_message *message, void *data, sd_bus_error *er
     struct sleep_logind *sleep = data;
     sleep->request = sd_bus_slot_unref(sleep->request);
     int borrowed;
-    if (!sleep->preparing && session_active(sleep)
+    if (!sleep->preparing && session_active(sleep) && is_logind_message(sleep, message)
             && !sd_bus_message_is_method_error(message, NULL)
             && sd_bus_message_read(message, "h", &borrowed) > 0) {
         sleep->inhibitor = fcntl(borrowed, F_DUPFD_CLOEXEC, 3);
@@ -154,7 +167,7 @@ static int preparing_reply(sd_bus_message *message, void *data, sd_bus_error *er
     struct sleep_logind *sleep = data;
     sleep->request = sd_bus_slot_unref(sleep->request);
     int preparing;
-    if (sd_bus_message_is_method_error(message, NULL)
+    if (!is_logind_message(sleep, message) || sd_bus_message_is_method_error(message, NULL)
             || sd_bus_message_enter_container(message, 'v', "b") <= 0
             || sd_bus_message_read(message, "b", &preparing) <= 0) {
         return 0;
@@ -174,6 +187,9 @@ static int delay_reply(sd_bus_message *message, void *data, sd_bus_error *error)
     (void)error;
     struct sleep_logind *sleep = data;
     sleep->request = sd_bus_slot_unref(sleep->request);
+    if (!is_logind_message(sleep, message)) {
+        return 0;
+    }
     sleep->delay_known = !sd_bus_message_is_method_error(message, NULL)
         && sd_bus_message_enter_container(message, 'v', "t") > 0
         && sd_bus_message_read(message, "t", &sleep->delay_usec) > 0;
@@ -183,22 +199,81 @@ static int delay_reply(sd_bus_message *message, void *data, sd_bus_error *error)
     return 0;
 }
 
+static void close_bus(struct sleep_logind *sleep) {
+    replace_owner(sleep, "");
+    if (sleep->bus_source) {
+        wl_event_source_remove(sleep->bus_source);
+        sleep->bus_source = NULL;
+    }
+    sleep->owner_slot = sd_bus_slot_unref(sleep->owner_slot);
+    sleep->prepare_slot = sd_bus_slot_unref(sleep->prepare_slot);
+    sleep->bus = sd_bus_close_unref(sleep->bus);
+    sleep->event = sd_event_unref(sleep->event);
+    sleep->installed_matches = 0;
+    sleep->match_failed = false;
+    // A missing connection cannot end an in-progress veil.
+}
+
+static void schedule_reconnect(struct sleep_logind *sleep) {
+    close_bus(sleep);
+    sleep->reconnect_at_usec = monotonic_usec() + sleep->reconnect_delay_usec;
+    if (sleep->reconnect_delay_usec < BUS_RETRY_MAX_USEC) {
+        sleep->reconnect_delay_usec *= 2;
+    }
+}
+
 static int dispatch_bus(int fd, uint32_t mask, void *data) {
     (void)fd;
     (void)mask;
     struct sleep_logind *sleep = data;
+    if (!sleep->bus) {
+        return 0;
+    }
+    int result = 0;
     // Bound dispatch per compositor iteration; the event FD stays readable for remaining work.
     for (int i = 0; i < 16; i++) {
-        if (sd_event_run(sleep->event, 0) <= 0) {
+        result = sd_event_run(sleep->event, 0);
+        if (result <= 0) {
             break;
         }
     }
-    if (!sleep->bus_lost && sd_bus_is_open(sleep->bus) <= 0) {
-        replace_owner(sleep, "");
-        sleep->bus_lost = true;
-        wlr_log(WLR_ERROR, "System bus disconnected; Mytop sleep delay is unavailable");
+    if (sleep->match_failed || (result < 0 && result != -EINTR) || sd_bus_is_open(sleep->bus) <= 0) {
+        wlr_log(WLR_ERROR, "System bus unavailable; Mytop will retry the logind sleep delay");
+        schedule_reconnect(sleep);
     }
     return 0;
+}
+
+static int match_installed(sd_bus_message *message, void *data, sd_bus_error *error) {
+    (void)error;
+    struct sleep_logind *sleep = data;
+    const char *sender = sd_bus_message_get_sender(message);
+    if (!sender || strcmp(sender, DBUS) != 0 || sd_bus_message_is_method_error(message, NULL)) {
+        sleep->match_failed = true;
+    } else {
+        sleep->installed_matches++;
+    }
+    return 0;
+}
+
+static bool open_bus(struct sleep_logind *sleep) {
+    if (sd_event_new(&sleep->event) < 0
+            || sd_bus_new(&sleep->bus) < 0
+            || sd_bus_set_address(sleep->bus, "unix:path=/run/dbus/system_bus_socket") < 0
+            || sd_bus_set_bus_client(sleep->bus, 1) < 0
+            || sd_bus_negotiate_fds(sleep->bus, 1) < 0
+            || sd_bus_start(sleep->bus) < 0
+            || sd_bus_attach_event(sleep->bus, sleep->event, 0) < 0
+            || sd_bus_match_signal_async(sleep->bus, &sleep->prepare_slot, LOGIN1, LOGIN1_PATH,
+                LOGIN1_MANAGER, "PrepareForSleep", sleep_signal, match_installed, sleep) < 0
+            || sd_bus_add_match_async(sleep->bus, &sleep->owner_slot,
+                "type='signal',sender='" DBUS "',path='" DBUS_PATH "',interface='" DBUS
+                "',member='NameOwnerChanged',arg0='" LOGIN1 "'", owner_signal, match_installed, sleep) < 0) {
+        return false;
+    }
+    sleep->bus_source = wl_event_loop_add_fd(sleep->loop, sd_event_get_fd(sleep->event), WL_EVENT_READABLE,
+        dispatch_bus, sleep);
+    return sleep->bus_source != NULL;
 }
 
 static void seat_activity(struct wl_listener *listener, void *data) {
@@ -242,7 +317,12 @@ static int tick(void *data) {
     if (sleep->owns_seat && sleep->preparing && !sleep->veil) {
         sleep->veil = sleep_veil_begin(sleep->server);
     }
-    if (!sleep->bus_lost && sleep->owns_seat && sleep->inhibitor < 0 && !sleep->request && now >= sleep->retry_usec) {
+    if (!sleep->bus && sleep->owns_seat && now >= sleep->reconnect_at_usec && !open_bus(sleep)) {
+        wlr_log(WLR_ERROR, "Could not connect to the system bus for the Mytop logind sleep delay");
+        schedule_reconnect(sleep);
+    }
+    if (sleep->bus && sleep->installed_matches == 2 && sleep->owns_seat
+            && sleep->inhibitor < 0 && !sleep->request && now >= sleep->retry_usec) {
         sleep->retry_usec = now + 5000000;
         if (sleep->owner) {
             sd_bus_call_method_async(sleep->bus, &sleep->request, sleep->owner, LOGIN1_PATH,
@@ -272,16 +352,8 @@ void sleep_logind_destroy(struct sleep_logind *sleep) {
     if (sleep->timer) {
         wl_event_source_remove(sleep->timer);
     }
-    if (sleep->bus_source) {
-        wl_event_source_remove(sleep->bus_source);
-    }
-    sd_bus_slot_unref(sleep->request);
-    sd_bus_slot_unref(sleep->owner_slot);
-    sd_bus_slot_unref(sleep->prepare_slot);
-    sd_bus_close_unref(sleep->bus);
-    sd_event_unref(sleep->event);
+    close_bus(sleep);
     free(sleep->session_id);
-    free(sleep->owner);
     free(sleep);
 #else
     (void)sleep;
@@ -301,25 +373,14 @@ struct sleep_logind *sleep_logind_create(struct wl_event_loop *loop,
     sleep->inhibitor = -1;
     sleep->server = server;
     sleep->session = session;
-    if (sd_pid_get_session(getpid(), &sleep->session_id) < 0
-            || sd_event_new(&sleep->event) < 0
-            || sd_bus_new(&sleep->bus) < 0
-            || sd_bus_set_address(sleep->bus, "unix:path=/run/dbus/system_bus_socket") < 0
-            || sd_bus_set_bus_client(sleep->bus, 1) < 0
-            || sd_bus_negotiate_fds(sleep->bus, 1) < 0
-            || sd_bus_start(sleep->bus) < 0
-            || sd_bus_attach_event(sleep->bus, sleep->event, 0) < 0
-            || sd_bus_match_signal_async(sleep->bus, &sleep->prepare_slot, LOGIN1, LOGIN1_PATH,
-                LOGIN1_MANAGER, "PrepareForSleep", sleep_signal, NULL, sleep) < 0
-            || sd_bus_add_match_async(sleep->bus, &sleep->owner_slot,
-                "type='signal',sender='" DBUS "',path='" DBUS_PATH "',interface='" DBUS
-                "',member='NameOwnerChanged',arg0='" LOGIN1 "'", owner_signal, NULL, sleep) < 0) {
+    sleep->loop = loop;
+    sleep->reconnect_delay_usec = BUS_RETRY_INITIAL_USEC;
+    if (sd_pid_get_session(getpid(), &sleep->session_id) < 0) {
         sleep_logind_destroy(sleep);
         return NULL;
     }
-    sleep->bus_source = wl_event_loop_add_fd(loop, sd_event_get_fd(sleep->event), WL_EVENT_READABLE, dispatch_bus, sleep);
     sleep->timer = wl_event_loop_add_timer(loop, tick, sleep);
-    if (!sleep->bus_source || !sleep->timer || wl_event_source_timer_update(sleep->timer, 1) < 0) {
+    if (!sleep->timer || wl_event_source_timer_update(sleep->timer, 1) < 0) {
         sleep_logind_destroy(sleep);
         return NULL;
     }

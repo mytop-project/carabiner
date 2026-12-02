@@ -242,6 +242,8 @@ only its DRM seat using libseat's logind backend. Nested, headless and
 alternate libseat backends use the regular launch path. With a locker
 configured, this mode requests a logind sleep delay and keeps the desktop
 hidden until a fresh unlock after wake. Logind can suspend when its delay
-expires even when no locked frame was confirmed. Check the session log
-for degraded operation and use the manual locker if the delay is
-unavailable.
+expires even when no locked frame was confirmed. If the system bus is
+lost, Mytop discards the old delay and reconnects with backoff. An active
+sleep veil stays in place until the authenticated logind service reports
+that sleep preparation has ended. Check the session log for degraded
+operation and use the manual locker if the delay is unavailable.
