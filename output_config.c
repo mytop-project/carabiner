@@ -230,7 +230,14 @@ const struct output_settings *output_config_lookup(const struct output_config *c
 const char *output_config_primary(char *storage, size_t capacity) {
     const char *override = getenv("MYTOP_NATIVE_PRIMARY_OUTPUT");
     if (override && *override) {
-        return override;
+        const char *name = override + strspn(override, " \t");
+        size_t length = strcspn(name, " \t\r\n");
+        if (length && length < capacity && !name[length + strspn(name + length, " \t")]) {
+            memcpy(storage, name, length);
+            storage[length] = '\0';
+            return storage;
+        }
+        wlr_log(WLR_ERROR, "Ignoring MYTOP_NATIVE_PRIMARY_OUTPUT: expected one connector name");
     }
     FILE *file = open_config("primary-output");
     if (!file) {
