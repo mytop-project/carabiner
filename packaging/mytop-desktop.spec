@@ -55,7 +55,7 @@ on the native Mytop compositor.
 
 %if 0%{?with_plasma_preview}
 %package -n mytop-plasma-session
-Summary:        Native Mytop Plasma preview session
+Summary:        Mytop desktop preview based on KDE Plasma
 Requires:       mytop-session-common = %{version}-%{release}
 Requires:       plasma-pa
 Requires:       plasma-workspace
@@ -67,8 +67,9 @@ Recommends:     plasma-nm
 Requires:       xorg-x11-server-Xwayland
 
 %description -n mytop-plasma-session
-Display manager entry, launchers, and portal preferences for running
-Plasma Shell on the native Mytop compositor.
+Mytop project preview session based on KDE Plasma. Includes the login
+entry, Mytop branding, launchers, and portal settings for the Mytop
+compositor. KDE Plasma retains its upstream credits and licensing.
 %endif
 
 %package -n mytop-container-tools
