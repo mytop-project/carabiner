@@ -2857,7 +2857,15 @@ static void fullscreen_window(struct window *window, bool fullscreen) {
         if (!fullscreen && server->front_fullscreen == window) {
             raise_fullscreen(server, NULL);
         }
-        if (fullscreen || window->maximized) {
+        if (fullscreen && !window->maximized &&
+                (!window->ops->fullscreen_output || !window->ops->fullscreen_output(window))) {
+            // Use the floating window's center when a client did not request
+            // an output. Its top-left corner may be on an adjacent monitor.
+            const struct wlr_box floating = window->restored;
+            struct output *output = window_output(server,
+                floating.x + floating.width / 2.0, floating.y + floating.height / 2.0);
+            if (output) configure_window_on_output(window, output);
+        } else if (fullscreen || window->maximized) {
             update_window_area(window);
         } else {
             restore_floating_window(window);
