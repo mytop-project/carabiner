@@ -2467,14 +2467,15 @@ static bool output_precedes(const struct wlr_output_layout_output *first,
     return backwards ? order > 0 : order < 0;
 }
 
-static struct output *next_window_display(struct server *server, struct output *current, bool backwards) {
+static struct output *next_window_display(struct server *server, struct output *current,
+        bool backwards, bool fullscreen) {
     const struct wlr_output_layout_output *current_position =
         current ? wlr_output_layout_get(server->layout, current->handle) : NULL;
     const struct wlr_output_layout_output *next = NULL, *wrap = NULL;
     struct output *candidate;
     wl_list_for_each(candidate, &server->outputs, link) {
         if (candidate == current || !candidate->handle->enabled
-                || candidate->usable.width <= 0 || candidate->usable.height <= 0) {
+                || (!fullscreen && (candidate->usable.width <= 0 || candidate->usable.height <= 0))) {
             continue;
         }
         const struct wlr_output_layout_output *position = wlr_output_layout_get(server->layout, candidate->handle);
@@ -2495,17 +2496,21 @@ static void move_window_to_display(struct window *window, bool backwards) {
     struct server *server = window->server;
     const struct wlr_scene_node *node = &window->tree->node;
     struct output *current = window_output(server, node->x, node->y);
-    struct output *target = next_window_display(server, current, backwards);
+    struct output *target = next_window_display(server, current, backwards, window->fullscreen);
     if (!target) return;
     if (server->grabbed_window == window) finish_window_grab(server);
     window->resize_anchor_edges = WLR_EDGE_NONE;
     const bool has_restore = window->maximized || window->fullscreen;
     struct wlr_box floating = has_restore ? window->restored : window_layout_box(window);
-    int x = target->usable.x;
-    int y = target->usable.y;
+    struct wlr_box area = target->usable;
+    if (area.width <= 0 || area.height <= 0) {
+        wlr_output_layout_get_box(server->layout, target->handle, &area);
+    }
+    int x = area.x;
+    int y = area.y;
     if (current) {
-        x += display_relative_offset(floating.x, current->usable.x, target->usable.width, floating.width);
-        y += display_relative_offset(floating.y, current->usable.y, target->usable.height, floating.height);
+        x += display_relative_offset(floating.x, current->usable.x, area.width, floating.width);
+        y += display_relative_offset(floating.y, current->usable.y, area.height, floating.height);
     }
     if (has_restore) {
         window->fullscreen_moved = window->fullscreen;
