@@ -1465,10 +1465,15 @@ static void start_child(struct server *server, const char *path, enum child_kind
     } else if (kind == VOLUME_UP_CHILD || kind == VOLUME_DOWN_CHILD) {
         child->audio_shortcut = true;
         command[1] = "set-volume";
-        command[2] = "--limit";
-        command[3] = "1.0";
-        command[4] = "@DEFAULT_AUDIO_SINK@";
-        command[5] = kind == VOLUME_UP_CHILD ? "5%+" : "5%-";
+        if (kind == VOLUME_UP_CHILD) {
+            command[2] = "--limit";
+            command[3] = "1.0";
+            command[4] = "@DEFAULT_AUDIO_SINK@";
+            command[5] = "5%+";
+        } else {
+            command[2] = "@DEFAULT_AUDIO_SINK@";
+            command[3] = "5%-";
+        }
     } else if (kind == MUTE_CHILD || kind == MIC_MUTE_CHILD) {
         child->audio_shortcut = true;
         command[1] = "set-mute";
