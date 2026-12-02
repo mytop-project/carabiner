@@ -49,7 +49,7 @@ jobs:
         run: |
           dnf -y install git gcc make meson ninja-build rpm-build createrepo_c curl tar gzip \
             'java-devel >= 21' systemd-rpm-macros unzip \
-            'pkgconfig(libdrm)' 'pkgconfig(pixman-1)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
+            'pkgconfig(libdrm)' 'pkgconfig(libsystemd)' 'pkgconfig(pixman-1)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
             'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xcb-icccm)' 'pkgconfig(xcb-ewmh)' 'pkgconfig(xkbcommon)'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
