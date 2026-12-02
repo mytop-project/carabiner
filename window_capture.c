@@ -148,6 +148,12 @@ static void stop_session(struct wlr_ext_image_capture_source_v1 *source) {
     if (capture->sessions > 0) {
         capture->sessions--;
     }
+    // A consumer gets one capture session. Source teardown also calls stop,
+    // so only schedule revocation when the grant is still live.
+    if (capture->source_live && capture->client && !capture->sessions && !capture->revoke_pending) {
+        capture->revoke_pending = true;
+        capture->pending = wl_event_source_timer_update(capture->timer, 1) == 0;
+    }
 }
 
 static const struct wlr_ext_image_capture_source_v1_interface source_ops = {
