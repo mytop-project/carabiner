@@ -1319,6 +1319,9 @@ static void set_locked(struct server *server, bool locked) {
     if (locked && !server->locked) server->locker_recovery_attempted = false;
     if (locked) {
         server->audio_pending = 0;
+        if (server->audio_pid > 0) {
+            kill(server->audio_pid, SIGKILL);
+        }
         clear_pointer_constraint(server);
         stop_all_shares(server);
         server->portal_restart_pending = false;
