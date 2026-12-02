@@ -129,6 +129,22 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     }
 }
 
+struct server;
+struct window;
+
+enum { MAX_WINDOW_SHARES = 4 };
+
+struct window_share {
+    struct server *server;
+    const char *command;
+    struct window_capture *capture;
+    struct window *window;
+    struct wlr_scene_tree *indicator;
+    struct wlr_scene_rect *edges[4];
+    pid_t pid;
+    struct wl_event_source *stop_timer;
+};
+
 struct server {
     float output_scale;
     const char *touch_output;
@@ -188,9 +204,9 @@ struct server {
     bool private_desktop_session;
     bool exit_shortcut, plasma_lock_shortcut;
     const char *notifications, *polkit_agent, *activation_environment, *open_home;
-    const char *capture_command;
+    struct window_share shares[MAX_WINDOW_SHARES];
+    size_t share_count;
     const char *portal_launcher, *portal_backend;
-    struct window_capture *capture;
     struct wlr_ext_output_image_capture_source_manager_v1 *portal_output_source;
     struct wlr_ext_image_copy_capture_manager_v1 *portal_copy;
     struct wl_global *portal_indicator_manager;
@@ -199,15 +215,10 @@ struct server {
     struct wl_listener portal_client_destroy;
     pid_t portal_pid;
     bool portal_restart_pending;
-    struct window *capture_window;
-    struct wlr_scene_tree *capture_indicator;
-    struct wlr_scene_rect *capture_edges[4];
     pid_t locker_pid, panel_pid, notifications_pid, polkit_agent_pid;
-    pid_t capture_pid;
     pid_t audio_pid;
     unsigned audio_queue[16];
     size_t audio_pending;
-    struct wl_event_source *capture_stop_timer;
     pid_t desktop_session_pid, session_menu_pid;
     pid_t activation_pid;
     struct wl_event_source *activation_timer;
@@ -276,6 +287,7 @@ struct child_process {
     pid_t pid;
     const char *open_home_command;
     bool audio_shortcut;
+    struct window_share *share;
 };
 
 struct window_size_limits {
@@ -401,7 +413,31 @@ static bool update_idle_inhibition(struct server *server);
 static void recover_floating_windows(struct server *server);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
-static void stop_capture(struct server *server);
+static void stop_capture(struct window_share *share);
+
+static struct window_share *share_for_window(struct server *server, const struct window *window) {
+    for (size_t i = 0; window && i < server->share_count; i++) {
+        if (server->shares[i].window == window) {
+            return &server->shares[i];
+        }
+    }
+    return NULL;
+}
+
+static bool any_active_share(const struct server *server) {
+    for (size_t i = 0; i < server->share_count; i++) {
+        if (server->shares[i].window) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void stop_all_shares(struct server *server) {
+    for (size_t i = 0; i < server->share_count; i++) {
+        stop_capture(&server->shares[i]);
+    }
+}
 static void stop_portal(struct server *server);
 
 static void reset_portal_for_output_change(struct server *server) {
@@ -441,8 +477,11 @@ static bool capture_window_on_output(const struct window *window) {
 }
 
 static void check_capture_output(struct server *server) {
-    if (server->capture_window && !capture_window_on_output(server->capture_window)) {
-        stop_capture(server);
+    for (size_t i = 0; i < server->share_count; i++) {
+        struct window_share *share = &server->shares[i];
+        if (share->window && !capture_window_on_output(share->window)) {
+            stop_capture(share);
+        }
     }
 }
 static void maximize_window(struct window *window, bool maximize);
@@ -1045,8 +1084,9 @@ static struct window *keyboard_focused_window(struct server *server) {
 static void update_window_suspension(struct window *window) {
     struct server *server = window->server;
     bool suspended = server->locked || !window_visible(window);
-    if (suspended && server->capture_window == window) {
-        stop_capture(server);
+    struct window_share *share = share_for_window(server, window);
+    if (suspended && share) {
+        stop_capture(share);
     }
     if (window->ops->set_suspended) {
         window->ops->set_suspended(window, suspended);
@@ -1278,7 +1318,7 @@ static void set_locked(struct server *server, bool locked) {
     if (locked) {
         server->audio_pending = 0;
         clear_pointer_constraint(server);
-        stop_capture(server);
+        stop_all_shares(server);
         server->portal_restart_pending = false;
         stop_portal(server);
     }
@@ -1786,14 +1826,15 @@ static int reap_children(int signal, void *data) {
             wlr_log(WLR_ERROR, "The desktop authentication agent exited");
         } else if (server->notifications_pid == child->pid) {
             server->notifications_pid = 0;
-        } else if (server->capture_pid == child->pid) {
-            const bool grant_revoked = server->capture_window == NULL;
-            server->capture_pid = 0;
-            if (server->capture_stop_timer) {
-                wl_event_source_remove(server->capture_stop_timer);
-                server->capture_stop_timer = NULL;
+        } else if (child->share) {
+            struct window_share *share = child->share;
+            const bool grant_revoked = share->window == NULL;
+            share->pid = 0;
+            if (share->stop_timer) {
+                wl_event_source_remove(share->stop_timer);
+                share->stop_timer = NULL;
             }
-            stop_capture(server);
+            stop_capture(share);
             if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
                 wlr_log(WLR_ERROR, "Window sharing client exited with status %d", WEXITSTATUS(child_status));
             } else if (exited == child->pid && WIFSIGNALED(child_status)) {
@@ -1898,8 +1939,8 @@ static bool size_capture_edges(struct wlr_scene_rect *const edges[4], struct wlr
     return true;
 }
 
-static bool size_capture_indicator(struct server *server, struct window *window) {
-    return size_capture_edges(server->capture_edges, window->handle->base->geometry);
+static bool size_capture_indicator(struct window_share *share, struct window *window) {
+    return size_capture_edges(share->edges, window->handle->base->geometry);
 }
 
 static bool place_portal_indicator(struct output *output) {
@@ -1953,55 +1994,55 @@ fail:
     return false;
 }
 
-static bool show_capture_indicator(struct server *server, struct window *window) {
-    struct wlr_scene_tree *indicator = wlr_scene_tree_create(server->layers[CAPTURE_INDICATOR]);
+static bool show_capture_indicator(struct window_share *share, struct window *window) {
+    struct wlr_scene_tree *indicator = wlr_scene_tree_create(share->server->layers[CAPTURE_INDICATOR]);
     if (!indicator) {
         return false;
     }
     const float color[4] = {0.95f, 0.12f, 0.20f, 1.0f};
-    for (size_t i = 0; i < sizeof(server->capture_edges) / sizeof(server->capture_edges[0]); i++) {
-        server->capture_edges[i] = wlr_scene_rect_create(indicator, 0, 0, color);
-        if (!server->capture_edges[i]) {
+    for (size_t i = 0; i < sizeof(share->edges) / sizeof(share->edges[0]); i++) {
+        share->edges[i] = wlr_scene_rect_create(indicator, 0, 0, color);
+        if (!share->edges[i]) {
             wlr_scene_node_destroy(&indicator->node);
             return false;
         }
     }
-    if (!size_capture_indicator(server, window)) {
+    if (!size_capture_indicator(share, window)) {
         wlr_scene_node_destroy(&indicator->node);
         return false;
     }
     wlr_scene_node_set_position(&indicator->node, window->tree->node.x, window->tree->node.y);
-    server->capture_indicator = indicator;
+    share->indicator = indicator;
     return true;
 }
 
 static int force_stop_capture_client(void *data) {
-    struct server *server = data;
-    wl_event_source_remove(server->capture_stop_timer);
-    server->capture_stop_timer = NULL;
-    if (server->capture_pid) {
+    struct window_share *share = data;
+    wl_event_source_remove(share->stop_timer);
+    share->stop_timer = NULL;
+    if (share->pid) {
         wlr_log(WLR_ERROR, "Window sharing client did not exit after its grant was revoked");
-        kill(server->capture_pid, SIGKILL);
+        kill(share->pid, SIGKILL);
     }
     return 0;
 }
 
-static void stop_capture(struct server *server) {
-    bool active = server->capture_window != NULL;
-    server->capture_window = NULL;
-    if (server->capture_indicator) {
-        wlr_scene_node_destroy(&server->capture_indicator->node);
-        server->capture_indicator = NULL;
+static void stop_capture(struct window_share *share) {
+    bool active = share->window != NULL;
+    share->window = NULL;
+    if (share->indicator) {
+        wlr_scene_node_destroy(&share->indicator->node);
+        share->indicator = NULL;
     }
-    window_capture_revoke(server->capture);
-    if (active && server->capture_pid) {
-        kill(server->capture_pid, SIGTERM);
-        struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
-        server->capture_stop_timer = wl_event_loop_add_timer(loop, force_stop_capture_client, server);
-        if (!server->capture_stop_timer) {
-            kill(server->capture_pid, SIGKILL);
-        } else if (wl_event_source_timer_update(server->capture_stop_timer, 3000) != 0) {
-            force_stop_capture_client(server);
+    window_capture_revoke(share->capture);
+    if (active && share->pid) {
+        kill(share->pid, SIGTERM);
+        struct wl_event_loop *loop = wl_display_get_event_loop(share->server->display);
+        share->stop_timer = wl_event_loop_add_timer(loop, force_stop_capture_client, share);
+        if (!share->stop_timer) {
+            kill(share->pid, SIGKILL);
+        } else if (wl_event_source_timer_update(share->stop_timer, 3000) != 0) {
+            force_stop_capture_client(share);
         }
     }
     if (active) {
@@ -2014,15 +2055,27 @@ static void capture_ended(void *data) {
 }
 
 static void toggle_capture(struct server *server) {
-    if (server->capture_window) {
-        stop_capture(server);
-        return;
-    }
-    if (server->capture_pid) {
-        wlr_log(WLR_INFO, "Previous window sharing client is still exiting; try again after it stops");
-        return;
-    }
     struct window *target = keyboard_focused_window(server);
+    struct window_share *share = share_for_window(server, target);
+    if (share) {
+        stop_capture(share);
+        return;
+    }
+    if ((server->share_count == 1 || server->focused_layer) && any_active_share(server)) {
+        stop_all_shares(server);
+        return;
+    }
+    share = NULL;
+    for (size_t i = 0; i < server->share_count; i++) {
+        if (!server->shares[i].pid && !server->shares[i].window) {
+            share = &server->shares[i];
+            break;
+        }
+    }
+    if (!share) {
+        wlr_log(WLR_INFO, "All window sharing launchers are busy");
+        return;
+    }
     if (!target || !target->handle || !window_capture_capable(target->handle)) {
         wlr_log(WLR_INFO, "Focus a supported window before sharing it");
         return;
@@ -2042,31 +2095,32 @@ static void toggle_capture(struct server *server) {
         free(child);
         return;
     }
-    if (!window_capture_grant(server->capture, target->handle, connection[0])) {
+    if (!window_capture_grant(share->capture, target->handle, connection[0])) {
         close(connection[1]);
         free(child);
         wlr_log(WLR_ERROR, "Could not attach the private capture connection to the selected window");
         return;
     }
-    if (!show_capture_indicator(server, target)) {
+    if (!show_capture_indicator(share, target)) {
         close(connection[1]);
-        window_capture_revoke(server->capture);
+        window_capture_revoke(share->capture);
         free(child);
         wlr_log(WLR_ERROR, "Could not show a window sharing indicator");
         return;
     }
-    char *command[] = {(char *)server->capture_command, NULL};
+    char *command[] = {(char *)share->command, NULL};
     int result = spawn_session_client(&child->pid, command, NULL, NULL,
         connection[0], connection[1], false);
     close(connection[1]);
     if (result) {
-        stop_capture(server);
+        stop_capture(share);
         free(child);
         wlr_log(WLR_ERROR, "Could not start the window capture client: %s", strerror(result));
         return;
     }
-    server->capture_window = target;
-    server->capture_pid = child->pid;
+    share->window = target;
+    share->pid = child->pid;
+    child->share = share;
     wl_list_insert(&server->children, &child->link);
     wlr_log(WLR_INFO, "Capture access granted for the focused window; press Super+Shift+S to revoke it");
 }
@@ -2236,10 +2290,10 @@ static void position_window(struct window *window, int x, int y) {
     if (window->ops->set_position) {
         window->ops->set_position(window, x, y);
     }
-    struct server *server = window->server;
-    if (server->capture_window == window && server->capture_indicator) {
-        wlr_scene_node_set_position(&server->capture_indicator->node, x, y);
-        check_capture_output(server);
+    struct window_share *share = share_for_window(window->server, window);
+    if (share && share->indicator) {
+        wlr_scene_node_set_position(&share->indicator->node, x, y);
+        check_capture_output(window->server);
     }
     sync_taskbar_output(window);
 }
@@ -2703,8 +2757,9 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
 
 static void unmap_window(struct window *window) {
     struct server *server = window->server;
-    if (server->capture_window == window) {
-        stop_capture(server);
+    struct window_share *share = share_for_window(server, window);
+    if (share) {
+        stop_capture(share);
     }
     if (server->grabbed_window == window) {
         finish_window_grab(server);
@@ -2737,9 +2792,9 @@ static int layout_coordinate(double coordinate);
 static void window_commit(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, commit);
-    if (window->server->capture_window == window && window->server->capture_indicator
-            && !size_capture_indicator(window->server, window)) {
-        stop_capture(window->server);
+    struct window_share *share = share_for_window(window->server, window);
+    if (share && share->indicator && !size_capture_indicator(share, window)) {
+        stop_capture(share);
     }
     if (window->handle->base->initial_commit) {
         wlr_xdg_toplevel_set_wm_capabilities(window->handle,
@@ -2762,7 +2817,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
             window->resize_anchor_edges = WLR_EDGE_NONE;
         }
     }
-    if (window->server->capture_window == window) {
+    if (share && share->window) {
         check_capture_output(window->server);
     }
     sync_taskbar_output(window);
@@ -2771,8 +2826,9 @@ static void window_commit(struct wl_listener *listener, void *data) {
 static void window_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
-    if (window->server->capture_window == window) {
-        stop_capture(window->server);
+    struct window_share *share = share_for_window(window->server, window);
+    if (share) {
+        stop_capture(share);
     }
     drop_taskbar_window(window);
     if (window->server->grabbed_window == window) {
@@ -3595,7 +3651,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     modifiers &= shortcut_modifiers;
     const bool can_navigate = !server->focused_layer || panel_owns_on_demand_focus(server);
     if (shortcut == CAPTURE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
-            && server->capture && !server->locked && (!server->focused_layer || server->capture_window)) {
+            && server->share_count > 0 && !server->locked
+            && (!server->focused_layer || any_active_share(server))) {
         device->swallowed_shortcuts |= shortcut;
         toggle_capture(server);
         return true;
@@ -4560,7 +4617,6 @@ static void bind_shell_lock(struct wl_client *client, void *data, uint32_t versi
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
-    bool capture_global = window_capture_controls_global(server->capture, global);
     bool portal_global = (server->portal_output_source && global == server->portal_output_source->global)
         || (server->portal_copy && global == server->portal_copy->global)
         || global == server->portal_indicator_manager;
@@ -4572,9 +4628,14 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     if (portal_global) {
         return false;
     }
-    const bool capture_client = window_capture_is_client(server->capture, client);
-    if (capture_global) {
-        return !server->locked && capture_client;
+    bool capture_client = false;
+    for (size_t i = 0; i < server->share_count; i++) {
+        const struct window_capture *capture = server->shares[i].capture;
+        const bool owns_capture = window_capture_is_client(capture, client);
+        if (window_capture_controls_global(capture, global)) {
+            return !server->locked && owns_capture;
+        }
+        capture_client |= owns_capture;
     }
     if (capture_client) {
         return !server->locked && wl_global_get_interface(global) == &wl_shm_interface;
@@ -4924,8 +4985,11 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->polkit_agent = value;
         } else if (strcmp(name, "--notifications") == 0 && !server->notifications) {
             server->notifications = value;
-        } else if (strcmp(name, "--capture-client") == 0 && !server->capture_command) {
-            server->capture_command = value;
+        } else if (strcmp(name, "--capture-client") == 0 && server->share_count < MAX_WINDOW_SHARES) {
+            for (size_t share = 0; share < server->share_count; share++) {
+                if (strcmp(server->shares[share].command, value) == 0) return false;
+            }
+            server->shares[server->share_count++].command = value;
         } else if (strcmp(name, "--portal-capture-launcher") == 0 && !server->portal_launcher) {
             server->portal_launcher = value;
         } else if (strcmp(name, "--portal-capture-backend") == 0 && !server->portal_backend) {
@@ -5096,9 +5160,11 @@ int main(int argc, char *argv[]) {
             goto cleanup;
         }
     }
-    if (server.capture_command) {
-        server.capture = window_capture_create(server.display, capture_ended, &server);
-        if (!server.capture) {
+    for (size_t i = 0; i < server.share_count; i++) {
+        struct window_share *share = &server.shares[i];
+        share->server = &server;
+        share->capture = window_capture_create(server.display, capture_ended, share);
+        if (!share->capture) {
             goto cleanup;
         }
     }
@@ -5117,7 +5183,7 @@ int main(int argc, char *argv[]) {
         }
     }
 #endif
-    if (server.lock_manager || server.workspaces || server.taskbar || server.capture
+    if (server.lock_manager || server.workspaces || server.taskbar || server.share_count > 0
             || server.portal_copy || server.x11_display) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
@@ -5246,12 +5312,15 @@ cleanup:
     }
     cancel_touches(&server);
     stop_portal(&server);
-    stop_capture(&server);
-    if (server.capture_stop_timer) {
-        wl_event_source_remove(server.capture_stop_timer);
-        server.capture_stop_timer = NULL;
+    stop_all_shares(&server);
+    for (size_t i = 0; i < server.share_count; i++) {
+        struct window_share *share = &server.shares[i];
+        if (share->stop_timer) {
+            wl_event_source_remove(share->stop_timer);
+            share->stop_timer = NULL;
+        }
+        finish_session_child(share->pid, "Window sharing client");
     }
-    finish_session_child(server.capture_pid, "Window sharing client");
     if (server.audio_pid) {
         kill(server.audio_pid, SIGTERM);
         finish_session_child(server.audio_pid, "Audio shortcut");
@@ -5284,7 +5353,9 @@ cleanup:
     if (server.portal_indicator_manager) {
         wl_global_destroy(server.portal_indicator_manager);
     }
-    window_capture_destroy(server.capture);
+    for (size_t i = 0; i < server.share_count; i++) {
+        window_capture_destroy(server.shares[i].capture);
+    }
     workspace_server_destroy(server.workspaces);
     if (listening) {
         wl_list_remove(&server.new_output.link);

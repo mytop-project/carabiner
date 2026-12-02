@@ -183,6 +183,11 @@ Windowcast owns capture transport and remote control. To allow a local
 one-window grant, start the compositor with `--capture-client` pointing to
 an absolute trusted launcher that opens the inherited `WAYLAND_SOCKET`.
 Focus a window and press **Super+Shift+S** to start or stop sharing.
+To share more than one window, repeat `--capture-client` with up to four
+distinct trusted launchers. Configure each launcher with its own listener
+address and state directory. In a multi-launcher session the shortcut
+toggles the focused window's share. From a focused panel, it stops all
+active shares. Session lock and logout also revoke every share.
 A red border marks the window with an active capture grant and stays out of
 the video. The production Droidtop Agent logs separately when its listener
 is ready for trusted devices.
