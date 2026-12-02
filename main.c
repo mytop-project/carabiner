@@ -410,6 +410,49 @@ static struct wlr_surface *popup_root_surface(struct wlr_surface *surface) {
     return NULL;
 }
 
+static int layer_reservation(int extent, int32_t zone, int32_t margin) {
+    const int64_t requested = (int64_t)zone + margin;
+    if (requested <= 0 || extent <= 0) return 0;
+    return requested >= extent ? extent : (int)requested;
+}
+
+static void configure_layer(struct layer *layer, const struct wlr_box *full,
+        struct wlr_box *usable) {
+    const struct wlr_layer_surface_v1_state *state = &layer->handle->current;
+    if (!state->exclusive_edge || state->exclusive_zone <= 0 || !layer->handle->surface->mapped) {
+        wlr_scene_layer_surface_v1_configure(layer->scene, full, usable);
+        return;
+    }
+
+    // wlroots 0.19 sizes and places the surface correctly, but the scene helper
+    // reserves space using only the old anchor rules. Apply the v5 edge once.
+    struct wlr_box positioning = *usable;
+    wlr_scene_layer_surface_v1_configure(layer->scene, full, &positioning);
+    const enum wlr_edges edge = wlr_layer_surface_v1_get_exclusive_edge(layer->handle);
+    switch (edge) {
+    case WLR_EDGE_TOP: {
+        int height = layer_reservation(usable->height, state->exclusive_zone, state->margin.top);
+        usable->y += height;
+        usable->height -= height;
+        break;
+    }
+    case WLR_EDGE_BOTTOM:
+        usable->height -= layer_reservation(usable->height, state->exclusive_zone, state->margin.bottom);
+        break;
+    case WLR_EDGE_LEFT: {
+        int width = layer_reservation(usable->width, state->exclusive_zone, state->margin.left);
+        usable->x += width;
+        usable->width -= width;
+        break;
+    }
+    case WLR_EDGE_RIGHT:
+        usable->width -= layer_reservation(usable->width, state->exclusive_zone, state->margin.right);
+        break;
+    default:
+        break;
+    }
+}
+
 static void arrange_layers(struct server *server) {
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
@@ -439,8 +482,7 @@ static void arrange_layers(struct server *server) {
                         // Unmapped layers still need an initial configure, but
                         // their exclusive zones only take effect when visible.
                         struct wlr_box usable = output->usable;
-                        wlr_scene_layer_surface_v1_configure(layer->scene, &full,
-                            mapped ? &output->usable : &usable);
+                        configure_layer(layer, &full, mapped ? &output->usable : &usable);
                     }
                 }
             }
@@ -4174,7 +4216,7 @@ int main(int argc, char *argv[]) {
     struct wlr_cursor_shape_manager_v1 *cursor_shape = wlr_cursor_shape_manager_v1_create(server.display, 1);
     struct wlr_xdg_foreign_registry *foreign_registry = wlr_xdg_foreign_registry_create(server.display);
     struct wlr_xdg_decoration_manager_v1 *decorations = wlr_xdg_decoration_manager_v1_create(server.display);
-    struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 4);
+    struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 5);
     struct wlr_compositor *compositor;
     if (!xdg || !server.activation || !cursor_shape || !decorations || !layer_shell || !foreign_registry
             || !wlr_xdg_foreign_v2_create(server.display, foreign_registry)
