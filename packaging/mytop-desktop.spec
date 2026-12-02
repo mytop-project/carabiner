@@ -150,6 +150,15 @@ rm %{buildroot}%{_datadir}/wayland-sessions/mytop.desktop \
 rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
    %{buildroot}%{_datadir}/mytop-session/{sway.conf,waybar.json,native-waybar.json,style.css}
 
+%if 0%{?with_plasma_preview}
+%check
+preview_help=$("%{buildroot}%{_bindir}/mytop-compositor" --help)
+if ! grep -Fq -- '[--xwayland auto]' <<< "$preview_help"; then
+    printf '%s\n' 'The Fedora Plasma preview requires a compositor built with XWayland support.' >&2
+    exit 1
+fi
+%endif
+
 %files
 %license LICENSE protocols/MIT-CMU.txt
 %doc README.md
