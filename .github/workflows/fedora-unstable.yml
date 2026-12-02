@@ -106,6 +106,11 @@ jobs:
           cp "$top"/RPMS/*/mytop-compositor-[0-9]*.rpm "$top"/RPMS/*/mytop-desktop-session-[0-9]*.rpm \
             "$top"/RPMS/*/mytop-session-common-[0-9]*.rpm \
             "$top"/RPMS/*/mytop-container-tools-[0-9]*.rpm "$top"/RPMS/*/mytop-container-agent-[0-9]*.rpm repository/
+          for vm_package in "$top"/RPMS/*/mytop-container-agent-vm-[0-9]*.rpm; do
+            if test -f "$vm_package"; then
+              cp "$vm_package" repository/
+            fi
+          done
           if test "$plasma_preview" = 1; then
             cp "$top"/RPMS/*/mytop-plasma-session-[0-9]*.rpm repository/
           fi
@@ -127,6 +132,11 @@ jobs:
             test -r /usr/share/xdg-desktop-portal/mytop-plasma-portals.conf
           fi
           dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-desktop-session mytop-container-tools
+          if ls repository/mytop-container-agent-vm-[0-9]*.rpm >/dev/null 2>&1; then
+            dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-container-agent-vm
+            /usr/bin/python3 -I -c 'import libvirt'
+            test -x /usr/bin/virsh
+          fi
           mytop-compositor --help
           test -x /usr/bin/mytop-session
           test -r /usr/share/wayland-sessions/mytop-native-lxqt.desktop
