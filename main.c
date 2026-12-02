@@ -1862,9 +1862,14 @@ static void run_pending_audio(struct server *server) {
         if (server->audio_pid) {
             struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
             server->audio_timer = wl_event_loop_add_timer(loop, audio_shortcut_timed_out, server);
-            if (server->audio_timer && wl_event_source_timer_update(server->audio_timer, 2000) != 0) {
-                wl_event_source_remove(server->audio_timer);
-                server->audio_timer = NULL;
+            if (!server->audio_timer || wl_event_source_timer_update(server->audio_timer, 2000) != 0) {
+                if (server->audio_timer) {
+                    wl_event_source_remove(server->audio_timer);
+                    server->audio_timer = NULL;
+                }
+                wlr_log(WLR_ERROR, "Could not monitor wpctl; discarding queued audio shortcuts");
+                server->audio_pending = 0;
+                kill(server->audio_pid, SIGKILL);
             }
         }
     }
@@ -2025,9 +2030,12 @@ static int reap_children(int signal, void *data) {
                 server->audio_timer = NULL;
             }
             if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+                // Adjustments queued before an audio service failure are stale.
+                server->audio_pending = 0;
                 wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl exited with status %d",
                     WEXITSTATUS(child_status));
             } else if (exited == child->pid && WIFSIGNALED(child_status)) {
+                server->audio_pending = 0;
                 wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl was terminated by signal %d",
                     WTERMSIG(child_status));
             }
