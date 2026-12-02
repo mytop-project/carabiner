@@ -2108,18 +2108,16 @@ static void capture_ended(void *data) {
     stop_capture(data);
 }
 
-static void toggle_capture(struct server *server) {
-    struct window *target = keyboard_focused_window(server);
-    struct window_share *share = share_for_window(server, target);
-    if (share) {
-        stop_capture(share);
+static void start_window_share(struct server *server, struct window *target) {
+    if (server->locked || !target || !target->handle || !window_capture_capable(target->handle)) {
+        wlr_log(WLR_INFO, "Select a supported window in an unlocked session before sharing it");
         return;
     }
-    if ((server->share_count == 1 || server->focused_layer) && any_active_share(server)) {
-        stop_all_shares(server);
+    if (!capture_window_on_output(target)) {
+        wlr_log(WLR_INFO, "Move the window onto an enabled output before sharing it");
         return;
     }
-    share = NULL;
+    struct window_share *share = NULL;
     for (size_t i = 0; i < server->share_count; i++) {
         if (!server->shares[i].pid && !server->shares[i].window) {
             share = &server->shares[i];
@@ -2128,14 +2126,6 @@ static void toggle_capture(struct server *server) {
     }
     if (!share) {
         wlr_log(WLR_INFO, "All window sharing launchers are busy");
-        return;
-    }
-    if (!target || !target->handle || !window_capture_capable(target->handle)) {
-        wlr_log(WLR_INFO, "Focus a supported window before sharing it");
-        return;
-    }
-    if (!capture_window_on_output(target)) {
-        wlr_log(WLR_INFO, "Move the window onto an enabled output before sharing it");
         return;
     }
     struct child_process *child = calloc(1, sizeof(*child));
@@ -2176,7 +2166,21 @@ static void toggle_capture(struct server *server) {
     share->pid = child->pid;
     child->share = share;
     wl_list_insert(&server->children, &child->link);
-    wlr_log(WLR_INFO, "Capture access granted for the focused window; press Super+Shift+S to revoke it");
+    wlr_log(WLR_INFO, "Capture access granted for the selected window; press Super+Shift+S to revoke it");
+}
+
+static void toggle_capture(struct server *server) {
+    struct window *target = keyboard_focused_window(server);
+    struct window_share *share = share_for_window(server, target);
+    if (share) {
+        stop_capture(share);
+        return;
+    }
+    if ((server->share_count == 1 || server->focused_layer) && any_active_share(server)) {
+        stop_all_shares(server);
+        return;
+    }
+    start_window_share(server, target);
 }
 
 static struct output *nearest_output(struct server *server, double x, double y, bool usable) {
