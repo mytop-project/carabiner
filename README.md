@@ -322,7 +322,7 @@ session, use `--locker PATH` instead of `--lock-fd FD`. Super+Escape hides
 the desktop, starts that fixed foreground executable and passes it one end
 of a new private connection. Only one locker can be active. If it exits
 without unlocking, the compositor tries one replacement while the desktop
-stays hidden. Super+Escape can retry again if needed. A locker that needs to daemonize is unsuitable because the
+stays hidden. Super+Escape can retry again if needed, including when the locker is still running but has not presented a lock. A locker that needs to daemonize is unsuitable because the
 compositor revokes the connection when its managed child exits.
 
 The native session uses the distribution's foreground Swaylock, which
