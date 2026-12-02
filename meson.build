@@ -94,7 +94,8 @@ output_order_code = custom_target(
 
 executable(
   'mytop-compositor',
-  ['main.c', 'session_process.c', 'workspace_server.c', 'window_capture.c', 'output_order.c',
+  ['main.c', 'session_process.c', 'workspace_server.c', 'window_capture.c',
+   'output_config.c', 'output_order.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code] + protocol_headers,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman],

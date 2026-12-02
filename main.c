@@ -58,6 +58,7 @@
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
 
+#include "output_config.h"
 #include "output_order.h"
 #include "session_process.h"
 #include "window_capture.h"
@@ -141,6 +142,7 @@ struct server {
     unsigned workspace;
     struct wl_list outputs;
     struct output_order *output_order;
+    struct output_config *output_config;
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
     struct wl_list children;
@@ -712,8 +714,15 @@ static void new_output(struct wl_listener *listener, void *data) {
         // Observe output destruction before the layout removes its Wayland resources.
         workspace_server_add_output(server->workspaces, handle);
     }
-    struct wlr_output_layout_output *layout_output = view
-        ? wlr_output_layout_add_auto(server->layout, handle) : NULL;
+    struct wlr_output_layout_output *layout_output = NULL;
+    if (view) {
+        int x, y;
+        if (output_config_position(server->output_config, handle->name, &x, &y)) {
+            layout_output = wlr_output_layout_add(server->layout, handle, x, y);
+        } else {
+            layout_output = wlr_output_layout_add_auto(server->layout, handle);
+        }
+    }
     if (!layout_output) {
         if (view) {
             wlr_scene_output_destroy(view);
@@ -4186,40 +4195,6 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
         && (!server->panel_style || server->panel_config);
 }
 
-static const char *preferred_output(char *storage, size_t capacity) {
-    const char *override = getenv("MYTOP_NATIVE_PRIMARY_OUTPUT");
-    if (override && *override) {
-        return override;
-    }
-    const char *root = getenv("XDG_CONFIG_HOME");
-    const char *suffix = "/mytop/primary-output";
-    if (!root || *root != '/') {
-        root = getenv("HOME");
-        suffix = "/.config/mytop/primary-output";
-    }
-    if (!root || *root != '/') {
-        return NULL;
-    }
-    size_t path_size = strlen(root) + strlen(suffix) + 1;
-    char *path = malloc(path_size);
-    if (!path) {
-        return NULL;
-    }
-    snprintf(path, path_size, "%s%s", root, suffix);
-    FILE *config = fopen(path, "r");
-    free(path);
-    if (!config) {
-        return NULL;
-    }
-    bool valid = fgets(storage, capacity, config) && (strchr(storage, '\n') || feof(config));
-    fclose(config);
-    if (!valid) {
-        return NULL;
-    }
-    storage[strcspn(storage, "\r\n")] = '\0';
-    return *storage ? storage : NULL;
-}
-
 int main(int argc, char *argv[]) {
     struct server server = {0};
     int lock_fd = -1;
@@ -4310,8 +4285,9 @@ int main(int argc, char *argv[]) {
             || !wlr_xdg_output_manager_v1_create(server.display, server.layout)) {
         goto cleanup;
     }
+    server.output_config = output_config_load();
     server.output_order = output_order_create(server.display,
-        preferred_output(preferred_connector, sizeof(preferred_connector)));
+        output_config_primary(preferred_connector, sizeof(preferred_connector)));
     if (!server.output_order) {
         goto cleanup;
     }
@@ -4498,6 +4474,7 @@ cleanup:
         wlr_backend_destroy(backend);
     }
     output_order_destroy(server.output_order);
+    output_config_destroy(server.output_config);
     if (server.cursor) {
         wlr_cursor_destroy(server.cursor);
     }

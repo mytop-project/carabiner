@@ -66,6 +66,33 @@ On a direct session, `--touch-output NAME` ties touch devices without an
 output association to a named display such as `eDP-1`. Their input waits
 until that display is connected and enabled.
 
+### Display arrangement
+
+Put one `CONNECTOR X Y` entry per monitor in
+`${XDG_CONFIG_HOME:-$HOME/.config}/mytop/output-layout`. Restart Mytop
+to apply changes. The coordinates place the monitor's top-left corner
+in logical pixels, after any output scaling. Negative coordinates and
+`#` comments are allowed. For example, four 1920×1080 logical monitors
+in a two-by-two arrangement might use:
+
+```text
+DP-1       0      0
+DP-2    1920      0
+DP-3       0   1080
+HDMI-A-1 1920  1080
+```
+
+Use your connector names and logical monitor sizes. Align adjacent edges
+for continuous pointer travel. The last valid entry for a connector wins.
+Invalid lines are ignored. Monitors with positions keep them across
+disconnects and reconnects. Unknown connectors use wlroots automatic
+placement beside the configured displays. Without the file, all displays
+use the automatic arrangement.
+
+The arrangement controls where displays and their panels appear. Set the
+primary connector separately to choose which display Plasma treats as
+primary.
+
 ### Primary display
 
 Put the connector name, such as `DP-2`, on the first line of
