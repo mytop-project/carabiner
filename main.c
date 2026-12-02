@@ -1987,23 +1987,48 @@ static void update_window_area(struct window *window) {
     }
 }
 
+static bool output_precedes(const struct wlr_output_layout_output *first,
+        const struct wlr_output_layout_output *second, bool backwards) {
+    if (first->x != second->x) {
+        return backwards ? first->x > second->x : first->x < second->x;
+    }
+    if (first->y != second->y) {
+        return backwards ? first->y > second->y : first->y < second->y;
+    }
+    const int order = strcmp(first->output->name, second->output->name);
+    return backwards ? order > 0 : order < 0;
+}
+
+static struct output *next_window_display(struct server *server, struct output *current, bool backwards) {
+    const struct wlr_output_layout_output *current_position =
+        current ? wlr_output_layout_get(server->layout, current->handle) : NULL;
+    const struct wlr_output_layout_output *next = NULL, *wrap = NULL;
+    struct output *candidate;
+    wl_list_for_each(candidate, &server->outputs, link) {
+        if (candidate == current || !candidate->handle->enabled
+                || candidate->usable.width <= 0 || candidate->usable.height <= 0) {
+            continue;
+        }
+        const struct wlr_output_layout_output *position = wlr_output_layout_get(server->layout, candidate->handle);
+        if (!position) continue;
+        if (!wrap || output_precedes(position, wrap, backwards)) {
+            wrap = position;
+        }
+        if ((!current_position || output_precedes(current_position, position, backwards))
+                && (!next || output_precedes(position, next, backwards))) {
+            next = position;
+        }
+    }
+    const struct wlr_output_layout_output *target = next ? next : wrap;
+    return target ? output_for(server, target->output) : NULL;
+}
+
 static void move_window_to_display(struct window *window, bool backwards) {
     if (window->fullscreen) return;
     struct server *server = window->server;
     const struct wlr_scene_node *node = &window->tree->node;
     struct output *current = window_output(server, node->x, node->y);
-    struct wl_list *head = &server->outputs;
-    struct wl_list *start = current ? &current->link : head;
-    struct output *target = NULL;
-    for (struct wl_list *link = backwards ? start->prev : start->next;
-            link != start; link = backwards ? link->prev : link->next) {
-        if (link == head) continue;
-        struct output *candidate = wl_container_of(link, candidate, link);
-        if (candidate->handle->enabled && candidate->usable.width > 0 && candidate->usable.height > 0) {
-            target = candidate;
-            break;
-        }
-    }
+    struct output *target = next_window_display(server, current, backwards);
     if (!target) return;
     if (server->grabbed_window == window) finish_window_grab(server);
     window->resize_anchor_edges = WLR_EDGE_NONE;

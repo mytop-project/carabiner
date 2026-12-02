@@ -105,8 +105,9 @@ Shift as well to cycle in reverse. Alt+F4 or Super+Shift+Q closes the
 focused window. Super+Up maximizes
 the focused window or restores its previous size. Super+F toggles fullscreen.
 Super+Shift+Right and Super+Shift+Left move the focused floating or maximized
-window to the next or previous enabled display. Leave fullscreen before using
-these shortcuts.
+window to the next or previous enabled display in layout order. Displays are
+ordered left to right and top to bottom when aligned, with wraparound at either
+end. Leave fullscreen before using these shortcuts.
 
 With a desktop session configured, **Super+Shift+E** opens its session menu
 if one is configured. Otherwise, use the desktop session's **Log Out** action
