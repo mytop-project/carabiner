@@ -41,7 +41,8 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
         // A nested compositor and its apps connect to different servers.
         const char *entry = environ[i];
         if (strncmp(entry, "WAYLAND_DISPLAY=", 16) && strncmp(entry, "WAYLAND_SOCKET=", 15)
-                && strncmp(entry, "DISPLAY=", 8) && strncmp(entry, "SWAYSOCK=", 9)) {
+                && strncmp(entry, "DISPLAY=", 8) && strncmp(entry, "XAUTHORITY=", 11)
+                && strncmp(entry, "SWAYSOCK=", 9)) {
             environment[used++] = environ[i];
         }
     }
