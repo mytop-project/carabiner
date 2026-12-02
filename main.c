@@ -278,6 +278,7 @@ struct window {
     uint32_t resize_anchor_edges, resize_final_serial;
     bool resize_ending;
     bool maximized, fullscreen, minimized;
+    bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
     struct wl_listener request_resize;
@@ -2030,7 +2031,7 @@ static void configure_window_on_output(struct window *window, struct output *out
 static void update_window_area(struct window *window) {
     struct wlr_scene_node *node = &window->tree->node;
     struct server *server = window->server;
-    struct wlr_output *preferred = window->fullscreen && window->ops->fullscreen_output
+    struct wlr_output *preferred = window->fullscreen && !window->fullscreen_moved && window->ops->fullscreen_output
         ? window->ops->fullscreen_output(window) : NULL;
     struct output *output = output_for(server, preferred);
     if (!output || !output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)) {
@@ -2093,7 +2094,6 @@ static struct output *next_window_display(struct server *server, struct output *
 }
 
 static void move_window_to_display(struct window *window, bool backwards) {
-    if (window->fullscreen) return;
     struct server *server = window->server;
     const struct wlr_scene_node *node = &window->tree->node;
     struct output *current = window_output(server, node->x, node->y);
@@ -2101,14 +2101,16 @@ static void move_window_to_display(struct window *window, bool backwards) {
     if (!target) return;
     if (server->grabbed_window == window) finish_window_grab(server);
     window->resize_anchor_edges = WLR_EDGE_NONE;
-    struct wlr_box floating = window->maximized ? window->restored : window_layout_box(window);
+    const bool has_restore = window->maximized || window->fullscreen;
+    struct wlr_box floating = has_restore ? window->restored : window_layout_box(window);
     int x = target->usable.x;
     int y = target->usable.y;
     if (current) {
         x += display_relative_offset(floating.x, current->usable.x, target->usable.width, floating.width);
         y += display_relative_offset(floating.y, current->usable.y, target->usable.height, floating.height);
     }
-    if (window->maximized) {
+    if (has_restore) {
+        window->fullscreen_moved = window->fullscreen;
         window->restored.x = x;
         window->restored.y = y;
         configure_window_on_output(window, target);
@@ -2237,6 +2239,7 @@ static void fullscreen_window(struct window *window, bool fullscreen) {
             remember_floating_window(window);
         }
         window->fullscreen = fullscreen;
+        window->fullscreen_moved = false;
         window->configured_area = (struct wlr_box){0};
         if (!fullscreen && server->front_fullscreen == window) {
             raise_fullscreen(server, NULL);
@@ -2383,6 +2386,7 @@ static void unmap_window(struct window *window) {
     wl_list_init(&window->mapped_link);
     window->maximized = false;
     window->fullscreen = false;
+    window->fullscreen_moved = false;
     window->resize_anchor_edges = WLR_EDGE_NONE;
     if (server->front_fullscreen == window) {
         raise_fullscreen(server, NULL);
