@@ -203,7 +203,9 @@ struct server {
     struct timespec panel_started;
     const char *desktop_session, *session_menu;
     bool private_desktop_session;
-    bool exit_shortcut, plasma_lock_shortcut;
+    bool exit_shortcut, plasma_lock_shortcut, super_launcher_shortcut;
+    struct device *super_tap_device;
+    uint32_t super_tap_key;
     const char *notifications, *polkit_agent, *activation_environment, *open_home;
     struct window_share shares[MAX_WINDOW_SHARES];
     size_t share_count;
@@ -1359,6 +1361,7 @@ static void start_portal(struct server *server);
 static void set_locked(struct server *server, bool locked) {
     if (locked && !server->locked) server->locker_recovery_attempted = false;
     if (locked) {
+        server->super_tap_device = NULL;
         server->audio_pending = 0;
         if (server->audio_pid > 0) {
             kill(server->audio_pid, SIGKILL);
@@ -3921,6 +3924,35 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     return true;
 }
 
+static bool super_launcher_released(struct device *device, const struct wlr_keyboard_key_event *event) {
+    struct server *server = device->server;
+    if (!server->super_launcher_shortcut || !server->launcher || server->locked) return false;
+
+    if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        const bool tapped = server->super_tap_device == device && server->super_tap_key == event->keycode;
+        if (tapped) server->super_tap_device = NULL;
+        return tapped;
+    }
+
+    const bool another_press = server->super_tap_device != NULL;
+    server->super_tap_device = NULL;
+    if (another_press || (event->keycode != KEY_LEFTMETA && event->keycode != KEY_RIGHTMETA)) {
+        return false;
+    }
+
+    struct device *other;
+    wl_list_for_each(other, &server->devices, link) {
+        if (other->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+        struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(other->handle);
+        for (size_t i = 0; i < keyboard->num_keycodes; i++) {
+            if (other != device || keyboard->keycodes[i] != event->keycode) return false;
+        }
+    }
+    server->super_tap_device = device;
+    server->super_tap_key = event->keycode;
+    return false;
+}
+
 static void keyboard_key(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, key);
     note_input_activity(device->server);
@@ -3928,10 +3960,12 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
     // Shortcuts can change focus, so the new client needs this keyboard's state.
     wlr_seat_set_keyboard(device->server->seat, keyboard);
+    const bool launch = super_launcher_released(device, event);
     if (keyboard_shortcut(device, keyboard, event)) {
         return;
     }
     wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
+    if (launch) start_child(device->server, device->server->launcher, LAUNCHER_CHILD);
 }
 
 static void keyboard_modifiers(struct wl_listener *listener, void *data) {
@@ -3948,6 +3982,7 @@ static void detach_touch_device(struct device *device);
 static void device_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct device *device = wl_container_of(listener, device, destroy);
+    if (device->server->super_tap_device == device) device->server->super_tap_device = NULL;
     if (device->handle->type == WLR_INPUT_DEVICE_KEYBOARD) {
         wl_list_remove(&device->key.link);
         wl_list_remove(&device->modifiers.link);
@@ -4173,6 +4208,7 @@ static void touch_down(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_down);
     const struct wlr_touch_down_event *event = data;
     struct server *server = device->server;
+    server->super_tap_device = NULL;
     note_input_activity(server);
     if (find_touch(device, event->touch_id)) {
         return;
@@ -4538,6 +4574,7 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
     note_input_activity(server);
     struct wlr_pointer_button_event *event = data;
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) server->super_tap_device = NULL;
 #if WLR_HAS_XWAYLAND
     struct window *press_window = NULL;
 #endif
@@ -5101,6 +5138,9 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
         } else if (strcmp(name, "--plasma-lock-shortcut") == 0
                 && !server->plasma_lock_shortcut && strcmp(value, "on") == 0) {
             server->plasma_lock_shortcut = true;
+        } else if (strcmp(name, "--super-launcher-shortcut") == 0
+                && !server->super_launcher_shortcut && strcmp(value, "on") == 0) {
+            server->super_launcher_shortcut = true;
         } else if (strcmp(name, "--panel-config") == 0 && !server->panel_config) {
             if (!valid_option_file(name, value, R_OK)) {
                 return false;
@@ -5181,7 +5221,7 @@ int main(int argc, char *argv[]) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH | --launcher-output PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--polkit-agent PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
-            "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
+            "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--super-launcher-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... "
             "[--portal-capture-launcher PATH --portal-capture-backend PATH]"
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
