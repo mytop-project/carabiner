@@ -133,7 +133,10 @@ grep -Fx 'Name=Lavender (Preview)' "$preview_entry"
 grep -Fx 'Icon=mytop-preview' "$preview_entry"
 test -x %{buildroot}%{_bindir}/mytop-session
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-plasma-shell
+test -x %{buildroot}%{_datadir}/mytop-session/mytop-plasma-launcher
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-plasma-lock
+test -s %{buildroot}%{_datadir}/mytop-session/lavender-wallpaper.svg
+test -s %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf
 test -s %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
 %endif
 %if 0%{?with_obs_capture_draft}
