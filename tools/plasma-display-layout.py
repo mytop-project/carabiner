@@ -10,10 +10,15 @@ import sys
 ROTATION = {1: 0, 2: 90, 4: 180, 8: 270}
 
 
-def setting(output):
+def connector_name(output):
     name = output["name"]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", name):
         raise ValueError("Unsupported connector name")
+    return name
+
+
+def setting(output):
+    name = connector_name(output)
     x, y = (output["pos"][axis] for axis in ("x", "y"))
     if any(type(value) is not int or not -32768 <= value <= 32768 for value in (x, y)):
         raise ValueError(f"Invalid position for {name}")
@@ -35,14 +40,20 @@ def setting(output):
 
 
 def convert(snapshot):
-    active = [row for row in snapshot["outputs"] if row["connected"] is True]
-    if any(row.get("enabled", True) is not True for row in active):
-        raise ValueError("Lavender cannot preserve connected but disabled displays")
+    connected = [row for row in snapshot["outputs"] if row["connected"] is True]
+    if len({connector_name(row) for row in connected}) != len(connected):
+        raise ValueError("Expected unique names for the connected displays")
+    if any(type(row.get("enabled", True)) is not bool for row in connected):
+        raise ValueError("Expected a boolean enabled state for each connected display")
+    active = [row for row in connected if row.get("enabled", True)]
+    if not active:
+        raise ValueError("Expected at least one active display")
     if any(row.get("replicationSource", 0) or row.get("clones") for row in active):
         raise ValueError("Lavender cannot preserve mirrored displays")
-    if not active or len({row["name"] for row in active}) != len(active):
-        raise ValueError("Expected unique names for the active displays")
-    settings = [setting(row) for row in active]
+    settings = [
+        setting(row) if row.get("enabled", True) else f"{connector_name(row)} disabled"
+        for row in connected
+    ]
     # Some snapshots report coincident displays without explicit clone metadata.
     origins = {(row["pos"]["x"], row["pos"]["y"]) for row in active}
     if len(origins) != len(active):

@@ -908,6 +908,16 @@ static bool configure_output(struct wlr_output *output, bool enabled, float defa
 static void new_output(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_output);
     struct wlr_output *handle = data;
+    const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
+    if (settings && settings->disabled) {
+        if (handle->enabled && !configure_output(handle, false, server->output_scale, NULL)) {
+            server->untracked_output = true;
+            wlr_log(WLR_ERROR, "Could not disable %s as configured", handle->name);
+        } else {
+            wlr_log(WLR_INFO, "Leaving %s disabled as configured", handle->name);
+        }
+        return;
+    }
     struct output *output = calloc(1, sizeof(*output));
     if (!output || !wlr_output_init_render(handle, server->allocator, server->renderer)) {
         server->untracked_output |= handle->enabled;
@@ -915,7 +925,6 @@ static void new_output(struct wl_listener *listener, void *data) {
         wlr_log(WLR_ERROR, "Could not initialize %s", handle->name);
         return;
     }
-    const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
     if (!configure_output(handle, !server->locked, server->output_scale, settings)) {
         server->untracked_output |= handle->enabled;
         free(output);
