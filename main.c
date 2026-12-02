@@ -2606,8 +2606,11 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         select_workspace(server, event->keycode - KEY_1, move_to_workspace);
         return true;
     }
-    const bool switch_backward = shortcut == SWITCH_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
-    const bool switch_window = shortcut == SWITCH_KEY && modifiers == WLR_MODIFIER_LOGO;
+    const uint32_t switch_modifier = modifiers & ~WLR_MODIFIER_SHIFT;
+    const bool switch_key = shortcut == SWITCH_KEY
+        && (switch_modifier == WLR_MODIFIER_LOGO || switch_modifier == WLR_MODIFIER_ALT);
+    const bool switch_backward = switch_key && (modifiers & WLR_MODIFIER_SHIFT);
+    const bool switch_window = switch_key && !switch_backward;
     if (switch_backward && !server->locked && can_navigate) {
         device->swallowed_shortcuts |= shortcut;
         struct window *current = next_workspace_window(server, &server->mapped_windows);
