@@ -144,6 +144,7 @@ rm -f %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop \
    %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf \
    %{buildroot}%{_datadir}/mytop-session/mytop-plasma-shell \
    %{buildroot}%{_datadir}/mytop-session/mytop-plasma-launcher \
+   %{buildroot}%{_datadir}/mytop-session/mytop-plasma-lock \
    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
 %endif
 rm %{buildroot}%{_datadir}/wayland-sessions/mytop.desktop \
@@ -183,6 +184,7 @@ fi
 %license desktop/LICENSE
 %{_datadir}/mytop-session/mytop-plasma-shell
 %{_datadir}/mytop-session/mytop-plasma-launcher
+%{_datadir}/mytop-session/mytop-plasma-lock
 %{_datadir}/wayland-sessions/mytop-native-plasma.desktop
 %{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
 %{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf
