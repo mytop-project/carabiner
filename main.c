@@ -2052,16 +2052,27 @@ static void restore_floating_window(struct window *window) {
     struct wlr_box restore = window->restored;
     struct server *server = window->server;
     struct output *previous = output_for(server, wlr_output_layout_output_at(server->layout, restore.x, restore.y));
-    if (!previous || !previous->handle->enabled || previous->usable.width <= 0 || previous->usable.height <= 0) {
+    struct wlr_box area = {0};
+    if (previous && previous->handle->enabled && previous->usable.width > 0 && previous->usable.height > 0) {
+        area = previous->usable;
+    } else {
         struct output *output = usable_window_output(server, window->tree->node.x, window->tree->node.y);
         if (output) {
-            restore.x = output->usable.x;
-            restore.y = output->usable.y;
+            area = output->usable;
+        } else {
+            // With no work area left after panel reservations, use the full
+            // enabled display, just as floating-window recovery does.
+            output = window_output(server, window->tree->node.x, window->tree->node.y);
+            if (output) {
+                wlr_output_layout_get_box(server->layout, output->handle, &area);
+            }
         }
-        previous = output;
+        if (area.width > 0 && area.height > 0) {
+            restore.x = area.x;
+            restore.y = area.y;
+        }
     }
-    if (previous) {
-        const struct wlr_box area = previous->usable;
+    if (area.width > 0 && area.height > 0) {
         const struct window_size_limits limits = window->ops->get_limits(window);
         if (restore.width > area.width) {
             restore.width = limits.min_width > area.width ? limits.min_width : area.width;
