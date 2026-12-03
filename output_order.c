@@ -140,6 +140,28 @@ static bool precedes(const struct output_order *order,
     return strcmp(first->name, second->name) < 0;
 }
 
+static void insert_sorted(struct output_order *order, struct output_order_entry *entry) {
+    struct wl_list *previous = &order->entries;
+    struct output_order_entry *other;
+    wl_list_for_each(other, &order->entries, link) {
+        if (precedes(order, entry, other)) {
+            break;
+        }
+        previous = &other->link;
+    }
+    wl_list_insert(previous, &entry->link);
+}
+
+static void schedule_broadcast(struct output_order *order) {
+    // Coalesce related backend changes and send after the wl_output globals update.
+    if (!order->pending) {
+        order->pending = wl_event_loop_add_idle(order->loop, broadcast, order);
+        if (!order->pending) {
+            broadcast(order);
+        }
+    }
+}
+
 void output_order_update(struct output_order *order, struct output_order_entry *entry,
         const char *name, bool published, bool enabled) {
     if (!order || (entry->published == published && entry->enabled == enabled)) {
@@ -152,22 +174,19 @@ void output_order_update(struct output_order *order, struct output_order_entry *
     entry->enabled = enabled;
     if (published) {
         entry->name = name;
-        struct wl_list *previous = &order->entries;
-        struct output_order_entry *other;
-        wl_list_for_each(other, &order->entries, link) {
-            if (precedes(order, entry, other)) {
-                break;
-            }
-            previous = &other->link;
-        }
-        wl_list_insert(previous, &entry->link);
+        insert_sorted(order, entry);
     }
+    schedule_broadcast(order);
+}
 
-    // Coalesce related backend changes and send after the wl_output globals update.
-    if (!order->pending) {
-        order->pending = wl_event_loop_add_idle(order->loop, broadcast, order);
-        if (!order->pending) {
-            broadcast(order);
-        }
+void output_order_set_priority(struct output_order *order, struct output_order_entry *entry, int priority) {
+    if (!order || entry->priority == priority) {
+        return;
+    }
+    entry->priority = priority;
+    if (entry->published) {
+        wl_list_remove(&entry->link);
+        insert_sorted(order, entry);
+        schedule_broadcast(order);
     }
 }

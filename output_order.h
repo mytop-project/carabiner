@@ -16,3 +16,5 @@ struct output_order *output_order_create(struct wl_display *display, const char 
 void output_order_destroy(struct output_order *order);
 void output_order_update(struct output_order *order, struct output_order_entry *entry,
     const char *name, bool published, bool enabled);
+// Changes the entry's priority and re-sorts it when it is published.
+void output_order_set_priority(struct output_order *order, struct output_order_entry *entry, int priority);
