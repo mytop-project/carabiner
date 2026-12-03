@@ -156,6 +156,9 @@ test -r %{buildroot}%{_datadir}/mytop-session/mytop-lavender-env
 grep -Fx 'lavender_prefix=%{lavender_prefix}' %{buildroot}%{_datadir}/mytop-session/mytop-lavender-env
 test -s %{buildroot}%{_datadir}/mytop-session/lavender-wallpaper.svg
 test -s %{buildroot}%{lavender_prefix}/share/xdg-desktop-portal/mytop-lavender-portals.conf
+test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-autostart
+test -s %{buildroot}%{lavender_prefix}/share/dbus-1/services/org.kde.KSplash.service
+test -s %{buildroot}%{lavender_prefix}/etc/xdg/plasma-welcomerc
 test -s %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
 %endif
 %if 0%{?with_obs_capture_draft}
@@ -176,6 +179,9 @@ rm -f %{buildroot}%{_datadir}/wayland-sessions/mytop-native-lavender.desktop \
    %{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell \
    %{buildroot}%{_datadir}/mytop-session/mytop-lavender-launcher \
    %{buildroot}%{_datadir}/mytop-session/mytop-lavender-lock \
+   %{buildroot}%{_datadir}/mytop-session/mytop-lavender-autostart \
+   %{buildroot}%{_prefix}/lib/lavender/share/dbus-1/services/org.kde.KSplash.service \
+   %{buildroot}%{_prefix}/lib/lavender/etc/xdg/plasma-welcomerc \
    %{buildroot}%{_datadir}/mytop-session/lavender-wallpaper.svg \
    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
 %endif
@@ -190,6 +196,7 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
 %if 0%{?with_lavender_session}
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell"
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-env"
+/bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-autostart"
 /bin/sh -n "%{buildroot}%{_bindir}/mytop-session"
 preview_help=$("%{buildroot}%{_bindir}/mytop-compositor" --help)
 if ! grep -Fq -- '[--xwayland auto]' <<< "$preview_help"; then
@@ -223,6 +230,7 @@ fi
 %{_datadir}/mytop-session/mytop-lavender-shell
 %{_datadir}/mytop-session/mytop-lavender-launcher
 %{_datadir}/mytop-session/mytop-lavender-lock
+%{_datadir}/mytop-session/mytop-lavender-autostart
 %{_datadir}/mytop-session/lavender-wallpaper.svg
 %{_datadir}/wayland-sessions/mytop-native-lavender.desktop
 %{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
@@ -230,6 +238,12 @@ fi
 %dir %{lavender_prefix}/share
 %dir %{lavender_prefix}/share/xdg-desktop-portal
 %{lavender_prefix}/share/xdg-desktop-portal/mytop-lavender-portals.conf
+%dir %{lavender_prefix}/share/dbus-1
+%dir %{lavender_prefix}/share/dbus-1/services
+%{lavender_prefix}/share/dbus-1/services/org.kde.KSplash.service
+%dir %{lavender_prefix}/etc
+%dir %{lavender_prefix}/etc/xdg
+%{lavender_prefix}/etc/xdg/plasma-welcomerc
 %endif
 
 %files -n mytop-container-tools
