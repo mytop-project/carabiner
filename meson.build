@@ -159,14 +159,41 @@ shell_lock_code = custom_target(
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# Private Mytop protocols for the session services. Each has server and client
+# headers (the tests are clients) and the shared glue code.
+private_server_headers = []
+private_client_headers = []
+private_code = []
+foreach name : ['mytop-global-shortcuts-v1']
+  private_server_headers += custom_target(
+    name + '-server-header',
+    input: name + '.xml',
+    output: name + '-server-protocol.h',
+    command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+  )
+  private_client_headers += custom_target(
+    name + '-client-header',
+    input: name + '.xml',
+    output: name + '-client-protocol.h',
+    command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+  )
+  private_code += custom_target(
+    name + '-code',
+    input: name + '.xml',
+    output: name + '-protocol.c',
+    command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+  )
+endforeach
+
 executable(
   'mytop-compositor',
   ['main.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'output_order.c', 'output_management.c',
+   'global_shortcuts.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
-   + kde_output_server_headers + kde_output_code,
+   + kde_output_server_headers + kde_output_code + private_server_headers + private_code,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, systemd],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : []),
   install: true,
@@ -188,3 +215,13 @@ test(
   env: {'WLR_BACKENDS': 'headless', 'WLR_RENDERER': 'pixman', 'WLR_RENDERER_ALLOW_SOFTWARE': '1'},
   timeout: 60,
 )
+
+global_shortcuts_test = executable(
+  'test-global-shortcuts',
+  ['tests/test_global_shortcuts.c', 'global_shortcuts.c'] + private_server_headers
+    + private_client_headers + private_code,
+  dependencies: [wayland_server, wayland_client],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('global-shortcuts', global_shortcuts_test, timeout: 60)
