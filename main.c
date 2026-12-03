@@ -50,6 +50,7 @@
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_switch.h>
+#include <wlr/types/wlr_text_input_v3.h>
 #include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
@@ -71,6 +72,8 @@
 #include "output_management.h"
 #include "global_shortcuts.h"
 #include "form_factor.h"
+#include "virtual_keyboard.h"
+#include "mytop-virtual-keyboard-v1-server-protocol.h"
 #include "mytop-form-factor-v1-server-protocol.h"
 #include "mytop-global-shortcuts-v1-server-protocol.h"
 #include "output_order.h"
@@ -211,6 +214,10 @@ struct server {
     struct output_management *output_management;
     struct global_shortcuts *global_shortcuts;
     struct form_factor *form_factor;
+    struct virtual_keyboard *virtual_keyboard;
+    struct wlr_text_input_manager_v3 *text_input_manager;
+    struct wl_list text_inputs;
+    struct wl_listener new_text_input, keyboard_focus_change;
     struct wl_list tablet_switches;
     struct output_config *output_config;
     struct wl_list layer_surfaces;
@@ -326,6 +333,16 @@ struct tablet_switch {
     struct wl_list link;
     bool reported, on;
     struct wl_listener toggle, destroy;
+};
+
+// One zwp_text_input_v3 object. The compositor hands it keyboard focus the way
+// the seat does and tells the virtual keyboard state whether the focused client
+// has enabled text input.
+struct text_input {
+    struct server *server;
+    struct wlr_text_input_v3 *input;
+    struct wl_list link;
+    struct wl_listener commit, disable, destroy;
 };
 
 struct touch_contact {
@@ -4156,6 +4173,76 @@ static void update_form_factor_inputs(struct server *server) {
     form_factor_set_inputs(server->form_factor, &inputs);
 }
 
+static void update_text_input_support(struct server *server) {
+    bool supported = false;
+    const struct text_input *entry;
+    wl_list_for_each(entry, &server->text_inputs, link) {
+        supported |= entry->input->focused_surface && entry->input->current_enabled;
+    }
+    virtual_keyboard_set_client_supports_text_input(server->virtual_keyboard, supported);
+}
+
+static void text_input_changed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct text_input *entry = wl_container_of(listener, entry, commit);
+    update_text_input_support(entry->server);
+}
+
+static void text_input_disabled(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct text_input *entry = wl_container_of(listener, entry, disable);
+    update_text_input_support(entry->server);
+}
+
+static void text_input_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct text_input *entry = wl_container_of(listener, entry, destroy);
+    struct server *server = entry->server;
+    wl_list_remove(&entry->commit.link);
+    wl_list_remove(&entry->disable.link);
+    wl_list_remove(&entry->destroy.link);
+    wl_list_remove(&entry->link);
+    free(entry);
+    update_text_input_support(server);
+}
+
+static void text_input_focus(struct server *server, struct text_input *entry, struct wlr_surface *surface) {
+    struct wlr_text_input_v3 *input = entry->input;
+    const bool same_client = surface && !server->locked
+        && wl_resource_get_client(surface->resource) == wl_resource_get_client(input->resource);
+    if (input->focused_surface && (!same_client || input->focused_surface != surface)) {
+        wlr_text_input_v3_send_leave(input);
+    }
+    if (same_client && input->focused_surface != surface) {
+        wlr_text_input_v3_send_enter(input, surface);
+    }
+}
+
+static void keyboard_focus_changed(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, keyboard_focus_change);
+    const struct wlr_seat_keyboard_focus_change_event *event = data;
+    struct text_input *entry;
+    wl_list_for_each(entry, &server->text_inputs, link) {
+        text_input_focus(server, entry, event->new_surface);
+    }
+    update_text_input_support(server);
+}
+
+static void new_text_input(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_text_input);
+    struct text_input *entry = calloc(1, sizeof(*entry));
+    if (!entry) {
+        return;
+    }
+    entry->server = server;
+    entry->input = data;
+    wl_list_insert(&server->text_inputs, &entry->link);
+    listen_wayland(&entry->input->events.commit, &entry->commit, text_input_changed);
+    listen_wayland(&entry->input->events.disable, &entry->disable, text_input_disabled);
+    listen_wayland(&entry->input->events.destroy, &entry->destroy, text_input_destroyed);
+    text_input_focus(server, entry, server->seat->keyboard_state.focused_surface);
+}
+
 static void update_seat_devices(struct server *server) {
     uint32_t capabilities = 0;
     struct wlr_keyboard *keyboard = NULL;
@@ -5361,6 +5448,10 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     if (server->lock_manager && global == server->lock_manager->global) {
         return client == server->lock_client;
     }
+    bool keyboard_visible = false;
+    if (virtual_keyboard_filter_global(server->virtual_keyboard, client, global, &keyboard_visible)) {
+        return keyboard_visible;
+    }
     bool form_factor_visible = false;
     if (form_factor_filter_global(server->form_factor, client, global, &form_factor_visible)) {
         return form_factor_visible;
@@ -6025,6 +6116,7 @@ int main(int argc, char *argv[]) {
     char preferred_connector[128];
     wl_list_init(&server.devices);
     wl_list_init(&server.tablet_switches);
+    wl_list_init(&server.text_inputs);
     wl_list_init(&server.touch_contacts);
     wl_list_init(&server.mapped_windows);
     wl_list_init(&server.outputs);
@@ -6154,6 +6246,14 @@ int main(int argc, char *argv[]) {
         if (!server.global_shortcuts) {
             goto cleanup;
         }
+        const struct virtual_keyboard_host keyboard_host = {
+            .data = &server,
+            .authorized_client = private_shell_client,
+        };
+        server.virtual_keyboard = virtual_keyboard_create(server.display, &keyboard_host);
+        if (!server.virtual_keyboard) {
+            goto cleanup;
+        }
         const struct form_factor_host form_factor_host = {
             .data = &server,
             .authorized_client = private_shell_client,
@@ -6223,6 +6323,14 @@ int main(int argc, char *argv[]) {
     listen_wayland(&cursor_shape->events.request_set_shape, &server.set_cursor_shape, set_cursor_shape);
     listen_wayland(&server.seat->events.request_set_selection, &server.set_selection, set_selection);
     listen_wayland(&server.seat->events.request_set_primary_selection, &server.set_primary_selection, set_primary_selection);
+    // zwp_text_input_v3 for applications; the on-screen keyboard state follows it.
+    server.text_input_manager = wlr_text_input_manager_v3_create(server.display);
+    if (!server.text_input_manager) {
+        goto cleanup;
+    }
+    listen_wayland(&server.text_input_manager->events.text_input, &server.new_text_input, new_text_input);
+    listen_wayland(&server.seat->keyboard_state.events.focus_change, &server.keyboard_focus_change,
+        keyboard_focus_changed);
     listen_wayland(&server.seat->events.request_start_drag, &server.request_start_drag, request_start_drag);
     listen_wayland(&server.seat->events.start_drag, &server.start_drag, start_drag);
     listening = true;
@@ -6399,9 +6507,15 @@ cleanup:
         wl_list_remove(&server.set_cursor_shape.link);
         wl_list_remove(&server.set_selection.link);
         wl_list_remove(&server.set_primary_selection.link);
+        if (server.text_input_manager) {
+            wl_list_remove(&server.new_text_input.link);
+            wl_list_remove(&server.keyboard_focus_change.link);
+        }
         wl_list_remove(&server.request_start_drag.link);
         wl_list_remove(&server.start_drag.link);
     }
+    virtual_keyboard_destroy(server.virtual_keyboard);
+    server.virtual_keyboard = NULL;
     // Input devices are destroyed later and still call into the form factor.
     form_factor_destroy(server.form_factor);
     server.form_factor = NULL;

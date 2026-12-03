@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="mytop_virtual_keyboard_v1">
+  <interface name="mytop_virtual_keyboard_v1" version="1">
+    <description summary="on-screen keyboard state shared by the shell and the compositor">
+      Available only on the private desktop connection. It replaces the
+      org.kde.KWin.VirtualKeyboard D-Bus interface that Plasma components read
+      from KWin. The compositor does not draw a keyboard and does not start one;
+      the process that supervises the keyboard program reports whether one is
+      available and whether the user enabled it.
+
+      The compositor owns one fact, whether the focused client has an enabled
+      text input (zwp_text_input_v3), and derives the rest from it:
+
+        active  = available and enabled and (client supports text input or forced)
+        visible = shown by the shell, and only while active
+
+      When the keyboard stops being active it stops being visible. This version
+      does not carry input-method traffic; a keyboard program that speaks
+      zwp_input_method_v1 needs that protocol, which Carabiner does not offer.
+    </description>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="set_available">
+      <description summary="report that a keyboard program can be used"/>
+      <arg name="available" type="uint"/>
+    </request>
+
+    <request name="set_enabled">
+      <description summary="the user's choice to use the on-screen keyboard"/>
+      <arg name="enabled" type="uint"/>
+    </request>
+
+    <request name="force_activate">
+      <description summary="treat the focused client as accepting text input">
+        Lasts until cleared with 0 or until the keyboard stops being available
+        or enabled.
+      </description>
+      <arg name="forced" type="uint"/>
+    </request>
+
+    <request name="set_visible">
+      <description summary="show or hide the keyboard">
+        Ignored, and reported back as hidden, while the keyboard is not active.
+      </description>
+      <arg name="visible" type="uint"/>
+    </request>
+
+    <event name="state">
+      <description summary="the complete state">
+        Sent on bind and whenever any value changes.
+      </description>
+      <arg name="available" type="uint"/>
+      <arg name="enabled" type="uint"/>
+      <arg name="active" type="uint"/>
+      <arg name="visible" type="uint"/>
+      <arg name="client_supports_text_input" type="uint"/>
+    </event>
+  </interface>
+</protocol>
