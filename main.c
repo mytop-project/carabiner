@@ -782,21 +782,37 @@ static void log_output_configuration(struct server *server, struct wlr_output *o
 static void output_request_state(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, request_state);
     const struct wlr_output_event_request_state *event = data;
-    if (output->server->locked && (output->deferred_enable
-            || ((event->state->committed & WLR_OUTPUT_STATE_ENABLED)
-                && event->state->enabled != output->handle->enabled))) {
-        // A backend disable can cancel a pending hotplug enable. A geometry-only
-        // request does not carry an enabled value.
-        if (event->state->committed & WLR_OUTPUT_STATE_ENABLED) {
-            output->deferred_enable = event->state->enabled;
+    const bool changes_enabled = (event->state->committed & WLR_OUTPUT_STATE_ENABLED) != 0;
+    if (output->server->locked && output->deferred_enable) {
+        // A newly attached output stays off until unlock unless the backend
+        // explicitly cancels its deferred enable.
+        if (!changes_enabled || event->state->enabled) {
+            return;
         }
-        return;
+        output->deferred_enable = false;
     }
-    if (!wlr_output_commit_state(output->handle, event->state)) {
+    const bool waking_locked_output = output->server->locked && changes_enabled &&
+        event->state->enabled && !output->handle->enabled;
+    bool committed;
+    if (waking_locked_output) {
+        // The desktop layers are hidden. Submit a fresh buffer with the enable
+        // so waking the connector cannot scan out a pre-lock desktop buffer.
+        struct wlr_scene_output *view = wlr_scene_get_scene_output(output->server->scene, output->handle);
+        struct wlr_output_state state;
+        wlr_output_state_init(&state);
+        committed = view && wlr_output_state_copy(&state, event->state) &&
+            wlr_scene_output_build_state(view, &state, NULL) &&
+            (state.committed & WLR_OUTPUT_STATE_BUFFER) && state.buffer &&
+            wlr_output_commit_state(output->handle, &state);
+        wlr_output_state_finish(&state);
+    } else {
+        committed = wlr_output_commit_state(output->handle, event->state);
+    }
+    if (!committed) {
         wlr_log(WLR_ERROR, "Could not apply requested state for %s", output->handle->name);
         return;
     }
-    if (!output->server->locked && (event->state->committed & WLR_OUTPUT_STATE_ENABLED)) {
+    if (!output->server->locked && changes_enabled) {
         // A fresh backend decision supersedes an enable that failed at unlock.
         output->deferred_enable = false;
     }
@@ -825,6 +841,10 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         }
     }
     arrange_lock_surfaces(output->server);
+    if (waking_locked_output) {
+        struct wlr_scene_output *view = wlr_scene_get_scene_output(output->server->scene, output->handle);
+        if (view) wlr_damage_ring_add_whole(&view->damage_ring);
+    }
     if (output->handle->enabled && output->server->locked && !output->lock_frame_presented) {
         wlr_output_schedule_frame(output->handle);
     }
