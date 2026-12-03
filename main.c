@@ -50,6 +50,8 @@
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_switch.h>
+#include <wlr/types/wlr_data_control_v1.h>
+#include <wlr/types/wlr_ext_data_control_v1.h>
 #include <wlr/types/wlr_text_input_v3.h>
 #include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_session_lock_v1.h>
@@ -214,6 +216,7 @@ struct server {
     struct output_management *output_management;
     struct global_shortcuts *global_shortcuts;
     struct form_factor *form_factor;
+    struct wl_global *data_control_global, *ext_data_control_global;
     struct virtual_keyboard *virtual_keyboard;
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
@@ -5448,6 +5451,11 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     if (server->lock_manager && global == server->lock_manager->global) {
         return client == server->lock_client;
     }
+    // Clipboard watching reads every selection, so only the shell may have it.
+    if ((server->data_control_global && global == server->data_control_global)
+            || (server->ext_data_control_global && global == server->ext_data_control_global)) {
+        return client == server->panel_client && server->private_desktop_session && !server->locked;
+    }
     bool keyboard_visible = false;
     if (virtual_keyboard_filter_global(server->virtual_keyboard, client, global, &keyboard_visible)) {
         return keyboard_visible;
@@ -6246,6 +6254,14 @@ int main(int argc, char *argv[]) {
         if (!server.global_shortcuts) {
             goto cleanup;
         }
+        struct wlr_data_control_manager_v1 *data_control = wlr_data_control_manager_v1_create(server.display);
+        struct wlr_ext_data_control_manager_v1 *ext_data_control =
+            wlr_ext_data_control_manager_v1_create(server.display, 1);
+        if (!data_control || !ext_data_control) {
+            goto cleanup;
+        }
+        server.data_control_global = data_control->global;
+        server.ext_data_control_global = ext_data_control->global;
         const struct virtual_keyboard_host keyboard_host = {
             .data = &server,
             .authorized_client = private_shell_client,
