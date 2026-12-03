@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="mytop_global_shortcuts_v1">
+  <interface name="mytop_global_shortcuts_v1" version="1">
+    <description summary="grab key combinations for the session's global shortcut host">
+      Available only on the private desktop connection. The global shortcut host
+      (the process that serves org.kde.kglobalaccel) registers the key
+      combinations it owns. The compositor keeps a grab for each one: a matching
+      key press is not delivered to any client and is sent to the host instead,
+      and so is the release that follows it.
+
+      A grab is a compositor-side hold, not a question to the host, so a slow or
+      dead host cannot stall typing. When the host disconnects or the grab set
+      is cleared, every key goes to clients again.
+
+      The compositor's own accelerators (window switching, closing, the capture
+      and session keys) are handled first and cannot be grabbed. Nothing is
+      forwarded and nothing is held while the session is locked; the event
+      active reports that state.
+
+      Modifier-only shortcuts, pointer buttons and axis events are not part of
+      this version.
+    </description>
+
+    <enum name="modifier" bitfield="true">
+      <entry name="shift" value="1"/>
+      <entry name="ctrl" value="2"/>
+      <entry name="alt" value="4"/>
+      <entry name="logo" value="8"/>
+    </enum>
+
+    <enum name="key_state">
+      <entry name="released" value="0"/>
+      <entry name="pressed" value="1"/>
+    </enum>
+
+    <enum name="error">
+      <entry name="too_many_grabs" value="0" summary="more grabs than the compositor accepts"/>
+      <entry name="invalid_grab" value="1" summary="a grab has no key or unknown modifier bits"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="release the interface and every grab"/>
+    </request>
+
+    <request name="clear_grabs">
+      <description summary="start a new grab set">
+        Discards the grabs added since the last commit_grabs. The active set stays
+        in force until commit_grabs.
+      </description>
+    </request>
+
+    <request name="add_grab">
+      <description summary="add a key combination to the pending grab set">
+        The keysym is the key without the shift level applied (a lower-case letter,
+        not the shifted symbol), as the keymap defines it for the key's first level.
+        Shift is part of the modifier mask instead. At most 1024 grabs can be
+        pending.
+      </description>
+      <arg name="keysym" type="uint" summary="xkb keysym at the key's first level"/>
+      <arg name="modifiers" type="uint" enum="modifier" summary="exact modifier mask required"/>
+    </request>
+
+    <request name="commit_grabs">
+      <description summary="atomically replace the active grab set with the pending one"/>
+    </request>
+
+    <event name="active">
+      <description summary="whether grabs are being honoured">
+        Sent on bind and whenever the state changes. 0 while the session is locked.
+      </description>
+      <arg name="active" type="uint"/>
+    </event>
+
+    <event name="key">
+      <description summary="a grabbed key was pressed or released">
+        The release of a grabbed press is always forwarded, including when the
+        session locked in between, so the host never sees an unmatched press.
+      </description>
+      <arg name="time" type="uint" summary="timestamp in milliseconds"/>
+      <arg name="keycode" type="uint" summary="evdev keycode"/>
+      <arg name="keysym" type="uint" summary="the grabbed keysym"/>
+      <arg name="modifiers" type="uint" enum="modifier"/>
+      <arg name="state" type="uint" enum="key_state"/>
+    </event>
+  </interface>
+</protocol>

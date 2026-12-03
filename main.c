@@ -68,6 +68,8 @@
 
 #include "output_config.h"
 #include "output_management.h"
+#include "global_shortcuts.h"
+#include "mytop-global-shortcuts-v1-server-protocol.h"
 #include "output_order.h"
 #include "session_process.h"
 #include "mytop-portal-capture-indicator-v1-server-protocol.h"
@@ -204,6 +206,7 @@ struct server {
     struct wl_list outputs;
     struct output_order *output_order;
     struct output_management *output_management;
+    struct global_shortcuts *global_shortcuts;
     struct output_config *output_config;
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
@@ -1145,6 +1148,18 @@ static enum output_management_tier output_management_tier_of(void *data, const s
     return OUTPUT_MANAGEMENT_NONE;
 }
 
+// Audit item G2: key grabs for the session's global shortcut host. Only the
+// private shell connection (and the helper it passes the socket to) may bind.
+static struct wl_client *global_shortcuts_authorized(void *data) {
+    const struct server *server = data;
+    return server->private_desktop_session ? server->panel_client : NULL;
+}
+
+static bool global_shortcuts_locked(void *data) {
+    const struct server *server = data;
+    return server->locked;
+}
+
 static bool output_management_busy(void *data) {
     const struct server *server = data;
     return server->locked;
@@ -1621,6 +1636,7 @@ static void set_locked(struct server *server, bool locked) {
     const bool lock_changed = server->locked != locked;
     server->locked = locked;
     if (lock_changed) {
+        global_shortcuts_lock_changed(server->global_shortcuts);
         struct wl_resource *resource;
         wl_resource_for_each(resource, &server->shell_lock_resources) {
             if (wl_resource_get_version(resource) >= MYTOP_SHELL_LOCK_V1_ACTIVE_SINCE_VERSION) {
@@ -4368,6 +4384,29 @@ static bool super_launcher_released(struct device *device, const struct wlr_keyb
     return false;
 }
 
+// Hands a key to the global shortcut host when it holds a grab for it. Runs
+// after the compositor's own accelerators, so those cannot be taken over.
+static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    struct server *server = device->server;
+    if (!global_shortcuts_has_host(server->global_shortcuts) || !keyboard->keymap || !keyboard->xkb_state) {
+        return false;
+    }
+    const xkb_keycode_t code = event->keycode + 8;
+    const xkb_layout_index_t layout = xkb_state_key_get_layout(keyboard->xkb_state, code);
+    const xkb_keysym_t *symbols = NULL;
+    const int count = xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, layout, 0, &symbols);
+    const uint32_t keysym = count > 0 ? symbols[0] : 0;
+    const uint32_t held = wlr_keyboard_get_modifiers(keyboard);
+    uint32_t modifiers = 0;
+    if (held & WLR_MODIFIER_SHIFT) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_SHIFT;
+    if (held & WLR_MODIFIER_CTRL) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_CTRL;
+    if (held & WLR_MODIFIER_ALT) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_ALT;
+    if (held & WLR_MODIFIER_LOGO) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_LOGO;
+    return global_shortcuts_key(server->global_shortcuts, event->time_msec, event->keycode, keysym, modifiers,
+        event->state == WL_KEYBOARD_KEY_STATE_PRESSED);
+}
+
 static void keyboard_key(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, key);
     note_input_activity(device->server);
@@ -4376,7 +4415,7 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     // Shortcuts can change focus, so the new client needs this keyboard's state.
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     const bool launch = super_launcher_released(device, event);
-    if (keyboard_shortcut(device, keyboard, event)) {
+    if (keyboard_shortcut(device, keyboard, event) || global_shortcut_key(device, keyboard, event)) {
         return;
     }
     wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
@@ -5250,6 +5289,10 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     if (global == server->shell_lock_global) {
         return client == server->panel_client;
     }
+    bool shortcuts_visible = false;
+    if (global_shortcuts_filter_global(server->global_shortcuts, client, global, &shortcuts_visible)) {
+        return shortcuts_visible;
+    }
     if (global == workspace_server_global(server->workspaces)) {
         return client == server->panel_client;
     }
@@ -6021,6 +6064,17 @@ int main(int argc, char *argv[]) {
             goto cleanup;
         }
     }
+    if (server.private_desktop_session) {
+        const struct global_shortcuts_host shortcuts_host = {
+            .data = &server,
+            .authorized_client = global_shortcuts_authorized,
+            .locked = global_shortcuts_locked,
+        };
+        server.global_shortcuts = global_shortcuts_create(server.display, &shortcuts_host);
+        if (!server.global_shortcuts) {
+            goto cleanup;
+        }
+    }
     for (size_t i = 0; i < server.share_count; i++) {
         struct window_share *share = &server.shares[i];
         share->server = &server;
@@ -6260,6 +6314,7 @@ cleanup:
         wl_list_remove(&server.request_start_drag.link);
         wl_list_remove(&server.start_drag.link);
     }
+    global_shortcuts_destroy(server.global_shortcuts);
     output_management_destroy(server.output_management);
     if (backend) {
         wlr_backend_destroy(backend);
