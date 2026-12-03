@@ -58,6 +58,7 @@ on the native Mytop compositor.
 %package -n mytop-plasma-session
 Summary:        Lavender desktop preview based on KDE Plasma
 Requires:       mytop-session-common = %{version}-%{release}
+Requires:       kdialog
 Requires:       plasma-desktop
 Requires:       plasma-pa
 Requires:       plasma-workspace
