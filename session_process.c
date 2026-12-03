@@ -10,7 +10,7 @@
 extern char **environ;
 
 int spawn_session_client(pid_t *pid, char *const command[], const char *display,
-        int compositor_fd, int client_fd) {
+        const char *x11_display, int compositor_fd, int client_fd, bool new_process_group) {
     char display_variable[128];
     if (display) {
         int n = snprintf(display_variable, sizeof(display_variable), "WAYLAND_DISPLAY=%s", display);
@@ -20,12 +20,19 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
     } else if (client_fd < 0) {
         return EINVAL;
     }
+    char x11_display_variable[32];
+    if (x11_display) {
+        int n = snprintf(x11_display_variable, sizeof(x11_display_variable), "DISPLAY=%s", x11_display);
+        if (n < 0 || (size_t)n >= sizeof(x11_display_variable)) {
+            return ENAMETOOLONG;
+        }
+    }
 
     size_t count = 0;
     while (environ[count]) {
         count++;
     }
-    char **environment = calloc(count + 3, sizeof(*environment));
+    char **environment = calloc(count + 4, sizeof(*environment));
     if (!environment) {
         return ENOMEM;
     }
@@ -34,12 +41,16 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
         // A nested compositor and its apps connect to different servers.
         const char *entry = environ[i];
         if (strncmp(entry, "WAYLAND_DISPLAY=", 16) && strncmp(entry, "WAYLAND_SOCKET=", 15)
-                && strncmp(entry, "DISPLAY=", 8) && strncmp(entry, "SWAYSOCK=", 9)) {
+                && strncmp(entry, "DISPLAY=", 8) && strncmp(entry, "XAUTHORITY=", 11)
+                && strncmp(entry, "SWAYSOCK=", 9)) {
             environment[used++] = environ[i];
         }
     }
     if (display) {
         environment[used++] = display_variable;
+    }
+    if (x11_display) {
+        environment[used++] = x11_display_variable;
     }
 
     posix_spawn_file_actions_t files;
@@ -69,8 +80,13 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
             sigset_t unblocked;
             sigemptyset(&unblocked);
             result = posix_spawnattr_setsigmask(&attr, &unblocked);
+            short flags = POSIX_SPAWN_SETSIGMASK;
+            if (!result && new_process_group) {
+                result = posix_spawnattr_setpgroup(&attr, 0);
+                flags |= POSIX_SPAWN_SETPGROUP;
+            }
             if (!result) {
-                result = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+                result = posix_spawnattr_setflags(&attr, flags);
             }
             if (!result) {
                 result = posix_spawn(pid, command[0], &files, &attr, command, environment);

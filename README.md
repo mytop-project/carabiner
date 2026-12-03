@@ -33,11 +33,12 @@ socket independently of the parent display.
 The build needs Meson, Ninja, a C compiler, pkg-config, and the Wayland server,
 Wayland protocols 1.39 or newer, wlroots 0.19, and xkbcommon development packages. It generates
 protocol server headers with `wayland-scanner`. When the wlroots package omits
-the layer-shell protocol header, point Meson at a matching wlroots source
-checkout for its XML.
+the layer-shell protocol header, Meson can read the XML from the installed
+`wlr-protocols` package or a matching wlroots checkout provided through
+`-Dwlroots_source_dir`.
 
 ```sh
-meson setup /tmp/mytop-compositor-build . -Dwlroots_source_dir=/path/to/wlroots
+meson setup /tmp/mytop-compositor-build .
 meson compile -C /tmp/mytop-compositor-build
 WLR_BACKENDS=wayland /tmp/mytop-compositor-build/mytop-compositor
 ```
@@ -46,9 +47,109 @@ The nested example starts from an existing Wayland session. Direct DRM
 operation needs a usable seat and graphics device. For a display-less run,
 wlroots accepts `WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1`.
 
+### X11 applications
+
+When wlroots is built with XWayland, `mytop-compositor --xwayland on`
+enables a lazy XWayland server for trusted local X11 applications. On
+Fedora the optional runtime package is `xorg-x11-server-Xwayland`.
+Mytop prints its new `DISPLAY` and passes it to its desktop shell and
+application launchers. The compositor does not forward a parent
+`DISPLAY` or pass its X11 display to the locker or capture client.
+
+The desktop manages floating X11 windows and their associated popups,
+and supports focus, close, minimize, maximize and fullscreen. A focused
+X11 window can request an interactive move or resize during its primary
+pointer press. X11 applications share the session's legacy X server. Use a separate
+display and socket namespace for isolated workloads. The preview does
+not provide X11 window capture.
+
 On a direct session, `--touch-output NAME` ties touch devices without an
 output association to a named display such as `eDP-1`. Their input waits
 until that display is connected and enabled.
+
+### Display arrangement
+
+To carry over a stock Plasma Wayland layout, run `kscreen-doctor --json`
+in stock Plasma and save the output to a file. On Fedora, the Lavender
+preview package supplies a command to preview both settings without writing
+to either session:
+
+```sh
+lavender-display-layout output-layout < plasma-displays.json
+lavender-display-layout primary-output < plasma-displays.json
+```
+
+From a source checkout, use `python3 tools/plasma-display-layout.py` in place
+of `lavender-display-layout`. Save the two results under the corresponding names in Mytop's configuration
+directory after checking the connector names. The converter preserves active
+display positions, scale, rotation, current mode and display priority. It also
+records connected disabled outputs. The converter rejects mirrored layouts.
+For a fresh preview, `lavender-display-layout install-new < plasma-displays.json`
+saves one Lavender layout file. Its priority sets the primary display. The
+installer keeps any existing Lavender layout or primary override, and does
+not write the stock Plasma configuration.
+
+
+Put one `CONNECTOR X Y` entry per monitor in
+`${XDG_CONFIG_HOME:-$HOME/.config}/mytop/output-layout`. Restart Mytop
+to apply changes. The coordinates place the monitor's top-left corner
+in logical pixels, after any output scaling. Negative coordinates and
+`#` comments are allowed. For example, four 1920×1080 logical monitors
+in a two-by-two arrangement might use:
+
+```text
+DP-1       0      0
+DP-2    1920      0
+DP-3       0   1080
+HDMI-A-1 1920  1080
+```
+
+Use your connector names and logical monitor sizes. Align adjacent edges
+for continuous pointer travel. Add optional settings after the coordinates,
+for example `DP-2 1920 0 scale=1.5 rotation=90`. Use `DP-2 disabled` to leave
+a specific connector off. Scale accepts values from
+1 to 4 and overrides the session scale on that monitor. Rotation accepts
+0, 90, 180 or 270 degrees counterclockwise. For 90 or 270 degrees, swap the
+logical width and height when planning the positions. If the backend
+rejects a configured scale or rotation, Mytop retries with the session
+scale and the backend's existing orientation.
+
+Set `mode=2560x1440@144000` to select an advertised 2560×1440 mode
+at 144 Hz. Give the refresh rate in millihertz, for example `59940` for
+59.94 Hz. Mytop prefers an exact match and accepts the nearest advertised
+rate within 100 mHz at the same resolution. If no matching mode is
+available or the backend rejects it, Mytop tries the preferred mode
+with the same scale and rotation.
+The compositor logs the applied `mode=` value, scale, transform and
+logical bounds when a display becomes active or the backend changes its
+geometry. If a requested mode fails, Mytop logs the advertised refresh
+rates for the requested resolution.
+
+The last valid entry for a connector wins. Invalid lines are ignored.
+Monitors keep their settings across disconnects and reconnects. Unknown
+connectors use wlroots automatic placement beside the configured displays.
+Without the file, all displays use the automatic arrangement.
+
+The arrangement controls where displays and their panels appear. Set the
+primary connector separately to choose which display Plasma treats as
+primary.
+
+### Primary display
+
+Put the connector name, such as `DP-2`, on the first line of
+`${XDG_CONFIG_HOME:-$HOME/.config}/mytop/primary-output`. Restart the
+Mytop session after editing the file. Spaces, tabs and a trailing `#` comment
+are allowed around the connector. For a one-session override, set
+`MYTOP_NATIVE_PRIMARY_OUTPUT` in the session environment.
+
+The compositor publishes the desktop output order through
+[KDE's output-order protocol](https://github.com/KDE/plasma-wayland-protocols/blob/cd65734cccdf2c60b2e446b0e6416400e697755d/src/protocols/kde-output-order-v1.xml).
+Plasma uses the first output as its primary display. If the configured
+connector is unavailable, the next enabled connector by saved `priority=NUM`
+takes precedence until the configured display returns. Connectors without a
+priority are ordered by name after those with a priority. The session log
+records the complete order published to Plasma after output changes. The compositor publishes
+display names and their order without changing saved Plasma panel settings.
 
 ## Session and integration boundaries
 
@@ -58,6 +159,14 @@ panel and launcher work end to end alongside a usable window and workspace
 workflow and session lock. The layer-shell path has not been verified with
 LXQt. The bundled Waybar configuration uses the compositor's private
 taskbar connection.
+
+Shells that provide their own panel can use `--private-desktop-session PATH`
+to receive the same taskbar and workspace protocols on the shell's own
+Wayland connection (`WAYLAND_SOCKET`). Mytop supervises the shell as the
+desktop session and revokes its connection when it exits. The desktop shell
+is the only panel client in this mode, so it cannot be combined with
+`--shell-panel` or `--panel`. Application clients using the public display
+socket have no access to these protocols.
 Droidtop's embedded desktop additionally
 needs the existing host bridge operations or negotiated replacements.
 
@@ -75,13 +184,14 @@ owns keyboard focus. Ordinary applications and the locker cannot bind
 these interfaces. The panel receives no capture or locker access and
 uses no Sway IPC modules.
 If Waybar exits, the compositor revokes the private connection and
-keeps the keyboard shortcuts and applications available. Super+Tab cycles
-through visible windows on the active workspace. Super+Shift+Tab cycles
-in reverse. Super+Up maximizes
+keeps the keyboard shortcuts and applications available. Alt+Tab or
+Super+Tab cycles through visible windows on the active workspace. Hold
+Shift as well to cycle in reverse. Alt+F4 or Super+Shift+Q closes the
+focused window. Super+Up maximizes
 the focused window or restores its previous size. Super+F toggles fullscreen.
-Super+Shift+Right and Super+Shift+Left move the focused floating or maximized
-window to the next or previous enabled display. Leave fullscreen before using
-these shortcuts.
+Super+Shift+Right and Super+Shift+Left move the focused window, including fullscreen games, to the next or previous enabled display in layout order. Displays are
+ordered left to right and top to bottom when aligned, with wraparound at either
+end.
 
 With a desktop session configured, **Super+Shift+E** opens its session menu
 if one is configured. Otherwise, use the desktop session's **Log Out** action
@@ -97,6 +207,12 @@ Windowcast owns capture transport and remote control. To allow a local
 one-window grant, start the compositor with `--capture-client` pointing to
 an absolute trusted launcher that opens the inherited `WAYLAND_SOCKET`.
 Focus a window and press **Super+Shift+S** to start or stop sharing.
+To share more than one window, repeat `--capture-client` with up to four
+distinct trusted launchers. Configure each launcher with its own listener
+address and state directory. In a multi-launcher session the shortcut
+toggles the focused window's share. From a focused panel, it stops all
+active shares. Press **Ctrl+Super+Shift+S** to stop all shares from anywhere
+in the unlocked session. Session lock and logout also revoke every share.
 A red border marks the window with an active capture grant and stays out of
 the video. The production Droidtop Agent logs separately when its listener
 is ready for trusted devices.
@@ -111,6 +227,75 @@ the window leaves all enabled displays, closes, the session locks, or the
 capture client disconnects. To share again, return to the window, focus it,
 and press **Super+Shift+S**.
 Unsupported frames close the grant before another capture is sent.
+
+### Portal output capture prerequisite
+
+A session supervisor can pass an absolute `--portal-capture-launcher PATH`
+and `--portal-capture-backend PATH` for a trusted ScreenCast backend. This
+requires a configured session locker. The compositor creates a socket
+pair and passes only the backend end as `WAYLAND_SOCKET`. Only that Wayland client can
+bind the output capture source and its image-copy manager. It can list
+outputs and allocate shared memory. It has no access to seats, clipboard,
+the locker, or Windowcast's one-window grant.
+
+Locking or disconnecting destroys the private connection and its capture
+resources, then terminates the backend process group, including a chooser
+that has not closed. After unlock, the compositor waits for the old
+backend to exit before giving a new backend a new socket. Old portal
+sessions cannot survive this handoff. An unexpected exit while unlocked
+does not trigger a restart loop.
+
+The inactive `packaging/portal-capture-draft/start-wlr-portal` launcher
+expects the supervisor to pass the capture descriptor as `WAYLAND_SOCKET`
+and the ordinary display name as `WAYLAND_DISPLAY`. The backend consumes
+the private descriptor while Slurp opens its chooser on the ordinary
+display. The launcher requires a backend with the draft
+`--require-chooser` mode against xdg-desktop-portal-wlr 0.9.0. It pins a
+configuration that times out or cancels without selecting an output.
+The strict backend rejects unreadable configuration and one-line choices
+that do not match a monitor. It ignores restore tokens, requires each new
+session to pass the chooser, and serves ScreenCast without Screenshot.
+The chooser also has a 60-second timeout, with a forced stop after two
+more seconds. After explicit approval and before opening a capture session,
+the strict backend requests a compositor indicator for the selected
+monitor. Its bright outline remains while at least one approved capture
+session for that monitor exists. The compositor refuses a capture if it
+cannot place the outline, and revokes the private portal connection if an
+active monitor disappears or can no longer display it. The outline is part
+of the composited monitor and will also appear in an OBS recording.
+
+Keep ScreenCast disabled until the outline on rotated and scaled outputs,
+chooser cancellation, PipeWire access, and lock and unlock have been
+verified with a request or stream in progress.
+
+GitHub Actions must produce the RPMs for this preview. The RPM spec includes
+the launcher in the optional `mytop-obs-capture-draft` package when the
+workflow passes `with_obs_capture_draft=1`. The Fedora Unstable workflow
+currently does not build that package or the matching strict portal backend.
+
+With those artifacts installed, run the launcher from an existing Wayland
+session with absolute paths to the compositor, strict portal backend, and
+native OBS.
+
+```sh
+/usr/share/mytop-obs-capture-draft/start-obs-preview \
+    /path/to/mytop-compositor /path/to/strict/xdg-desktop-portal-wlr /usr/bin/obs
+```
+
+The launcher opens one nested output and starts OBS against a temporary
+session bus, permission store, PipeWire server, and application profile.
+Its portal exports monitor selection only. To bring an app into the
+same nested display, append `-- /absolute/path/to/app` and any app arguments
+to the launch command. The app uses the temporary profile and private
+session bus. Closing OBS ends the preview. The optional app can exit while
+OBS keeps recording.
+Set `MYTOP_OBS_PREVIEW_AUDIO=1` on
+the launch command to let native OBS use the regular desktop's local
+PipeWire PulseAudio socket. This gives OBS access to desktop audio and
+microphones exposed by that server while screen capture continues
+through the private portal. Audio is disconnected by default. Runtime
+checks are still needed for sound sources, stream recovery after unlock,
+and the capture outline on rotated and scaled outputs.
 
 Any local client in this session can create a layer overlay and request
 exclusive keyboard focus. The seat clipboard is also session-wide. Use this
@@ -140,8 +325,8 @@ The locker is responsible for authenticating the user. For a managed native
 session, use `--locker PATH` instead of `--lock-fd FD`. Super+Escape hides
 the desktop, starts that fixed foreground executable and passes it one end
 of a new private connection. Only one locker can be active. If it exits
-without unlocking, Super+Escape starts a replacement while the desktop
-stays hidden. A locker that needs to daemonize is unsuitable because the
+without unlocking, the compositor tries one replacement while the desktop
+stays hidden. Super+Escape can retry again if needed, including when the locker is still running but has not presented a lock. A locker that needs to daemonize is unsuitable because the
 compositor revokes the connection when its managed child exits.
 
 The native session uses the distribution's foreground Swaylock, which
@@ -152,3 +337,23 @@ session socket. These paths have received static review only.
 
 See [tracker #919](https://github.com/mytop-project/tracker/issues/919) and the
 [wlroots API reference](https://wlroots.pages.freedesktop.org/wlroots/).
+
+
+`--direct-logind on` is an explicit direct-login mode. It requires a
+local active logind user session for the compositor process and opens
+only its DRM seat using libseat's logind backend. Nested, headless and
+alternate libseat backends use the regular launch path. With a locker
+configured, this mode requests a logind sleep delay and keeps the desktop
+hidden until a fresh unlock after wake. Logind can suspend when its delay
+expires even when no locked frame was confirmed. If the system bus is
+lost, Mytop discards the old delay and reconnects with backoff. An active
+sleep veil stays in place until the authenticated logind service reports
+that sleep preparation has ended. The session log reports when the delay
+is armed. If logind reports no usable delay or denies the request, Mytop
+logs that manual locking is required.
+
+On equipment that powers an existing output down on suspend, verify that
+the first frame after wake shows only the lock screen or a blank background.
+Unlock and confirm that layout, scale and running applications are restored.
+A newly attached display can wait until unlock. A wake-commit failure
+leaves that output off and reports the display name in the session log.

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -5,11 +6,13 @@
 #include <linux/input-event-codes.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -17,13 +20,23 @@
 #include <wayland-server-protocol.h>
 #include <wlr/backend.h>
 #include <wlr/backend/wayland.h>
+#include <wlr/config.h>
+#if WLR_HAS_XWAYLAND
+#include <wlr/xwayland/server.h>
+#include <wlr/xwayland/shell.h>
+#include <wlr/xwayland/xwayland.h>
+#endif
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
+#include <wlr/types/wlr_relative_pointer_v1.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_ext_image_capture_source_v1.h>
+#include <wlr/types/wlr_ext_image_copy_capture_v1.h>
 #include <wlr/types/wlr_idle_inhibit_v1.h>
 #include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_keyboard.h>
@@ -50,10 +63,18 @@
 #include <wlr/util/box.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/log.h>
+#include <wlr/util/region.h>
 #include <xkbcommon/xkbcommon.h>
 
+#include "output_config.h"
+#include "output_order.h"
 #include "session_process.h"
+#include "mytop-portal-capture-indicator-v1-server-protocol.h"
 #include "window_capture.h"
+#include "mytop-shell-lock-v1-server-protocol.h"
+#include "direct_logind.h"
+#include "sleep_logind.h"
+#include "sleep_veil.h"
 #include "workspace_server.h"
 
 struct window;
@@ -73,7 +94,10 @@ enum shortcut_key {
     SWITCH_KEY = 1 << 4, CLOSE_KEY = 1 << 5,
     MINIMIZE_KEY = 1 << 6, PANEL_KEY = 1 << 7, MAXIMIZE_KEY = 1 << 8,
     FULLSCREEN_KEY = 1 << 9, WORKSPACE_KEY = 1 << 10, CAPTURE_KEY = 1 << 15,
-    NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17,
+    NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17, ALT_CLOSE_KEY = 1 << 18,
+    RUNNER_KEY = 1 << 19, PLASMA_LOCK_KEY = 1 << 20,
+    VOLUME_UP_KEY = 1 << 21, VOLUME_DOWN_KEY = 1 << 22, MUTE_KEY = 1 << 23, MIC_MUTE_KEY = 1 << 24,
+    RUNNER_F2_KEY = 1 << 25,
 };
 
 #define WORKSPACE_COUNT 5
@@ -84,11 +108,19 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     }
     switch (keycode) {
     case KEY_ESC: return LOCK_KEY;
+    case KEY_L: return PLASMA_LOCK_KEY;
     case KEY_ENTER: return TERMINAL_KEY;
     case KEY_D: return LAUNCHER_KEY;
+    case KEY_SPACE: return RUNNER_KEY;
+    case KEY_F2: return RUNNER_F2_KEY;
+    case KEY_VOLUMEUP: return VOLUME_UP_KEY;
+    case KEY_VOLUMEDOWN: return VOLUME_DOWN_KEY;
+    case KEY_MUTE: return MUTE_KEY;
+    case KEY_MICMUTE: return MIC_MUTE_KEY;
     case KEY_E: return EXIT_KEY;
     case KEY_TAB: return SWITCH_KEY;
     case KEY_Q: return CLOSE_KEY;
+    case KEY_F4: return ALT_CLOSE_KEY;
     case KEY_M: return MINIMIZE_KEY;
     case KEY_S: return CAPTURE_KEY;
     case KEY_P: return PANEL_KEY;
@@ -99,6 +131,38 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     default: return 0;
     }
 }
+
+struct server;
+struct window;
+
+enum { MAX_WINDOW_SHARES = 4, MAX_COMPARTMENT_VIEWS = 4 };
+
+struct compartment_view {
+    struct server *server;
+    int fd;
+    pid_t pid;
+    char id[65];
+    char uuid[37];
+    char execution[65];
+    bool serial;
+    struct sockaddr_un requester;
+    socklen_t requester_size;
+    struct wl_event_source *startup_timer;
+    struct wl_client *client;
+    struct window *window;
+    struct wl_listener destroy;
+};
+
+struct window_share {
+    struct server *server;
+    const char *command;
+    struct window_capture *capture;
+    struct window *window;
+    struct wlr_scene_tree *indicator;
+    struct wlr_scene_rect *edges[4];
+    pid_t pid;
+    struct wl_event_source *stop_timer;
+};
 
 struct server {
     float output_scale;
@@ -111,6 +175,11 @@ struct server {
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_scene_tree *layers[SCENE_LAYER_COUNT];
     struct wlr_cursor *cursor;
+    struct wlr_relative_pointer_manager_v1 *relative_pointer;
+    struct wlr_pointer_constraints_v1 *pointer_constraints;
+    struct wlr_pointer_constraint_v1 *pointer_constraint;
+    struct wl_listener new_pointer_constraint, pointer_constraint_destroy, pointer_constraint_surface_commit;
+    struct wl_listener constraint_pointer_focus, constraint_keyboard_focus;
     struct wlr_xcursor_manager *cursor_theme;
     struct wlr_idle_notifier_v1 *idle_notifier;
     struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
@@ -132,36 +201,75 @@ struct server {
     int resize_width, resize_height;
     unsigned workspace;
     struct wl_list outputs;
+    struct output_order *output_order;
+    struct output_config *output_config;
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
     struct wl_list children;
-    const char *display_socket, *locker, *terminal, *launcher;
+    const char *display_socket, *locker, *terminal, *launcher, *runner, *wpctl;
+    bool launcher_takes_output;
+    const char *x11_display;
+#if WLR_HAS_XWAYLAND
+    bool enable_xwayland, require_xwayland;
+    struct wlr_xwayland *xwayland;
+    struct wl_listener new_xwayland_surface;
+    struct window *xwayland_press_window;
+    uint32_t xwayland_press_serial;
+#endif
     const char *panel, *panel_config, *panel_style;
     bool panel_requires_config;
     bool panel_recovery_attempted, panel_recovery_pending;
     struct timespec panel_started;
     const char *desktop_session, *session_menu;
-    const char *notifications, *activation_environment, *open_home;
-    const char *capture_command;
-    struct window_capture *capture;
-    struct window *capture_window;
-    struct wlr_scene_tree *capture_indicator;
-    struct wlr_scene_rect *capture_edges[4];
-    pid_t locker_pid, panel_pid, notifications_pid;
-    pid_t capture_pid;
-    struct wl_event_source *capture_stop_timer;
+    bool private_desktop_session;
+    bool exit_shortcut, plasma_lock_shortcut, super_launcher_shortcut;
+    bool confirm_session_exit, session_exit_cancelled;
+    struct device *super_tap_device;
+    uint32_t super_tap_key;
+    const char *notifications, *polkit_agent, *activation_environment, *open_home;
+    struct window_share shares[MAX_WINDOW_SHARES];
+    size_t share_count;
+    struct compartment_view compartment_views[MAX_COMPARTMENT_VIEWS];
+    size_t compartment_view_count;
+    const char *compartment_viewer;
+    char compartment_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    int compartment_socket;
+    struct wl_event_source *compartment_requests;
+    const char *portal_launcher, *portal_backend;
+    struct wlr_ext_output_image_capture_source_manager_v1 *portal_output_source;
+    struct wlr_ext_image_copy_capture_manager_v1 *portal_copy;
+    struct wl_global *portal_indicator_manager;
+    struct wlr_xdg_output_manager_v1 *output_manager;
+    struct wl_client *portal_client;
+    struct wl_listener portal_client_destroy;
+    pid_t portal_pid;
+    bool portal_restart_pending;
+    pid_t locker_pid, panel_pid, notifications_pid, polkit_agent_pid;
+    pid_t audio_pid;
+    struct wl_event_source *audio_timer, *volume_repeat_timer;
+    struct device *volume_repeat_device;
+    uint32_t volume_repeat_key;
+    unsigned audio_queue[16];
+    size_t audio_pending;
     pid_t desktop_session_pid, session_menu_pid;
     pid_t activation_pid;
+    bool activation_ready;
     struct wl_event_source *activation_timer;
     int desktop_session_status;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
     struct wl_client *lock_client;
     struct wl_client *panel_client;
+    struct wl_global *shell_lock_global;
+    struct wl_list shell_lock_resources;
     struct workspace_server *workspaces;
     struct wlr_foreign_toplevel_manager_v1 *taskbar;
     struct wlr_session_lock_v1 *lock;
     bool locked, lock_acknowledged, untracked_output;
+    size_t unmanaged_enabled_outputs;
+    bool locker_recovery_attempted;
+    bool sleep_veil, resume_locker_pending;
+    bool require_direct_logind;
     struct wl_listener new_output, new_input, new_toplevel, new_popup;
     struct wl_listener new_decoration;
     struct wlr_xdg_activation_v1 *activation;
@@ -181,7 +289,11 @@ struct output {
     struct server *server;
     struct wlr_output *handle;
     struct wlr_box usable;
+    struct wlr_scene_tree *portal_indicator;
+    struct wlr_scene_rect *portal_edges[4];
+    size_t portal_capture_count;
     struct wl_list link;
+    struct output_order_entry order_entry;
     uint32_t lock_frame_seq;
     bool lock_frame_pending, lock_frame_presented, deferred_enable;
     struct wl_listener frame, present, request_state, destroy;
@@ -210,11 +322,43 @@ struct child_process {
     struct wl_list link;
     pid_t pid;
     const char *open_home_command;
+    bool audio_shortcut;
+    struct window_share *share;
+    struct compartment_view *compartment_view;
+};
+
+struct window_size_limits {
+    int32_t min_width, min_height, max_width, max_height;
+};
+
+struct window_identity {
+    const char *title, *app_id;
+};
+
+struct window_ops {
+    struct wlr_box (*get_geometry)(const struct window *window);
+    struct window_size_limits (*get_limits)(const struct window *window);
+    void (*request_size)(struct window *window, int width, int height);
+    void (*request_resize_box)(struct window *window, const struct wlr_box *box);
+    void (*set_position)(struct window *window, int x, int y);
+    bool (*is_activated)(const struct window *window);
+    void (*set_activated)(struct window *window, bool activated);
+    struct window_identity (*get_identity)(const struct window *window);
+    void (*request_close)(struct window *window);
+    void (*set_suspended)(struct window *window, bool suspended);
+    void (*set_minimized)(struct window *window, bool minimized);
+    void (*set_maximized)(struct window *window, bool maximized);
+    void (*set_fullscreen)(struct window *window, bool fullscreen);
+    void (*schedule_configure)(struct window *window);
+    struct wlr_output *(*fullscreen_output)(const struct window *window);
 };
 
 struct window {
     struct server *server;
+    struct compartment_view *compartment_view;
+    struct wlr_surface *surface;
     struct wlr_xdg_toplevel *handle;
+    const struct window_ops *ops;
     struct wlr_scene_tree *tree;
     struct focus_target target;
     struct wl_list mapped_link;
@@ -225,12 +369,19 @@ struct window {
     uint32_t resize_anchor_edges, resize_final_serial;
     bool resize_ending;
     bool maximized, fullscreen, minimized;
+    bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
     struct wl_listener request_resize;
     struct wl_listener request_minimize;
     struct wl_listener title_changed, app_id_changed;
     struct wl_listener task_activate, task_minimize, task_maximize, task_close, task_destroy;
+#if WLR_HAS_XWAYLAND
+    struct wlr_xwayland_surface *xsurface;
+    struct window *xwayland_popup_parent;
+    bool xwayland_activated;
+    struct wl_listener associate, dissociate, request_configure, set_geometry, set_override_redirect, tree_destroy;
+#endif
 };
 
 struct layer {
@@ -300,25 +451,77 @@ static bool update_idle_inhibition(struct server *server);
 static void recover_floating_windows(struct server *server);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
-static void stop_capture(struct server *server);
+static void stop_capture(struct window_share *share);
 
-static bool window_intersects_output(const struct window *window, const struct output *output) {
-    if (!output->handle->enabled) return false;
+static struct window_share *share_for_window(struct server *server, const struct window *window) {
+    for (size_t i = 0; window && i < server->share_count; i++) {
+        if (server->shares[i].window == window) {
+            return &server->shares[i];
+        }
+    }
+    return NULL;
+}
+
+static bool any_active_share(const struct server *server) {
+    for (size_t i = 0; i < server->share_count; i++) {
+        if (server->shares[i].window) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void stop_all_shares(struct server *server) {
+    for (size_t i = 0; i < server->share_count; i++) {
+        stop_capture(&server->shares[i]);
+    }
+}
+static void stop_portal(struct server *server);
+
+static void reset_portal_for_output_change(struct server *server) {
+    // A replacement backend starts without any of the previous output grants.
+    server->portal_restart_pending = !server->locked && server->portal_pid != 0;
+    stop_portal(server);
+}
+static void update_portal_indicators(struct server *server);
+
+static struct wlr_box window_layout_box(const struct window *window) {
+    struct wlr_box box = window->ops->get_geometry(window);
+    box.x = window->tree->node.x;
+    box.y = window->tree->node.y;
+    return box;
+}
+
+static int64_t box_output_overlap(const struct wlr_box geometry, const struct output *output) {
+    if (!output->handle->enabled || !wlr_output_layout_get(output->server->layout, output->handle)) return 0;
     struct wlr_box bounds;
-    wlr_output_layout_get_box(window->server->layout, output->handle, &bounds);
-    const struct wlr_box geometry = window->handle->base->geometry;
-    const int64_t x = window->tree->node.x;
-    const int64_t y = window->tree->node.y;
-    return bounds.width > 0 && bounds.height > 0 && geometry.width > 0 && geometry.height > 0
-        && x < (int64_t)bounds.x + bounds.width && x + geometry.width > bounds.x
-        && y < (int64_t)bounds.y + bounds.height && y + geometry.height > bounds.y;
+    wlr_output_layout_get_box(output->server->layout, output->handle, &bounds);
+    const int64_t left = geometry.x > bounds.x ? geometry.x : bounds.x;
+    const int64_t top = geometry.y > bounds.y ? geometry.y : bounds.y;
+    const int64_t geometry_right = (int64_t)geometry.x + geometry.width;
+    const int64_t geometry_bottom = (int64_t)geometry.y + geometry.height;
+    const int64_t bounds_right = (int64_t)bounds.x + bounds.width;
+    const int64_t bounds_bottom = (int64_t)bounds.y + bounds.height;
+    const int64_t right = geometry_right < bounds_right ? geometry_right : bounds_right;
+    const int64_t bottom = geometry_bottom < bounds_bottom ? geometry_bottom : bounds_bottom;
+    return right > left && bottom > top ? (right - left) * (bottom - top) : 0;
+}
+
+static bool box_intersects_output(const struct wlr_box geometry, const struct output *output) {
+    return box_output_overlap(geometry, output) > 0;
+}
+
+static struct wlr_box window_display_geometry(const struct window *window) {
+    const struct wlr_box configured = window->configured_area;
+    return (window->fullscreen || window->maximized) && configured.width > 0 && configured.height > 0
+        ? configured : window_layout_box(window);
 }
 
 static bool capture_window_on_output(const struct window *window) {
     struct server *server = window->server;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
-        if (window_intersects_output(window, output)) {
+        if (box_intersects_output(window_layout_box(window), output)) {
             return true;
         }
     }
@@ -326,8 +529,11 @@ static bool capture_window_on_output(const struct window *window) {
 }
 
 static void check_capture_output(struct server *server) {
-    if (server->capture_window && !capture_window_on_output(server->capture_window)) {
-        stop_capture(server);
+    for (size_t i = 0; i < server->share_count; i++) {
+        struct window_share *share = &server->shares[i];
+        if (share->window && !capture_window_on_output(share->window)) {
+            stop_capture(share);
+        }
     }
 }
 static void maximize_window(struct window *window, bool maximize);
@@ -336,6 +542,13 @@ static void position_window(struct window *window, int x, int y);
 static struct wlr_surface *popup_root_surface(struct wlr_surface *surface) {
     while (surface) {
         surface = wlr_surface_get_root_surface(surface);
+#if WLR_HAS_XWAYLAND
+        struct wlr_xwayland_surface *xsurface = wlr_xwayland_surface_try_from_wlr_surface(surface);
+        struct window *xwindow = xsurface ? xsurface->data : NULL;
+        if (xwindow && xwindow->xwayland_popup_parent) {
+            return xwindow->xwayland_popup_parent->surface;
+        }
+#endif
         struct wlr_xdg_surface *xdg = wlr_xdg_surface_try_from_wlr_surface(surface);
         if (!xdg || xdg->role != WLR_XDG_SURFACE_ROLE_POPUP || !xdg->popup) {
             return surface;
@@ -343,6 +556,49 @@ static struct wlr_surface *popup_root_surface(struct wlr_surface *surface) {
         surface = xdg->popup->parent;
     }
     return NULL;
+}
+
+static int layer_reservation(int extent, int32_t zone, int32_t margin) {
+    const int64_t requested = (int64_t)zone + margin;
+    if (requested <= 0 || extent <= 0) return 0;
+    return requested >= extent ? extent : (int)requested;
+}
+
+static void configure_layer(struct layer *layer, const struct wlr_box *full,
+        struct wlr_box *usable) {
+    const struct wlr_layer_surface_v1_state *state = &layer->handle->current;
+    if (!state->exclusive_edge || state->exclusive_zone <= 0 || !layer->handle->surface->mapped) {
+        wlr_scene_layer_surface_v1_configure(layer->scene, full, usable);
+        return;
+    }
+
+    // wlroots 0.19 sizes and places the surface correctly, but the scene helper
+    // reserves space using only the old anchor rules. Apply the v5 edge once.
+    struct wlr_box positioning = *usable;
+    wlr_scene_layer_surface_v1_configure(layer->scene, full, &positioning);
+    const enum wlr_edges edge = wlr_layer_surface_v1_get_exclusive_edge(layer->handle);
+    switch (edge) {
+    case WLR_EDGE_TOP: {
+        int height = layer_reservation(usable->height, state->exclusive_zone, state->margin.top);
+        usable->y += height;
+        usable->height -= height;
+        break;
+    }
+    case WLR_EDGE_BOTTOM:
+        usable->height -= layer_reservation(usable->height, state->exclusive_zone, state->margin.bottom);
+        break;
+    case WLR_EDGE_LEFT: {
+        int width = layer_reservation(usable->width, state->exclusive_zone, state->margin.left);
+        usable->x += width;
+        usable->width -= width;
+        break;
+    }
+    case WLR_EDGE_RIGHT:
+        usable->width -= layer_reservation(usable->width, state->exclusive_zone, state->margin.right);
+        break;
+    default:
+        break;
+    }
 }
 
 static void arrange_layers(struct server *server) {
@@ -374,8 +630,7 @@ static void arrange_layers(struct server *server) {
                         // Unmapped layers still need an initial configure, but
                         // their exclusive zones only take effect when visible.
                         struct wlr_box usable = output->usable;
-                        wlr_scene_layer_surface_v1_configure(layer->scene, &full,
-                            mapped ? &output->usable : &usable);
+                        configure_layer(layer, &full, mapped ? &output->usable : &usable);
                     }
                 }
             }
@@ -420,7 +675,17 @@ static void cancel_window_touches(struct window *window);
 static void release_layer_focus(struct layer *layer);
 static void finish_window_grab(struct server *server);
 
+static void clear_pointer_constraint(struct server *server) {
+    struct wlr_pointer_constraint_v1 *constraint = server->pointer_constraint;
+    if (!constraint) return;
+    server->pointer_constraint = NULL;
+    wl_list_remove(&server->pointer_constraint_destroy.link);
+    wl_list_remove(&server->pointer_constraint_surface_commit.link);
+    wlr_pointer_constraint_v1_send_deactivated(constraint);
+}
+
 static void cancel_layout_gestures(struct server *server) {
+    clear_pointer_constraint(server);
     cancel_touches(server);
     finish_window_grab(server);
     // A resize configure can still be in flight after the grab has ended.
@@ -437,21 +702,33 @@ static void layout_changed(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, layout_change);
     cancel_layout_gestures(server);
     check_capture_output(server);
+    update_portal_indicators(server);
     arrange_layers(server);
     recover_floating_windows(server);
     sync_taskbar_windows(server);
     arrange_lock_surfaces(server);
 }
 
-static void acknowledge_lock(struct server *server) {
-    if (!server->lock || server->lock_acknowledged || server->untracked_output) {
-        return;
+static bool lock_frames_presented(struct server *server) {
+    if (!server->locked || server->untracked_output || server->unmanaged_enabled_outputs) {
+        return false;
     }
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
         if (output->handle->enabled && !output->lock_frame_presented) {
-            return;
+            return false;
         }
+    }
+    return true;
+}
+
+bool sleep_veil_ready(struct server *server) {
+    return server->sleep_veil && lock_frames_presented(server);
+}
+
+static void acknowledge_lock(struct server *server) {
+    if (!server->lock || server->lock_acknowledged || !lock_frames_presented(server)) {
+        return;
     }
     server->lock_acknowledged = true;
     wlr_session_lock_v1_send_locked(server->lock);
@@ -497,23 +774,59 @@ static void output_present(struct wl_listener *listener, void *data) {
     }
 }
 
+static void log_output_configuration(struct server *server, struct wlr_output *output) {
+    struct wlr_box bounds;
+    wlr_output_layout_get_box(server->layout, output, &bounds);
+    wlr_log(WLR_INFO, "Display %s: mode=%dx%d@%d, scale=%.2f, transform=%d, logical=%dx%d at %d,%d",
+        output->name, output->width, output->height, output->refresh, output->scale,
+        (int)output->transform, bounds.width, bounds.height, bounds.x, bounds.y);
+}
+
 static void output_request_state(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, request_state);
     const struct wlr_output_event_request_state *event = data;
-    if (output->server->locked && (output->deferred_enable
-            || ((event->state->committed & WLR_OUTPUT_STATE_ENABLED)
-                && event->state->enabled != output->handle->enabled))) {
-        output->deferred_enable |= event->state->enabled;
+    const bool changes_enabled = (event->state->committed & WLR_OUTPUT_STATE_ENABLED) != 0;
+    if (output->server->locked &&
+            (event->state->committed & (WLR_OUTPUT_STATE_BUFFER | WLR_OUTPUT_STATE_LAYERS))) {
+        wlr_log(WLR_ERROR, "Refusing a backend buffer or layer update for locked output %s", output->handle->name);
         return;
     }
-    if (!wlr_output_commit_state(output->handle, event->state)) {
+    if (output->server->locked && output->deferred_enable) {
+        // A newly attached output stays off until unlock unless the backend
+        // explicitly cancels its deferred enable.
+        if (!changes_enabled || event->state->enabled) {
+            return;
+        }
+        output->deferred_enable = false;
+    }
+    const bool waking_locked_output = output->server->locked && changes_enabled &&
+        event->state->enabled && !output->handle->enabled;
+    bool committed;
+    if (waking_locked_output) {
+        // The desktop layers are hidden. Submit a fresh buffer with the enable
+        // so waking the connector cannot scan out a pre-lock desktop buffer.
+        struct wlr_scene_output *view = wlr_scene_get_scene_output(output->server->scene, output->handle);
+        if (view) wlr_damage_ring_add_whole(&view->damage_ring);
+        struct wlr_output_state state;
+        wlr_output_state_init(&state);
+        committed = view && wlr_output_state_copy(&state, event->state) &&
+            wlr_scene_output_build_state(view, &state, NULL) &&
+            (state.committed & WLR_OUTPUT_STATE_BUFFER) && state.buffer &&
+            wlr_output_commit_state(output->handle, &state);
+        wlr_output_state_finish(&state);
+    } else {
+        committed = wlr_output_commit_state(output->handle, event->state);
+    }
+    if (!committed) {
         wlr_log(WLR_ERROR, "Could not apply requested state for %s", output->handle->name);
         return;
     }
-    if (!output->server->locked && (event->state->committed & WLR_OUTPUT_STATE_ENABLED)) {
+    if (!output->server->locked && changes_enabled) {
         // A fresh backend decision supersedes an enable that failed at unlock.
         output->deferred_enable = false;
     }
+    output_order_update(output->server->output_order, &output->order_entry,
+        output->handle->name, output->handle->global != NULL, output->handle->enabled);
     const uint32_t geometry_fields = WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_SCALE
         | WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_ENABLED;
     bool geometry_changed = (event->state->committed & geometry_fields) != 0;
@@ -523,6 +836,10 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     }
     check_capture_output(output->server);
     if (geometry_changed) {
+        if (output->handle->enabled) {
+            log_output_configuration(output->server, output->handle);
+        }
+        update_portal_indicators(output->server);
         // The absolute touch mapping can change without a layout move.
         cancel_layout_gestures(output->server);
         arrange_layers(output->server);
@@ -533,6 +850,10 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         }
     }
     arrange_lock_surfaces(output->server);
+    if (waking_locked_output) {
+        struct wlr_scene_output *view = wlr_scene_get_scene_output(output->server->scene, output->handle);
+        if (view) wlr_damage_ring_add_whole(&view->damage_ring);
+    }
     if (output->handle->enabled && output->server->locked && !output->lock_frame_presented) {
         wlr_output_schedule_frame(output->handle);
     }
@@ -543,7 +864,12 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
+    if (output->portal_capture_count) {
+        reset_portal_for_output_change(output->server);
+    }
     cancel_layout_gestures(output->server);
+    output_order_update(output->server->output_order, &output->order_entry,
+        output->handle->name, false, false);
     wl_list_remove(&output->link);
     // Evaluate the grant before desktop recovery moves its window to another display.
     check_capture_output(output->server);
@@ -565,30 +891,152 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     free(output);
 }
 
+static bool commit_output_configuration(struct wlr_output *output, bool enabled, float default_scale,
+        const struct output_settings *settings, struct wlr_output_mode *mode) {
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, enabled);
+    if (enabled) {
+        wlr_output_state_set_scale(&state, settings && settings->scale ? settings->scale : default_scale);
+        if (settings && settings->has_transform) {
+            wlr_output_state_set_transform(&state, settings->transform);
+        } else if (!settings && output->transform != WL_OUTPUT_TRANSFORM_NORMAL) {
+            // A fallback may re-enable an output with its previous rotation.
+            wlr_output_state_set_transform(&state, WL_OUTPUT_TRANSFORM_NORMAL);
+        }
+        if (mode) {
+            wlr_output_state_set_mode(&state, mode);
+        }
+    }
+    bool committed = wlr_output_commit_state(output, &state);
+    wlr_output_state_finish(&state);
+    return committed;
+}
+
+static bool configure_output(struct wlr_output *output, bool enabled, float default_scale,
+        const struct output_settings *settings) {
+    struct wlr_output_mode *preferred = enabled ? wlr_output_preferred_mode(output) : NULL;
+    struct wlr_output_mode *closest = NULL;
+    if (enabled && settings && settings->mode_width) {
+        struct wlr_output_mode *mode;
+        // Keep the requested resolution when its exact refresh is unavailable.
+        long long closest_delta = LLONG_MAX;
+        wl_list_for_each(mode, &output->modes, link) {
+            if (mode->width != settings->mode_width || mode->height != settings->mode_height) {
+                continue;
+            }
+            long long delta = llabs((long long)mode->refresh - settings->mode_refresh);
+            if (delta < closest_delta) {
+                closest = mode;
+                closest_delta = delta;
+            }
+        }
+        if (closest && commit_output_configuration(output, true, default_scale, settings, closest)) {
+            if (closest_delta) {
+                wlr_log(WLR_INFO, "Using %dx%d@%d mHz on %s (requested %d mHz)",
+                    closest->width, closest->height, closest->refresh, output->name, settings->mode_refresh);
+            }
+            return true;
+        }
+        wlr_log(WLR_ERROR, "Could not apply the configured mode %dx%d@%d mHz on %s",
+            settings->mode_width, settings->mode_height, settings->mode_refresh, output->name);
+        wl_list_for_each(mode, &output->modes, link) {
+            if (mode->width == settings->mode_width && mode->height == settings->mode_height) {
+                wlr_log(WLR_INFO, "%s advertises mode=%dx%d@%d",
+                    output->name, mode->width, mode->height, mode->refresh);
+            }
+        }
+    }
+    if (enabled && settings && (settings->scale || settings->has_transform)) {
+        if ((!closest || preferred != closest)
+                && commit_output_configuration(output, true, default_scale, settings, preferred)) {
+            return true;
+        }
+        wlr_log(WLR_ERROR, "Could not apply the configured scale and rotation to %s, trying defaults", output->name);
+        if (closest && closest != preferred
+                && commit_output_configuration(output, true, default_scale, NULL, closest)) {
+            wlr_log(WLR_INFO, "Keeping %dx%d@%d mHz on %s with default scale and rotation",
+                closest->width, closest->height, closest->refresh, output->name);
+            return true;
+        }
+    }
+    return commit_output_configuration(output, enabled, default_scale, NULL, preferred);
+}
+
+struct unmanaged_output {
+    struct server *server;
+    struct wlr_output *handle;
+    bool enabled;
+    struct wl_listener commit, destroy;
+};
+
+static void unmanaged_output_committed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct unmanaged_output *output = wl_container_of(listener, output, commit);
+    if (output->enabled == output->handle->enabled) {
+        return;
+    }
+    output->enabled = output->handle->enabled;
+    if (output->enabled) {
+        ++output->server->unmanaged_enabled_outputs;
+    } else {
+        --output->server->unmanaged_enabled_outputs;
+        acknowledge_lock(output->server);
+    }
+}
+
+static void unmanaged_output_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct unmanaged_output *output = wl_container_of(listener, output, destroy);
+    struct server *server = output->server;
+    wl_list_remove(&output->commit.link);
+    wl_list_remove(&output->destroy.link);
+    if (output->enabled) {
+        --server->unmanaged_enabled_outputs;
+        acknowledge_lock(server);
+    }
+    free(output);
+}
+
+static void remember_unmanaged_output(struct server *server, struct wlr_output *handle) {
+    struct unmanaged_output *output = calloc(1, sizeof(*output));
+    if (!output) {
+        // Remain fail-closed when we cannot track the lifetime of this output.
+        server->untracked_output = true;
+        return;
+    }
+    output->server = server;
+    output->handle = handle;
+    output->enabled = handle->enabled;
+    if (output->enabled) {
+        ++server->unmanaged_enabled_outputs;
+    }
+    listen_wayland(&handle->events.commit, &output->commit, unmanaged_output_committed);
+    listen_wayland(&handle->events.destroy, &output->destroy, unmanaged_output_destroyed);
+}
+
 static void new_output(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_output);
     struct wlr_output *handle = data;
+    const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
+    if (settings && settings->disabled) {
+        if (handle->enabled && !configure_output(handle, false, server->output_scale, NULL)) {
+            remember_unmanaged_output(server, handle);
+            wlr_log(WLR_ERROR, "Could not disable %s as configured", handle->name);
+        } else {
+            wlr_log(WLR_INFO, "Leaving %s disabled as configured", handle->name);
+        }
+        return;
+    }
     struct output *output = calloc(1, sizeof(*output));
     if (!output || !wlr_output_init_render(handle, server->allocator, server->renderer)) {
-        server->untracked_output |= handle->enabled;
+        remember_unmanaged_output(server, handle);
         free(output);
         wlr_log(WLR_ERROR, "Could not initialize %s", handle->name);
         return;
     }
-    struct wlr_output_state state;
-    wlr_output_state_init(&state);
-    wlr_output_state_set_enabled(&state, !server->locked);
-    if (!server->locked) {
-        wlr_output_state_set_scale(&state, server->output_scale);
-    }
-    struct wlr_output_mode *mode = wlr_output_preferred_mode(handle);
-    if (mode && !server->locked) {
-        wlr_output_state_set_mode(&state, mode);
-    }
-    bool committed = wlr_output_commit_state(handle, &state);
-    wlr_output_state_finish(&state);
-    if (!committed) {
-        server->untracked_output |= handle->enabled;
+    if (!configure_output(handle, !server->locked, server->output_scale, settings)) {
+        remember_unmanaged_output(server, handle);
         free(output);
         wlr_log(WLR_ERROR, "Could not enable %s", handle->name);
         return;
@@ -598,8 +1046,14 @@ static void new_output(struct wl_listener *listener, void *data) {
         // Observe output destruction before the layout removes its Wayland resources.
         workspace_server_add_output(server->workspaces, handle);
     }
-    struct wlr_output_layout_output *layout_output = view
-        ? wlr_output_layout_add_auto(server->layout, handle) : NULL;
+    struct wlr_output_layout_output *layout_output = NULL;
+    if (view) {
+        if (settings) {
+            layout_output = wlr_output_layout_add(server->layout, handle, settings->x, settings->y);
+        } else {
+            layout_output = wlr_output_layout_add_auto(server->layout, handle);
+        }
+    }
     if (!layout_output) {
         if (view) {
             wlr_scene_output_destroy(view);
@@ -607,12 +1061,9 @@ static void new_output(struct wl_listener *listener, void *data) {
         // An output that was already disabled during lock cannot show desktop
         // content. Only attempt another commit if startup actually enabled it.
         if (handle->enabled) {
-            wlr_output_state_init(&state);
-            wlr_output_state_set_enabled(&state, false);
-            wlr_output_commit_state(handle, &state);
-            wlr_output_state_finish(&state);
+            configure_output(handle, false, server->output_scale, NULL);
         }
-        server->untracked_output |= handle->enabled;
+        remember_unmanaged_output(server, handle);
         free(output);
         wlr_log(WLR_ERROR, "Could not attach %s to the scene", handle->name);
         return;
@@ -621,17 +1072,22 @@ static void new_output(struct wl_listener *listener, void *data) {
     output->server = server;
     output->handle = handle;
     output->deferred_enable = server->locked;
+    output->order_entry.priority = settings ? settings->priority : 0;
     wl_list_insert(server->outputs.prev, &output->link);
     listen_wayland(&handle->events.frame, &output->frame, output_frame);
     listen_wayland(&handle->events.present, &output->present, output_present);
     listen_wayland(&handle->events.request_state, &output->request_state, output_request_state);
     listen_wayland(&handle->events.destroy, &output->destroy, output_destroy);
+    output_order_update(server->output_order, &output->order_entry,
+        handle->name, handle->global != NULL, handle->enabled);
     arrange_layers(server);
     recover_floating_windows(server);
     arrange_lock_surfaces(server);
     sync_taskbar_windows(server);
     if (server->locked) {
         wlr_output_schedule_frame(handle);
+    } else if (handle->enabled) {
+        log_output_configuration(server, handle);
     }
 }
 
@@ -704,7 +1160,7 @@ static void raise_fullscreen(struct server *server, struct window *window) {
 }
 
 static void set_window_activated(struct window *window, bool activated) {
-    wlr_xdg_toplevel_set_activated(window->handle, activated);
+    window->ops->set_activated(window, activated);
     if (window->task) {
         wlr_foreign_toplevel_handle_v1_set_activated(window->task, activated);
     }
@@ -728,7 +1184,7 @@ static void focus_window(struct server *server, struct window *window) {
             wlr_seat_keyboard_end_grab(server->seat);
         }
         server->focused_layer = NULL;
-        keyboard_enter(server, window->handle->base->surface);
+        keyboard_enter(server, window->surface);
     }
 }
 
@@ -760,36 +1216,64 @@ static struct window *keyboard_focused_window(struct server *server) {
     struct wlr_surface *root = wlr_surface_get_root_surface(focus);
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        if (window_visible(window) && window->handle->base->surface == root) return window;
+        if (window_visible(window) && window->surface == root) return window;
     }
     return NULL;
+}
+
+static struct wlr_output *launcher_output(struct server *server) {
+    if (server->focused_layer) {
+        struct wlr_output *layer_output = server->focused_layer->handle->output;
+        if (layer_output && layer_output->enabled) return layer_output;
+    }
+    struct wlr_output *pointer_output = wlr_output_layout_output_at(
+        server->layout, server->cursor->x, server->cursor->y);
+    struct window *focused = keyboard_focused_window(server);
+    if (!focused) return pointer_output;
+
+    const struct wlr_box geometry = window_display_geometry(focused);
+    struct wlr_output *best = pointer_output;
+    int64_t best_area = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        const int64_t area = box_output_overlap(geometry, output);
+        if (area > best_area || (area > 0 && area == best_area && output->handle == pointer_output)) {
+            best = output->handle;
+            best_area = area;
+        }
+    }
+    return best;
 }
 
 static void update_window_suspension(struct window *window) {
     struct server *server = window->server;
     bool suspended = server->locked || !window_visible(window);
-    if (suspended && server->capture_window == window) {
-        stop_capture(server);
+    struct window_share *share = share_for_window(server, window);
+    if (suspended && share) {
+        stop_capture(share);
     }
-    if (window->handle->scheduled.suspended != suspended) {
-        wlr_xdg_toplevel_set_suspended(window->handle, suspended);
+    if (window->ops->set_suspended) {
+        window->ops->set_suspended(window, suspended);
     }
     sync_taskbar_window(window);
 }
 
 static void finish_window_grab(struct server *server) {
     struct window *window = server->grabbed_window;
-    if (window && server->resize_edges && window->handle->base->surface->mapped) {
+    if (window && window->handle && server->resize_edges && window->surface->mapped) {
         window->resize_final_serial = wlr_xdg_toplevel_set_resizing(window->handle, false);
         window->resize_ending = true;
     }
     server->grabbed_window = NULL;
     server->resize_edges = WLR_EDGE_NONE;
+#if WLR_HAS_XWAYLAND
+    server->xwayland_press_window = NULL;
+#endif
 }
 
 static void minimize_window(struct window *window) {
     struct server *server = window->server;
-    if (server->locked || !window_visible(window) || !window->handle->base->surface->mapped) {
+    if (server->locked || !window_visible(window) || !window->surface->mapped) {
         return;
     }
     bool was_focused = next_workspace_window(server, &server->mapped_windows) == window;
@@ -801,13 +1285,17 @@ static void minimize_window(struct window *window) {
     }
     cancel_window_touches(window);
     window->minimized = true;
+    if (window->ops->set_minimized) {
+        window->ops->set_minimized(window, true);
+    }
     wl_list_remove(&window->mapped_link);
     wl_list_insert(&server->mapped_windows, &window->mapped_link);
     wlr_scene_node_set_enabled(&window->tree->node, false);
     set_window_activated(window, false);
     update_window_suspension(window);
+    update_idle_inhibition(server);
     struct wlr_surface *pointer = server->seat->pointer_state.focused_surface;
-    if (popup_root_surface(pointer) == window->handle->base->surface) {
+    if (popup_root_surface(pointer) == window->surface) {
         wlr_seat_pointer_end_grab(server->seat);
         wlr_seat_pointer_clear_focus(server->seat);
     }
@@ -820,6 +1308,9 @@ static void minimize_window(struct window *window) {
 static void restore_window(struct window *window) {
     if (window->minimized) {
         window->minimized = false;
+        if (window->ops->set_minimized) {
+            window->ops->set_minimized(window, false);
+        }
         wlr_scene_node_set_enabled(&window->tree->node, true);
         update_window_suspension(window);
     }
@@ -883,6 +1374,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
         wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
         update_window_suspension(window);
     }
+    update_idle_inhibition(server);
     if (move_window) focus_window(server, current);
     else restore_focus(server);
 }
@@ -984,13 +1476,46 @@ static void note_input_activity(struct server *server) {
 }
 
 static void recover_panel(struct server *server);
+static void start_portal(struct server *server);
+
+static void stop_volume_repeat(struct server *server) {
+    if (server->volume_repeat_timer) {
+        wl_event_source_remove(server->volume_repeat_timer);
+        server->volume_repeat_timer = NULL;
+    }
+    server->volume_repeat_device = NULL;
+    server->volume_repeat_key = 0;
+}
 
 static void set_locked(struct server *server, bool locked) {
+    if (locked && !server->locked) server->locker_recovery_attempted = false;
     if (locked) {
-        stop_capture(server);
+        server->super_tap_device = NULL;
+        stop_volume_repeat(server);
+        if (server->confirm_session_exit && server->session_menu_pid) {
+            server->session_exit_cancelled = true;
+            kill(server->session_menu_pid, SIGTERM);
+        }
+        server->audio_pending = 0;
+        if (server->audio_pid > 0) {
+            kill(server->audio_pid, SIGKILL);
+        }
+        clear_pointer_constraint(server);
+        stop_all_shares(server);
+        server->portal_restart_pending = false;
+        stop_portal(server);
     }
     cancel_touches(server);
+    const bool lock_changed = server->locked != locked;
     server->locked = locked;
+    if (lock_changed) {
+        struct wl_resource *resource;
+        wl_resource_for_each(resource, &server->shell_lock_resources) {
+            if (wl_resource_get_version(resource) >= MYTOP_SHELL_LOCK_V1_ACTIVE_SINCE_VERSION) {
+                mytop_shell_lock_v1_send_active(resource, locked);
+            }
+        }
+    }
     if (locked) {
         revoke_activation_tokens(server);
     }
@@ -1017,23 +1542,25 @@ static void set_locked(struct server *server, bool locked) {
         output->lock_frame_pending = false;
         output->lock_frame_presented = false;
         if (!locked && output->deferred_enable) {
-            struct wlr_output_state state;
-            wlr_output_state_init(&state);
-            wlr_output_state_set_enabled(&state, true);
-            wlr_output_state_set_scale(&state, server->output_scale);
-            struct wlr_output_mode *mode = wlr_output_preferred_mode(output->handle);
-            if (mode) {
-                wlr_output_state_set_mode(&state, mode);
-            }
-            if (wlr_output_commit_state(output->handle, &state)) {
+            const struct output_settings *settings = output_config_lookup(server->output_config, output->handle->name);
+            if (configure_output(output->handle, true, server->output_scale, settings)) {
                 output->deferred_enable = false;
+                output_order_update(server->output_order, &output->order_entry,
+                    output->handle->name, output->handle->global != NULL, true);
                 enabled_output = true;
+                log_output_configuration(server, output->handle);
             } else {
                 wlr_log(WLR_ERROR, "Could not enable %s after unlock", output->handle->name);
             }
-            wlr_output_state_finish(&state);
         }
         if (output->handle->enabled) {
+            if (locked) {
+                struct wlr_scene_output *view = wlr_scene_get_scene_output(server->scene, output->handle);
+                if (view) {
+                    // A new lock epoch needs a presentation even if its scene was already hidden.
+                    wlr_damage_ring_add_whole(&view->damage_ring);
+                }
+            }
             wlr_output_schedule_frame(output->handle);
         }
     }
@@ -1050,13 +1577,20 @@ static void set_locked(struct server *server, bool locked) {
         }
         restore_focus(server);
         recover_panel(server);
+        if (server->portal_pid) {
+            server->portal_restart_pending = true;
+        } else {
+            start_portal(server);
+        }
     }
 }
 
 static void lock_unlocked(struct wl_listener *listener, void *data) {
     (void)data;
     struct server *server = wl_container_of(listener, server, lock_unlock);
-    set_locked(server, false);
+    if (!server->sleep_veil) {
+        set_locked(server, false);
+    }
 }
 
 static void lock_destroyed(struct wl_listener *listener, void *data) {
@@ -1086,14 +1620,20 @@ static void new_lock(struct wl_listener *listener, void *data) {
     listen_wayland(&lock->events.new_surface, &server->lock_surface, new_lock_surface);
     listen_wayland(&lock->events.unlock, &server->lock_unlock, lock_unlocked);
     listen_wayland(&lock->events.destroy, &server->lock_destroy, lock_destroyed);
-    set_locked(server, true);
+    // The supervisor may already have presented the lock veil while the
+    // client was starting. Starting the protocol must not erase those
+    // presentation results or require damage on an otherwise unchanged output.
+    if (!server->locked) {
+        set_locked(server, true);
+    }
     acknowledge_lock(server);
 }
 
 static bool attach_lock_client(struct server *server, int fd);
 static bool attach_panel_client(struct server *server, int fd);
 
-enum child_kind { APP_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD, SESSION_MENU_CHILD };
+enum child_kind { APP_CHILD, LAUNCHER_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, POLKIT_AGENT_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD, SESSION_MENU_CHILD,
+    VOLUME_UP_CHILD, VOLUME_DOWN_CHILD, MUTE_CHILD, MIC_MUTE_CHILD };
 
 static void start_child(struct server *server, const char *path, enum child_kind kind) {
     if (kind == PANEL_CHILD && (server->panel_pid || server->panel_client)) {
@@ -1103,7 +1643,9 @@ static void start_child(struct server *server, const char *path, enum child_kind
         return;
     }
     const bool locker = kind == LOCKER_CHILD;
-    const bool private_panel = kind == PANEL_CHILD && (server->workspaces || server->taskbar);
+    const bool private_panel = (kind == PANEL_CHILD ||
+        (kind == DESKTOP_SESSION_CHILD && server->private_desktop_session)) &&
+        (server->workspaces || server->taskbar);
     if (locker && (server->locker_pid || server->lock_client || server->lock)) {
         return;
     }
@@ -1123,11 +1665,18 @@ static void start_child(struct server *server, const char *path, enum child_kind
     }
     if ((locker && !attach_lock_client(server, connection[0]))
             || (private_panel && !attach_panel_client(server, connection[0]))) {
+        wlr_log(WLR_ERROR, "Could not register the private Wayland client for %s", path);
         close(connection[1]);
         free(child);
         return;
     }
-    char *command[11] = {(char *)path, NULL};
+    char *desktop_variables[] = {
+        "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "QT_ACCESSIBILITY", "XDG_MENU_PREFIX",
+        "PLASMA_PLATFORM", "QT_QUICK_CONTROLS_MOBILE",
+    };
+    char *command[8 + sizeof(desktop_variables) / sizeof(desktop_variables[0])] = {(char *)path, NULL};
+    const char *x11_display = kind == APP_CHILD || kind == LAUNCHER_CHILD || kind == DESKTOP_SESSION_CHILD ||
+        kind == OPEN_HOME_CHILD || kind == ACTIVATION_ENVIRONMENT_CHILD ? server->x11_display : NULL;
     if (kind == PANEL_CHILD && server->panel_config) {
         command[1] = "--config";
         command[2] = (char *)server->panel_config;
@@ -1135,27 +1684,58 @@ static void start_child(struct server *server, const char *path, enum child_kind
             command[3] = "--style";
             command[4] = (char *)server->panel_style;
         }
+    } else if (kind == SESSION_MENU_CHILD && server->confirm_session_exit) {
+        command[1] = "--title";
+        command[2] = "Sign out";
+        command[3] = "--yesno";
+        command[4] = "Sign out of this session and return to the login screen?";
     } else if (kind == ACTIVATION_ENVIRONMENT_CHILD) {
         command[1] = "--systemd";
         command[2] = "WAYLAND_DISPLAY";
         command[3] = "XDG_CURRENT_DESKTOP";
         command[4] = "XDG_SESSION_TYPE";
         command[5] = "XDG_SESSION_DESKTOP";
-        char *desktop_variables[] = {
-            "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "QT_ACCESSIBILITY", "XDG_MENU_PREFIX",
-        };
         size_t next = 6;
-        for (size_t i = 0; i < sizeof(desktop_variables) / sizeof(desktop_variables[0]); i++) {
-            if (getenv(desktop_variables[i])) {
-                command[next++] = desktop_variables[i];
+        // The user bus can retain DISPLAY from an earlier desktop session.
+        command[next++] = x11_display ? "DISPLAY" : "DISPLAY=";
+        // Plasma's toolkit and shell overrides belong to this session's children.
+        // The systemd user manager can survive logout and start stock Plasma later.
+        const char *desktop = getenv("XDG_SESSION_DESKTOP");
+        if (!desktop || strcmp(desktop, "mytop-native-plasma") != 0) {
+            for (size_t i = 0; i < sizeof(desktop_variables) / sizeof(desktop_variables[0]); i++) {
+                if (getenv(desktop_variables[i])) {
+                    command[next++] = desktop_variables[i];
+                }
             }
+        }
+    } else if (kind == LAUNCHER_CHILD && server->launcher_takes_output) {
+        struct wlr_output *output = launcher_output(server);
+        if (output && output->enabled) {
+            command[1] = output->name;
         }
     } else if (kind == OPEN_HOME_CHILD) {
         command[1] = getenv("HOME");
         child->open_home_command = path;
+    } else if (kind == VOLUME_UP_CHILD || kind == VOLUME_DOWN_CHILD) {
+        child->audio_shortcut = true;
+        command[1] = "set-volume";
+        if (kind == VOLUME_UP_CHILD) {
+            command[2] = "--limit";
+            command[3] = "1.0";
+            command[4] = "@DEFAULT_AUDIO_SINK@";
+            command[5] = "5%+";
+        } else {
+            command[2] = "@DEFAULT_AUDIO_SINK@";
+            command[3] = "5%-";
+        }
+    } else if (kind == MUTE_CHILD || kind == MIC_MUTE_CHILD) {
+        child->audio_shortcut = true;
+        command[1] = "set-mute";
+        command[2] = kind == MIC_MUTE_CHILD ? "@DEFAULT_AUDIO_SOURCE@" : "@DEFAULT_AUDIO_SINK@";
+        command[3] = "toggle";
     }
-    int error = spawn_session_client(&child->pid, command, server->display_socket,
-        connection[0], connection[1]);
+    int error = spawn_session_client(&child->pid, command, server->display_socket, x11_display,
+        connection[0], connection[1], false);
     if (connection[1] >= 0) {
         close(connection[1]);
     }
@@ -1177,25 +1757,46 @@ static void start_child(struct server *server, const char *path, enum child_kind
         clock_gettime(CLOCK_MONOTONIC, &server->panel_started);
     } else if (kind == NOTIFICATIONS_CHILD) {
         server->notifications_pid = child->pid;
+    } else if (kind == POLKIT_AGENT_CHILD) {
+        server->polkit_agent_pid = child->pid;
     } else if (kind == DESKTOP_SESSION_CHILD) {
         server->desktop_session_pid = child->pid;
+        if (private_panel) {
+            wlr_log(WLR_INFO, "Started %s with a private Wayland connection", path);
+        }
     } else if (kind == ACTIVATION_ENVIRONMENT_CHILD) {
         server->activation_pid = child->pid;
     } else if (kind == SESSION_MENU_CHILD) {
+        server->session_exit_cancelled = false;
         server->session_menu_pid = child->pid;
+    }
+    if (child->audio_shortcut) {
+        server->audio_pid = child->pid;
     }
     wl_list_insert(&server->children, &child->link);
 }
 
 static bool start_desktop_components(struct server *server) {
+    if (server->desktop_session && server->activation_environment && !server->activation_ready) {
+        wlr_log(WLR_ERROR, "Cannot start the desktop session because its display was not published");
+        return false;
+    }
+    if (server->portal_launcher && server->activation_environment && !server->activation_ready) {
+        wlr_log(WLR_ERROR, "ScreenCast disabled because the desktop activation environment was not published");
+    }
+    start_portal(server);
     if (server->desktop_session) {
         start_child(server, server->desktop_session, DESKTOP_SESSION_CHILD);
         if (!server->desktop_session_pid) {
             return false;
         }
+        wlr_log(WLR_INFO, "Started desktop session %s", server->desktop_session);
     }
     if (server->panel) {
         start_child(server, server->panel, PANEL_CHILD);
+    }
+    if (server->polkit_agent) {
+        start_child(server, server->polkit_agent, POLKIT_AGENT_CHILD);
     }
     if (server->notifications) {
         start_child(server, server->notifications, NOTIFICATIONS_CHILD);
@@ -1218,6 +1819,16 @@ static int finish_activation(void *data) {
     return 0;
 }
 
+static bool idle_surface_visible(struct server *server, struct wlr_surface *surface) {
+    if (!surface->mapped) return false;
+    struct wlr_surface *root = popup_root_surface(surface);
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->surface == root) return window_visible(window);
+    }
+    return true;
+}
+
 static bool update_idle_inhibition_except(struct server *server, const struct wlr_idle_inhibitor_v1 *except) {
     bool inhibited = false;
     if (!server->locked) {
@@ -1228,7 +1839,7 @@ static bool update_idle_inhibition_except(struct server *server, const struct wl
             }
             struct wlr_surface *surface = inhibitor->surface;
             struct wlr_surface_output *surface_output;
-            if (!surface->mapped) {
+            if (!idle_surface_visible(server, surface)) {
                 continue;
             }
             wl_list_for_each(surface_output, &surface->current_outputs, link) {
@@ -1303,12 +1914,148 @@ static void recover_panel(struct server *server) {
     start_child(server, server->panel, PANEL_CHILD);
 }
 
+static void restart_locker_after_resume(struct server *server) {
+    if (!server->resume_locker_pending || server->sleep_veil ||
+            server->locker_pid || server->lock_client || server->lock) {
+        return;
+    }
+    server->resume_locker_pending = false;
+    start_child(server, server->locker, LOCKER_CHILD);
+}
+
+bool sleep_veil_begin(struct server *server) {
+    if (!server->locker) {
+        return false;
+    }
+    if (!server->sleep_veil) {
+        server->sleep_veil = true;
+        server->resume_locker_pending = false;
+        set_locked(server, true);
+        start_child(server, server->locker, LOCKER_CHILD);
+    }
+    return true;
+}
+
+void sleep_veil_end(struct server *server) {
+    if (!server->sleep_veil) {
+        return;
+    }
+    // Reject any queued pre-resume authentication before dropping the veil guard.
+    if (server->lock_client) {
+        wl_client_destroy(server->lock_client);
+    }
+    if (server->locker_pid) {
+        // This locker cannot authenticate after its private client is revoked.
+        // A hung helper must not prevent the replacement from starting.
+        kill(server->locker_pid, SIGKILL);
+    }
+    server->sleep_veil = false;
+    server->resume_locker_pending = true;
+    restart_locker_after_resume(server);
+}
+
+static int audio_shortcut_timed_out(void *data) {
+    struct server *server = data;
+    if (server->audio_pid > 0) {
+        wlr_log(WLR_ERROR, "Audio shortcut timed out; discarding queued adjustments");
+        stop_volume_repeat(server);
+        server->audio_pending = 0;
+        kill(server->audio_pid, SIGKILL);
+    }
+    return 0;
+}
+
+static void run_pending_audio(struct server *server) {
+    if (server->locked || (server->desktop_session && !server->desktop_session_pid)) {
+        server->audio_pending = 0;
+        return;
+    }
+    while (!server->audio_pid && server->audio_pending) {
+        enum child_kind next = server->audio_queue[0];
+        --server->audio_pending;
+        memmove(server->audio_queue, server->audio_queue + 1,
+            server->audio_pending * sizeof(server->audio_queue[0]));
+        start_child(server, server->wpctl, next);
+        if (!server->audio_pid) {
+            stop_volume_repeat(server);
+            server->audio_pending = 0;
+            return;
+        }
+        struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
+        server->audio_timer = wl_event_loop_add_timer(loop, audio_shortcut_timed_out, server);
+        if (!server->audio_timer || wl_event_source_timer_update(server->audio_timer, 2000) != 0) {
+            if (server->audio_timer) {
+                wl_event_source_remove(server->audio_timer);
+                server->audio_timer = NULL;
+            }
+            wlr_log(WLR_ERROR, "Could not monitor wpctl; discarding queued audio shortcuts");
+            stop_volume_repeat(server);
+            server->audio_pending = 0;
+            kill(server->audio_pid, SIGKILL);
+        }
+    }
+}
+
+static int repeat_volume_shortcut(void *data) {
+    struct server *server = data;
+    if (server->locked || (server->desktop_session && !server->desktop_session_pid)) {
+        stop_volume_repeat(server);
+        return 0;
+    }
+    if (!server->audio_pid && !server->audio_pending) {
+        server->audio_queue[server->audio_pending++] =
+            server->volume_repeat_key == VOLUME_UP_KEY ? VOLUME_UP_CHILD : VOLUME_DOWN_CHILD;
+        run_pending_audio(server);
+    }
+    if (server->volume_repeat_timer &&
+            wl_event_source_timer_update(server->volume_repeat_timer, 120) != 0) {
+        stop_volume_repeat(server);
+    }
+    return 0;
+}
+
+static void start_volume_repeat(struct device *device, uint32_t key) {
+    struct server *server = device->server;
+    stop_volume_repeat(server);
+    struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
+    server->volume_repeat_timer = wl_event_loop_add_timer(loop, repeat_volume_shortcut, server);
+    if (!server->volume_repeat_timer) return;
+    server->volume_repeat_device = device;
+    server->volume_repeat_key = key;
+    if (wl_event_source_timer_update(server->volume_repeat_timer, 450) != 0) {
+        stop_volume_repeat(server);
+    }
+}
+
 static int reap_children(int signal, void *data) {
     (void)signal;
     struct server *server = data;
     bool panel_exited = false;
+    bool restart_portal = false;
+    bool recover_locker = false;
+    bool desktop_session_ended = false;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
+        if (server->portal_pid == child->pid || child->share || child->compartment_view) {
+            siginfo_t info = {0};
+            int result;
+            do {
+                result = waitid(P_PID, child->pid, &info, WEXITED | WNOHANG | WNOWAIT);
+            } while (result < 0 && errno == EINTR);
+            if (result == 0 && info.si_pid == 0) {
+                continue;
+            }
+            if (result == 0) {
+                // The leader's PID still names our process group until it is reaped.
+                if (child->share || child->compartment_view) {
+                    kill(-child->pid, SIGKILL);
+                } else {
+                    stop_portal(server);
+                }
+            } else if (errno != ECHILD) {
+                continue;
+            }
+        }
         int child_status;
         pid_t exited;
         do {
@@ -1323,8 +2070,20 @@ static int reap_children(int signal, void *data) {
                 // Revoke the connection even if the locker passed its fd to a subprocess.
                 wl_client_destroy(server->lock_client);
             }
-            if (server->locked) {
-                wlr_log(WLR_ERROR, "Locker exited while locked; press Super+Escape to retry");
+            if (server->locked && !server->resume_locker_pending) {
+                if (!server->sleep_veil && !server->locker_recovery_attempted) {
+                    server->locker_recovery_attempted = true;
+                    recover_locker = true;
+                }
+                if (exited == child->pid && WIFEXITED(child_status)) {
+                    wlr_log(WLR_ERROR, "Locker exited with status %d while locked; press Super+Escape to retry",
+                        WEXITSTATUS(child_status));
+                } else if (exited == child->pid && WIFSIGNALED(child_status)) {
+                    wlr_log(WLR_ERROR, "Locker was terminated by signal %d while locked; press Super+Escape to retry",
+                        WTERMSIG(child_status));
+                } else {
+                    wlr_log(WLR_ERROR, "Locker exited while locked; press Super+Escape to retry");
+                }
             }
         } else if (server->panel_pid == child->pid) {
             panel_exited = true;
@@ -1347,16 +2106,27 @@ static int reap_children(int signal, void *data) {
                 server->panel_recovery_attempted = false;
             }
             server->panel_recovery_pending = failed && !server->panel_recovery_attempted;
+        } else if (server->polkit_agent_pid == child->pid) {
+            server->polkit_agent_pid = 0;
+            wlr_log(WLR_ERROR, "The desktop authentication agent exited");
         } else if (server->notifications_pid == child->pid) {
             server->notifications_pid = 0;
-        } else if (server->capture_pid == child->pid) {
-            const bool grant_revoked = server->capture_window == NULL;
-            server->capture_pid = 0;
-            if (server->capture_stop_timer) {
-                wl_event_source_remove(server->capture_stop_timer);
-                server->capture_stop_timer = NULL;
+        } else if (child->compartment_view) {
+            struct compartment_view *view = child->compartment_view;
+            view->pid = 0;
+            if (view->client) wl_client_destroy(view->client);
+            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+                wlr_log(WLR_ERROR, "Compartment viewer exited with status %d", WEXITSTATUS(child_status));
             }
-            stop_capture(server);
+        } else if (child->share) {
+            struct window_share *share = child->share;
+            const bool grant_revoked = share->window == NULL;
+            share->pid = 0;
+            if (share->stop_timer) {
+                wl_event_source_remove(share->stop_timer);
+                share->stop_timer = NULL;
+            }
+            stop_capture(share);
             if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
                 wlr_log(WLR_ERROR, "Window sharing client exited with status %d", WEXITSTATUS(child_status));
             } else if (exited == child->pid && WIFSIGNALED(child_status)) {
@@ -1365,21 +2135,40 @@ static int reap_children(int signal, void *data) {
                     wlr_log(WLR_ERROR, "Window sharing client was terminated by signal %d", signal_number);
                 }
             }
+        } else if (server->portal_pid == child->pid) {
+            server->portal_pid = 0;
+            stop_portal(server);
+            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+                wlr_log(WLR_ERROR, "ScreenCast backend exited with status %d", WEXITSTATUS(child_status));
+            }
+            restart_portal = server->portal_restart_pending;
+            server->portal_restart_pending = false;
         } else if (server->session_menu_pid == child->pid) {
             server->session_menu_pid = 0;
-            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+            if (server->confirm_session_exit && !server->session_exit_cancelled && !server->locked &&
+                    exited == child->pid &&
+                    WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0) {
+                wl_display_terminate(server->display);
+            }
+            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0 &&
+                    !(server->confirm_session_exit && WEXITSTATUS(child_status) == 1)) {
                 wlr_log(WLR_ERROR, "Session menu exited with status %d", WEXITSTATUS(child_status));
             } else if (exited == child->pid && WIFSIGNALED(child_status)) {
                 wlr_log(WLR_ERROR, "Session menu was terminated by signal %d", WTERMSIG(child_status));
             }
         } else if (server->activation_pid == child->pid) {
             server->activation_pid = 0;
-            if (server->activation_timer && (exited != child->pid ||
-                    !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0)) {
+            server->activation_ready = server->activation_timer && exited == child->pid &&
+                WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0;
+            if (server->activation_timer && !server->activation_ready) {
                 wlr_log(WLR_ERROR, "Could not publish the desktop activation environment");
             }
         } else if (server->desktop_session_pid == child->pid) {
             server->desktop_session_pid = 0;
+            desktop_session_ended = true;
+            if (server->private_desktop_session && server->panel_client) {
+                wl_client_destroy(server->panel_client);
+            }
             if (exited == child->pid && WIFEXITED(child_status)) {
                 server->desktop_session_status = WEXITSTATUS(child_status);
                 if (server->desktop_session_status != 0) {
@@ -1393,6 +2182,24 @@ static int reap_children(int signal, void *data) {
                 wlr_log(WLR_ERROR, "Could not determine the desktop session exit status");
             }
             wl_display_terminate(server->display);
+        } else if (child->audio_shortcut) {
+            server->audio_pid = 0;
+            if (server->audio_timer) {
+                wl_event_source_remove(server->audio_timer);
+                server->audio_timer = NULL;
+            }
+            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+                // Adjustments queued before an audio service failure are stale.
+                stop_volume_repeat(server);
+                server->audio_pending = 0;
+                wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl exited with status %d",
+                    WEXITSTATUS(child_status));
+            } else if (exited == child->pid && WIFSIGNALED(child_status)) {
+                stop_volume_repeat(server);
+                server->audio_pending = 0;
+                wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl was terminated by signal %d",
+                    WTERMSIG(child_status));
+            }
         } else if (child->open_home_command && exited == child->pid) {
             if (WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
                 wlr_log(WLR_ERROR, "Could not open the home folder: %s exited with status %d",
@@ -1405,9 +2212,19 @@ static int reap_children(int signal, void *data) {
         wl_list_remove(&child->link);
         free(child);
     }
+    if (desktop_session_ended) return 0;
+    if (recover_locker && server->locker) {
+        wlr_log(WLR_INFO, "Restarting the locker once without revealing the desktop");
+        start_child(server, server->locker, LOCKER_CHILD);
+    }
+    run_pending_audio(server);
     if (server->activation_timer && !server->activation_pid) {
         finish_activation(server);
     }
+    if (restart_portal && (!server->desktop_session || server->desktop_session_pid)) {
+        start_portal(server);
+    }
+    restart_locker_after_resume(server);
     // A panel and its desktop session can exit in the same signal batch.
     recover_panel(server);
     if (panel_exited && !server->panel_pid && !server->panel_recovery_pending &&
@@ -1417,75 +2234,129 @@ static int reap_children(int signal, void *data) {
     return 0;
 }
 
-static bool size_capture_indicator(struct server *server, struct window *window) {
-    const struct wlr_box bounds = window->handle->base->geometry;
+static bool size_capture_edges(struct wlr_scene_rect *const edges[4], struct wlr_box bounds) {
     const int thickness = 4;
     if (bounds.width < 2 * thickness || bounds.height < 2 * thickness) {
         return false;
     }
-    const struct wlr_box edges[] = {
+    const struct wlr_box positions[] = {
         {0, 0, bounds.width, thickness},
         {0, bounds.height - thickness, bounds.width, thickness},
         {0, 0, thickness, bounds.height},
         {bounds.width - thickness, 0, thickness, bounds.height},
     };
-    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
-        struct wlr_scene_rect *edge = server->capture_edges[i];
-        wlr_scene_rect_set_size(edge, edges[i].width, edges[i].height);
-        wlr_scene_node_set_position(&edge->node, edges[i].x, edges[i].y);
+    for (size_t i = 0; i < sizeof(positions) / sizeof(positions[0]); i++) {
+        struct wlr_scene_rect *edge = edges[i];
+        wlr_scene_rect_set_size(edge, positions[i].width, positions[i].height);
+        wlr_scene_node_set_position(&edge->node, positions[i].x, positions[i].y);
     }
     return true;
 }
 
-static bool show_capture_indicator(struct server *server, struct window *window) {
-    struct wlr_scene_tree *indicator = wlr_scene_tree_create(server->layers[CAPTURE_INDICATOR]);
+static bool size_capture_indicator(struct window_share *share, struct window *window) {
+    return size_capture_edges(share->edges, window->handle->base->geometry);
+}
+
+static bool place_portal_indicator(struct output *output) {
+    struct server *server = output->server;
+    if (!output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)
+            || !wlr_scene_get_scene_output(server->scene, output->handle)) {
+        return false;
+    }
+    struct wlr_box bounds;
+    wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+    if (!size_capture_edges(output->portal_edges, bounds)) {
+        return false;
+    }
+    wlr_scene_node_set_position(&output->portal_indicator->node, bounds.x, bounds.y);
+    return true;
+}
+
+static void update_portal_indicators(struct server *server) {
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->portal_capture_count && !place_portal_indicator(output)) {
+            reset_portal_for_output_change(server);
+            return;
+        }
+    }
+}
+
+static bool show_portal_indicator(struct output *output) {
+    if (output->portal_indicator) {
+        return place_portal_indicator(output);
+    }
+    struct wlr_scene_tree *indicator = wlr_scene_tree_create(output->server->layers[CAPTURE_INDICATOR]);
+    if (!indicator) {
+        return false;
+    }
+    output->portal_indicator = indicator;
+    const float color[4] = {0.95f, 0.12f, 0.20f, 1.0f};
+    for (size_t i = 0; i < sizeof(output->portal_edges) / sizeof(output->portal_edges[0]); i++) {
+        output->portal_edges[i] = wlr_scene_rect_create(indicator, 0, 0, color);
+        if (!output->portal_edges[i]) {
+            goto fail;
+        }
+    }
+    if (place_portal_indicator(output)) {
+        wlr_output_schedule_frame(output->handle);
+        return true;
+    }
+fail:
+    wlr_scene_node_destroy(&indicator->node);
+    output->portal_indicator = NULL;
+    return false;
+}
+
+static bool show_capture_indicator(struct window_share *share, struct window *window) {
+    struct wlr_scene_tree *indicator = wlr_scene_tree_create(share->server->layers[CAPTURE_INDICATOR]);
     if (!indicator) {
         return false;
     }
     const float color[4] = {0.95f, 0.12f, 0.20f, 1.0f};
-    for (size_t i = 0; i < sizeof(server->capture_edges) / sizeof(server->capture_edges[0]); i++) {
-        server->capture_edges[i] = wlr_scene_rect_create(indicator, 0, 0, color);
-        if (!server->capture_edges[i]) {
+    for (size_t i = 0; i < sizeof(share->edges) / sizeof(share->edges[0]); i++) {
+        share->edges[i] = wlr_scene_rect_create(indicator, 0, 0, color);
+        if (!share->edges[i]) {
             wlr_scene_node_destroy(&indicator->node);
             return false;
         }
     }
-    if (!size_capture_indicator(server, window)) {
+    if (!size_capture_indicator(share, window)) {
         wlr_scene_node_destroy(&indicator->node);
         return false;
     }
     wlr_scene_node_set_position(&indicator->node, window->tree->node.x, window->tree->node.y);
-    server->capture_indicator = indicator;
+    share->indicator = indicator;
     return true;
 }
 
 static int force_stop_capture_client(void *data) {
-    struct server *server = data;
-    wl_event_source_remove(server->capture_stop_timer);
-    server->capture_stop_timer = NULL;
-    if (server->capture_pid) {
+    struct window_share *share = data;
+    wl_event_source_remove(share->stop_timer);
+    share->stop_timer = NULL;
+    if (share->pid) {
         wlr_log(WLR_ERROR, "Window sharing client did not exit after its grant was revoked");
-        kill(server->capture_pid, SIGKILL);
+        kill(-share->pid, SIGKILL);
     }
     return 0;
 }
 
-static void stop_capture(struct server *server) {
-    bool active = server->capture_window != NULL;
-    server->capture_window = NULL;
-    if (server->capture_indicator) {
-        wlr_scene_node_destroy(&server->capture_indicator->node);
-        server->capture_indicator = NULL;
+static void stop_capture(struct window_share *share) {
+    bool active = share->window != NULL;
+    share->window = NULL;
+    if (share->indicator) {
+        wlr_scene_node_destroy(&share->indicator->node);
+        share->indicator = NULL;
     }
-    window_capture_revoke(server->capture);
-    if (active && server->capture_pid) {
-        kill(server->capture_pid, SIGTERM);
-        struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
-        server->capture_stop_timer = wl_event_loop_add_timer(loop, force_stop_capture_client, server);
-        if (!server->capture_stop_timer) {
-            kill(server->capture_pid, SIGKILL);
-        } else if (wl_event_source_timer_update(server->capture_stop_timer, 3000) != 0) {
-            force_stop_capture_client(server);
+    window_capture_revoke(share->capture);
+    if (active && share->pid) {
+        kill(-share->pid, SIGTERM);
+        struct wl_event_loop *loop = wl_display_get_event_loop(share->server->display);
+        share->stop_timer = wl_event_loop_add_timer(loop, force_stop_capture_client, share);
+        if (!share->stop_timer) {
+            kill(-share->pid, SIGKILL);
+        } else if (wl_event_source_timer_update(share->stop_timer, 3000) != 0) {
+            force_stop_capture_client(share);
         }
     }
     if (active) {
@@ -1497,22 +2368,30 @@ static void capture_ended(void *data) {
     stop_capture(data);
 }
 
-static void toggle_capture(struct server *server) {
-    if (server->capture_window) {
-        stop_capture(server);
+static void start_window_share(struct server *server, struct window *target) {
+    if (server->locked || !target || !target->handle || !window_capture_capable(target->handle)) {
+        wlr_log(WLR_INFO, "Select a supported window in an unlocked session before sharing it");
         return;
     }
-    if (server->capture_pid) {
-        wlr_log(WLR_INFO, "Previous window sharing client is still exiting; try again after it stops");
-        return;
-    }
-    struct window *target = keyboard_focused_window(server);
-    if (!target || !window_capture_capable(target->handle)) {
-        wlr_log(WLR_INFO, "Focus a supported window before sharing it");
+    const struct compartment_view *view = target->compartment_view;
+    if (view && (view->window != target || view->startup_timer ||
+            view->client != wl_resource_get_client(target->surface->resource))) {
+        wlr_log(WLR_INFO, "This compartment viewer is not ready for sharing");
         return;
     }
     if (!capture_window_on_output(target)) {
         wlr_log(WLR_INFO, "Move the window onto an enabled output before sharing it");
+        return;
+    }
+    struct window_share *share = NULL;
+    for (size_t i = 0; i < server->share_count; i++) {
+        if (!server->shares[i].pid && !server->shares[i].window) {
+            share = &server->shares[i];
+            break;
+        }
+    }
+    if (!share) {
+        wlr_log(WLR_INFO, "All window sharing launchers are busy");
         return;
     }
     struct child_process *child = calloc(1, sizeof(*child));
@@ -1526,32 +2405,48 @@ static void toggle_capture(struct server *server) {
         free(child);
         return;
     }
-    if (!window_capture_grant(server->capture, target->handle, connection[0])) {
+    if (!window_capture_grant(share->capture, target->handle, connection[0])) {
         close(connection[1]);
         free(child);
+        wlr_log(WLR_ERROR, "Could not attach the private capture connection to the selected window");
         return;
     }
-    if (!show_capture_indicator(server, target)) {
+    if (!show_capture_indicator(share, target)) {
         close(connection[1]);
-        window_capture_revoke(server->capture);
+        window_capture_revoke(share->capture);
         free(child);
         wlr_log(WLR_ERROR, "Could not show a window sharing indicator");
         return;
     }
-    char *command[] = {(char *)server->capture_command, NULL};
-    int result = spawn_session_client(&child->pid, command, NULL,
-        connection[0], connection[1]);
+    char *command[] = {(char *)share->command, NULL};
+    int result = spawn_session_client(&child->pid, command, NULL, NULL,
+        connection[0], connection[1], true);
     close(connection[1]);
     if (result) {
-        stop_capture(server);
+        stop_capture(share);
         free(child);
         wlr_log(WLR_ERROR, "Could not start the window capture client: %s", strerror(result));
         return;
     }
-    server->capture_window = target;
-    server->capture_pid = child->pid;
+    share->window = target;
+    share->pid = child->pid;
+    child->share = share;
     wl_list_insert(&server->children, &child->link);
-    wlr_log(WLR_INFO, "Capture access granted for the focused window; press Super+Shift+S to revoke it");
+    wlr_log(WLR_INFO, "Capture access granted for the selected window; press Super+Shift+S to revoke it");
+}
+
+static void toggle_capture(struct server *server) {
+    struct window *target = keyboard_focused_window(server);
+    struct window_share *share = share_for_window(server, target);
+    if (share) {
+        stop_capture(share);
+        return;
+    }
+    if ((server->share_count == 1 || server->focused_layer) && any_active_share(server)) {
+        stop_all_shares(server);
+        return;
+    }
+    start_window_share(server, target);
 }
 
 static struct output *nearest_output(struct server *server, double x, double y, bool usable) {
@@ -1587,7 +2482,7 @@ static struct output *window_output(struct server *server, double x, double y) {
 static bool task_in_scope(const struct window *window) {
     const struct server *server = window->server;
     return server->taskbar && server->panel_client && !server->locked
-        && window->workspace == server->workspace && window->handle->base->surface->mapped;
+        && window->workspace == server->workspace && window->surface->mapped;
 }
 
 static bool taskbar_can_control(struct window *window) {
@@ -1633,7 +2528,7 @@ static void task_close(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, task_close);
     if (taskbar_can_control(window)) {
-        wlr_xdg_toplevel_send_close(window->handle);
+        window->ops->request_close(window);
     }
 }
 
@@ -1658,8 +2553,9 @@ static void sync_taskbar_identity(struct window *window) {
     if (!window->task) {
         return;
     }
-    const char *title = window->handle->title ? window->handle->title : "";
-    const char *app_id = window->handle->app_id ? window->handle->app_id : "";
+    const struct window_identity identity = window->ops->get_identity(window);
+    const char *title = identity.title ? identity.title : "";
+    const char *app_id = identity.app_id ? identity.app_id : "";
     if (!window->task->title || strcmp(window->task->title, title) != 0) {
         wlr_foreign_toplevel_handle_v1_set_title(window->task, title);
     }
@@ -1684,16 +2580,19 @@ static void sync_taskbar_output(struct window *window) {
     if (!window->task) {
         return;
     }
+    // A fullscreen or maximized window belongs to its new display as
+    // soon as we configure it, even while it still has its old buffer.
+    const struct wlr_box geometry = window_display_geometry(window);
     struct wlr_foreign_toplevel_handle_v1_output *entry, *next;
     wl_list_for_each_safe(entry, next, &window->task->outputs, link) {
         struct output *output = output_for(window->server, entry->output);
-        if (!output || !window_intersects_output(window, output)) {
+        if (!output || !box_intersects_output(geometry, output)) {
             wlr_foreign_toplevel_handle_v1_output_leave(window->task, entry->output);
         }
     }
     struct output *output;
     wl_list_for_each(output, &window->server->outputs, link) {
-        if (!window_intersects_output(window, output)) continue;
+        if (!box_intersects_output(geometry, output)) continue;
         bool attached = false;
         wl_list_for_each(entry, &window->task->outputs, link) {
             if (entry->output == output->handle) {
@@ -1709,10 +2608,13 @@ static void sync_taskbar_output(struct window *window) {
 
 static void position_window(struct window *window, int x, int y) {
     wlr_scene_node_set_position(&window->tree->node, x, y);
-    struct server *server = window->server;
-    if (server->capture_window == window && server->capture_indicator) {
-        wlr_scene_node_set_position(&server->capture_indicator->node, x, y);
-        check_capture_output(server);
+    if (window->ops->set_position) {
+        window->ops->set_position(window, x, y);
+    }
+    struct window_share *share = share_for_window(window->server, window);
+    if (share && share->indicator) {
+        wlr_scene_node_set_position(&share->indicator->node, x, y);
+        check_capture_output(window->server);
     }
     sync_taskbar_output(window);
 }
@@ -1737,7 +2639,7 @@ static void sync_taskbar_window(struct window *window) {
     wlr_foreign_toplevel_handle_v1_set_maximized(window->task, window->maximized && !window->fullscreen);
     wlr_foreign_toplevel_handle_v1_set_fullscreen(window->task, window->fullscreen);
     wlr_foreign_toplevel_handle_v1_set_minimized(window->task, window->minimized);
-    wlr_foreign_toplevel_handle_v1_set_activated(window->task, window->handle->scheduled.activated);
+    wlr_foreign_toplevel_handle_v1_set_activated(window->task, window->ops->is_activated(window));
     sync_taskbar_output(window);
 }
 
@@ -1763,6 +2665,16 @@ static int display_relative_offset(int position, int origin, int available, int 
     return offset < limit ? (int)offset : limit;
 }
 
+static void fit_floating_size(struct window *window, struct wlr_box *geometry, struct wlr_box area) {
+    const struct window_size_limits limits = window->ops->get_limits(window);
+    if (geometry->width > area.width) {
+        geometry->width = limits.min_width > area.width ? limits.min_width : area.width;
+    }
+    if (geometry->height > area.height) {
+        geometry->height = limits.min_height > area.height ? limits.min_height : area.height;
+    }
+}
+
 static void recover_floating_window(struct window *window) {
     struct server *server = window->server;
     struct wlr_scene_node *node = &window->tree->node;
@@ -1785,19 +2697,30 @@ static void recover_floating_window(struct window *window) {
     }
     if (area.width <= 0 || area.height <= 0) return;
     int x = area.x, y = area.y;
-    if (stays_on_output) {
-        if (wlr_box_contains_point(&area, node->x, node->y)) {
-            return;
+    if (stays_on_output && wlr_box_contains_point(&area, node->x, node->y)) {
+        return;
+    }
+    const struct wlr_box previous = window_layout_box(window);
+    struct wlr_box geometry = previous;
+    if (target != tracked) {
+        fit_floating_size(window, &geometry, area);
+    }
+    if (tracked) {
+        struct wlr_box origin = area;
+        if (!stays_on_output) {
+            wlr_output_layout_get_box(server->layout, tracked->handle, &origin);
         }
-        const struct wlr_box geometry = window->handle->base->geometry;
-        x += display_relative_offset(node->x, area.x, area.width, geometry.width);
-        y += display_relative_offset(node->y, area.y, area.height, geometry.height);
+        x += display_relative_offset(node->x, origin.x, area.width, geometry.width);
+        y += display_relative_offset(node->y, origin.y, area.height, geometry.height);
     }
     if (server->grabbed_window == window) {
         finish_window_grab(server);
     }
     window->resize_anchor_edges = WLR_EDGE_NONE;
     position_window(window, x, y);
+    if (geometry.width != previous.width || geometry.height != previous.height) {
+        window->ops->request_size(window, geometry.width, geometry.height);
+    }
 }
 
 static void recover_floating_windows(struct server *server) {
@@ -1824,13 +2747,14 @@ static void configure_window_on_output(struct window *window, struct output *out
     }
     window->configured_area = area;
     position_window(window, area.x, area.y);
-    wlr_xdg_toplevel_set_size(window->handle, area.width, area.height);
+    window->ops->request_size(window, area.width, area.height);
 }
 
 static void update_window_area(struct window *window) {
     struct wlr_scene_node *node = &window->tree->node;
     struct server *server = window->server;
-    struct wlr_output *preferred = window->fullscreen ? window->handle->requested.fullscreen_output : NULL;
+    struct wlr_output *preferred = window->fullscreen && !window->fullscreen_moved && window->ops->fullscreen_output
+        ? window->ops->fullscreen_output(window) : NULL;
     struct output *output = output_for(server, preferred);
     if (!output || !output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)) {
         output = window->fullscreen ? window_output(server, node->x, node->y)
@@ -1855,43 +2779,78 @@ static void update_window_area(struct window *window) {
     }
 }
 
+static bool output_precedes(const struct wlr_output_layout_output *first,
+        const struct wlr_output_layout_output *second, bool backwards) {
+    if (first->x != second->x) {
+        return backwards ? first->x > second->x : first->x < second->x;
+    }
+    if (first->y != second->y) {
+        return backwards ? first->y > second->y : first->y < second->y;
+    }
+    const int order = strcmp(first->output->name, second->output->name);
+    return backwards ? order > 0 : order < 0;
+}
+
+static struct output *next_window_display(struct server *server, struct output *current,
+        bool backwards, bool fullscreen) {
+    const struct wlr_output_layout_output *current_position =
+        current ? wlr_output_layout_get(server->layout, current->handle) : NULL;
+    const struct wlr_output_layout_output *next = NULL, *wrap = NULL;
+    struct output *candidate;
+    wl_list_for_each(candidate, &server->outputs, link) {
+        if (candidate == current || !candidate->handle->enabled
+                || (!fullscreen && (candidate->usable.width <= 0 || candidate->usable.height <= 0))) {
+            continue;
+        }
+        const struct wlr_output_layout_output *position = wlr_output_layout_get(server->layout, candidate->handle);
+        if (!position) continue;
+        if (!wrap || output_precedes(position, wrap, backwards)) {
+            wrap = position;
+        }
+        if ((!current_position || output_precedes(current_position, position, backwards))
+                && (!next || output_precedes(position, next, backwards))) {
+            next = position;
+        }
+    }
+    const struct wlr_output_layout_output *target = next ? next : wrap;
+    return target ? output_for(server, target->output) : NULL;
+}
+
 static void move_window_to_display(struct window *window, bool backwards) {
-    if (window->fullscreen) return;
     struct server *server = window->server;
     const struct wlr_scene_node *node = &window->tree->node;
     struct output *current = window_output(server, node->x, node->y);
-    struct wl_list *head = &server->outputs;
-    struct wl_list *start = current ? &current->link : head;
-    struct output *target = NULL;
-    for (struct wl_list *link = backwards ? start->prev : start->next;
-            link != start; link = backwards ? link->prev : link->next) {
-        if (link == head) continue;
-        struct output *candidate = wl_container_of(link, candidate, link);
-        if (candidate->handle->enabled && candidate->usable.width > 0 && candidate->usable.height > 0) {
-            target = candidate;
-            break;
-        }
-    }
+    struct output *target = next_window_display(server, current, backwards, window->fullscreen);
     if (!target) return;
     if (server->grabbed_window == window) finish_window_grab(server);
     window->resize_anchor_edges = WLR_EDGE_NONE;
-    struct wlr_box floating = window->maximized ? window->restored : window->handle->base->geometry;
-    if (!window->maximized) {
-        floating.x = node->x;
-        floating.y = node->y;
+    const bool has_restore = window->maximized || window->fullscreen;
+    struct wlr_box floating = has_restore ? window->restored : window_layout_box(window);
+    struct wlr_box area = target->usable;
+    if (area.width <= 0 || area.height <= 0) {
+        wlr_output_layout_get_box(server->layout, target->handle, &area);
     }
-    int x = target->usable.x;
-    int y = target->usable.y;
+    if (area.width <= 0 || area.height <= 0) return;
+    const struct wlr_box previous = floating;
+    if (!has_restore) {
+        fit_floating_size(window, &floating, area);
+    }
+    int x = area.x;
+    int y = area.y;
     if (current) {
-        x += display_relative_offset(floating.x, current->usable.x, target->usable.width, floating.width);
-        y += display_relative_offset(floating.y, current->usable.y, target->usable.height, floating.height);
+        x += display_relative_offset(floating.x, current->usable.x, area.width, floating.width);
+        y += display_relative_offset(floating.y, current->usable.y, area.height, floating.height);
     }
-    if (window->maximized) {
+    if (has_restore) {
+        window->fullscreen_moved = window->fullscreen;
         window->restored.x = x;
         window->restored.y = y;
         configure_window_on_output(window, target);
     } else {
         position_window(window, x, y);
+        if (floating.width != previous.width || floating.height != previous.height) {
+            window->ops->request_size(window, floating.width, floating.height);
+        }
     }
 }
 
@@ -1899,45 +2858,51 @@ static void restore_floating_window(struct window *window) {
     struct wlr_box restore = window->restored;
     struct server *server = window->server;
     struct output *previous = output_for(server, wlr_output_layout_output_at(server->layout, restore.x, restore.y));
-    if (!previous || !previous->handle->enabled || previous->usable.width <= 0 || previous->usable.height <= 0) {
+    struct wlr_box area = {0};
+    if (previous && previous->handle->enabled && previous->usable.width > 0 && previous->usable.height > 0) {
+        area = previous->usable;
+    } else {
         struct output *output = usable_window_output(server, window->tree->node.x, window->tree->node.y);
         if (output) {
-            restore.x = output->usable.x;
-            restore.y = output->usable.y;
+            area = output->usable;
+        } else {
+            // With no work area left after panel reservations, use the full
+            // enabled display, just as floating-window recovery does.
+            output = window_output(server, window->tree->node.x, window->tree->node.y);
+            if (output) {
+                wlr_output_layout_get_box(server->layout, output->handle, &area);
+            }
         }
-        previous = output;
+        if (area.width > 0 && area.height > 0) {
+            restore.x = area.x;
+            restore.y = area.y;
+        }
     }
-    if (previous) {
-        const struct wlr_box area = previous->usable;
-        const struct wlr_xdg_toplevel_state *constraints = &window->handle->current;
-        if (restore.width > area.width) {
-            restore.width = constraints->min_width > area.width ? constraints->min_width : area.width;
-        }
-        if (restore.height > area.height) {
-            restore.height = constraints->min_height > area.height ? constraints->min_height : area.height;
-        }
+    if (area.width > 0 && area.height > 0) {
+        fit_floating_size(window, &restore, area);
         restore.x = area.x + display_relative_offset(restore.x, area.x, area.width, restore.width);
         restore.y = area.y + display_relative_offset(restore.y, area.y, area.height, restore.height);
     }
     position_window(window, restore.x, restore.y);
-    wlr_xdg_toplevel_set_size(window->handle, restore.width, restore.height);
+    window->ops->request_size(window, restore.width, restore.height);
 }
 
 static void remember_floating_window(struct window *window) {
-    window->restored = window->handle->base->geometry;
-    window->restored.x = window->tree->node.x;
-    window->restored.y = window->tree->node.y;
+    window->restored = window_layout_box(window);
 }
 
 static void maximize_window(struct window *window, bool maximize) {
     if (window->fullscreen) {
         // Fullscreen keeps its current geometry. Remember the state to restore.
         window->maximized = maximize;
-        wlr_xdg_surface_schedule_configure(window->handle->base);
+        if (window->ops->schedule_configure) {
+            window->ops->schedule_configure(window);
+        }
         return;
     }
     if (maximize != window->maximized) {
         window->resize_anchor_edges = WLR_EDGE_NONE;
+        window->maximized = maximize;
         if (maximize) {
             if (window->server->grabbed_window == window) {
                 finish_window_grab(window->server);
@@ -1948,19 +2913,47 @@ static void maximize_window(struct window *window, bool maximize) {
         } else {
             restore_floating_window(window);
         }
-        window->maximized = maximize;
     }
-    wlr_xdg_toplevel_set_maximized(window->handle, window->maximized);
+    window->ops->set_maximized(window, window->maximized);
     sync_taskbar_window(window);
+}
+
+// Configure the requested startup state before the client allocates its first buffer.
+static void configure_unmapped_toplevel(struct window *window) {
+    struct server *server = window->server;
+    struct wlr_xdg_toplevel *toplevel = window->handle;
+    const struct wlr_xdg_toplevel_requested *requested = &toplevel->requested;
+    struct wlr_box area = {0};
+    struct output *output = usable_window_output(server, server->cursor->x, server->cursor->y);
+    if (requested->fullscreen) {
+        struct output *preferred = output_for(server, requested->fullscreen_output);
+        if (preferred && preferred->handle->enabled) {
+            output = preferred;
+        } else if (!output) {
+            output = window_output(server, server->cursor->x, server->cursor->y);
+        }
+        if (output) {
+            wlr_output_layout_get_box(server->layout, output->handle, &area);
+        }
+    } else if (requested->maximized && output) {
+        area = output->usable;
+    }
+
+    wlr_xdg_toplevel_set_fullscreen(toplevel, requested->fullscreen);
+    wlr_xdg_toplevel_set_maximized(toplevel, requested->maximized && !requested->fullscreen);
+    wlr_xdg_toplevel_set_size(toplevel, area.width, area.height);
+    if (output && !toplevel->parent && !requested->fullscreen && !requested->maximized) {
+        wlr_xdg_toplevel_set_bounds(toplevel, output->usable.width, output->usable.height);
+    }
 }
 
 static void request_maximize(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, request_maximize);
-    if (window->handle->base->surface->mapped) {
+    if (window->surface->mapped) {
         maximize_window(window, window->handle->requested.maximized);
     } else if (window->handle->base->initialized) {
-        wlr_xdg_surface_schedule_configure(window->handle->base);
+        configure_unmapped_toplevel(window);
     }
 }
 
@@ -1975,11 +2968,20 @@ static void fullscreen_window(struct window *window, bool fullscreen) {
             remember_floating_window(window);
         }
         window->fullscreen = fullscreen;
+        window->fullscreen_moved = false;
         window->configured_area = (struct wlr_box){0};
         if (!fullscreen && server->front_fullscreen == window) {
             raise_fullscreen(server, NULL);
         }
-        if (fullscreen || window->maximized) {
+        if (fullscreen && !window->maximized &&
+                (!window->ops->fullscreen_output || !window->ops->fullscreen_output(window))) {
+            // Use the floating window's center when a client did not request
+            // an output. Its top-left corner may be on an adjacent monitor.
+            const struct wlr_box floating = window->restored;
+            struct output *output = window_output(server,
+                floating.x + floating.width / 2.0, floating.y + floating.height / 2.0);
+            if (output) configure_window_on_output(window, output);
+        } else if (fullscreen || window->maximized) {
             update_window_area(window);
         } else {
             restore_floating_window(window);
@@ -1990,18 +2992,18 @@ static void fullscreen_window(struct window *window, bool fullscreen) {
     } else if (fullscreen) {
         update_window_area(window);
     }
-    wlr_xdg_toplevel_set_maximized(window->handle, window->maximized && !fullscreen);
-    wlr_xdg_toplevel_set_fullscreen(window->handle, fullscreen);
+    window->ops->set_maximized(window, window->maximized && !fullscreen);
+    window->ops->set_fullscreen(window, fullscreen);
     sync_taskbar_window(window);
 }
 
 static void request_fullscreen(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, request_fullscreen);
-    if (window->handle->base->surface->mapped) {
+    if (window->surface->mapped) {
         fullscreen_window(window, window->handle->requested.fullscreen);
     } else if (window->handle->base->initialized) {
-        wlr_xdg_surface_schedule_configure(window->handle->base);
+        configure_unmapped_toplevel(window);
     }
 }
 
@@ -2010,8 +3012,8 @@ static bool begin_window_grab(struct window *window, struct wlr_seat_client *sea
     struct wlr_surface *origin = server->seat->pointer_state.focused_surface;
     if (server->locked || server->focused_layer || server->grabbed_window
             || window->fullscreen || window->maximized || window->workspace != server->workspace
-            || !window->handle->base->surface->mapped || seat->seat != server->seat
-            || !origin || wlr_surface_get_root_surface(origin) != window->handle->base->surface
+            || !window->surface->mapped || seat->seat != server->seat
+            || !origin || wlr_surface_get_root_surface(origin) != window->surface
             || !wlr_seat_validate_pointer_grab_serial(server->seat, origin, serial)) {
         return false;
     }
@@ -2035,37 +3037,36 @@ static void request_minimize(struct wl_listener *listener, void *data) {
     minimize_window(window);
 }
 
+static bool valid_resize_edges(uint32_t edges) {
+    const uint32_t horizontal = WLR_EDGE_LEFT | WLR_EDGE_RIGHT;
+    const uint32_t vertical = WLR_EDGE_TOP | WLR_EDGE_BOTTOM;
+    return edges && !(edges & ~(horizontal | vertical))
+        && (edges & horizontal) != horizontal && (edges & vertical) != vertical;
+}
+
+static void start_window_resize(struct window *window, uint32_t edges) {
+    struct server *server = window->server;
+    server->resize_edges = edges;
+    server->resize_origin = window_layout_box(window);
+    window->resize_anchor = server->resize_origin;
+    window->resize_anchor_edges = window->handle ? edges & (WLR_EDGE_LEFT | WLR_EDGE_TOP) : WLR_EDGE_NONE;
+    server->resize_width = server->resize_origin.width;
+    server->resize_height = server->resize_origin.height;
+}
+
 static void request_resize(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, request_resize);
     const struct wlr_xdg_toplevel_resize_event *event = data;
-    struct server *server = window->server;
-    const uint32_t horizontal = WLR_EDGE_LEFT | WLR_EDGE_RIGHT;
-    const uint32_t vertical = WLR_EDGE_TOP | WLR_EDGE_BOTTOM;
-    if (!event->edges || (event->edges & ~(horizontal | vertical))
-            || (event->edges & horizontal) == horizontal || (event->edges & vertical) == vertical
-            || !begin_window_grab(window, event->seat, event->serial)) {
-        return;
+    if (valid_resize_edges(event->edges) && begin_window_grab(window, event->seat, event->serial)) {
+        start_window_resize(window, event->edges);
+        wlr_xdg_toplevel_set_resizing(window->handle, true);
     }
-    server->resize_edges = event->edges;
-    server->resize_origin = window->handle->base->geometry;
-    server->resize_origin.x = window->tree->node.x;
-    server->resize_origin.y = window->tree->node.y;
-    window->resize_anchor = server->resize_origin;
-    window->resize_anchor_edges = event->edges & (WLR_EDGE_LEFT | WLR_EDGE_TOP);
-    server->resize_width = server->resize_origin.width;
-    server->resize_height = server->resize_origin.height;
-    wlr_xdg_toplevel_set_resizing(window->handle, true);
 }
 
-static void window_map(struct wl_listener *listener, void *data) {
-    (void)data;
-    struct window *window = wl_container_of(listener, window, map);
+static void map_window(struct window *window, struct window *parent_window,
+        bool initially_maximized, bool initially_fullscreen) {
     struct wlr_box box;
     struct server *server = window->server;
-    struct wlr_xdg_toplevel *parent = window->handle->parent;
-    struct wlr_scene_tree *parent_contents = parent ? parent->base->data : NULL;
-    const struct focus_target *parent_target = parent_contents ? parent_contents->node.parent->node.data : NULL;
-    struct window *parent_window = parent_target ? parent_target->window : NULL;
     window->workspace = parent_window ? parent_window->workspace : server->workspace;
     window->minimized = false;
     wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
@@ -2075,19 +3076,22 @@ static void window_map(struct wl_listener *listener, void *data) {
     if (output) {
         box = output->usable;
     } else {
-        wlr_output_layout_get_box(server->layout, NULL, &box);
+        // A panel can reserve the last usable area. Keep new windows on a
+        // real output even if the overall layout contains empty space.
+        output = window_output(server, x, y);
+        wlr_output_layout_get_box(server->layout, output ? output->handle : NULL, &box);
     }
     int offset = 24 + (wl_list_length(&server->mapped_windows) % 8) * 24;
     int x_offset = offset < box.width / 4 ? offset : box.width / 4;
     int y_offset = offset < box.height / 4 ? offset : box.height / 4;
-    const struct wlr_box geometry = window->handle->base->geometry;
+    const struct wlr_box geometry = window_layout_box(window);
     position_window(window,
         box.x + display_relative_offset(x_offset, 0, box.width, geometry.width),
         box.y + display_relative_offset(y_offset, 0, box.height, geometry.height));
-    if (window->handle->requested.maximized) {
+    if (initially_maximized) {
         maximize_window(window, true);
     }
-    if (window->handle->requested.fullscreen) {
+    if (initially_fullscreen) {
         fullscreen_window(window, true);
     }
     if (window_visible(window)) {
@@ -2098,12 +3102,41 @@ static void window_map(struct wl_listener *listener, void *data) {
     update_window_suspension(window);
 }
 
-static void window_unmap(struct wl_listener *listener, void *data) {
+static void finish_compartment_start(struct compartment_view *view, const char *reply) {
+    if (view->startup_timer) {
+        wl_event_source_remove(view->startup_timer);
+        view->startup_timer = NULL;
+    }
+    if (view->requester_size) {
+        if (view->server->compartment_socket >= 0) {
+            sendto(view->server->compartment_socket, reply, strlen(reply), MSG_DONTWAIT,
+                (struct sockaddr *)&view->requester, view->requester_size);
+        }
+        view->requester_size = 0;
+    }
+}
+
+static void xdg_window_map(struct wl_listener *listener, void *data) {
     (void)data;
-    struct window *window = wl_container_of(listener, window, unmap);
+    struct window *window = wl_container_of(listener, window, map);
+    struct wlr_xdg_toplevel *parent = window->handle->parent;
+    struct wlr_scene_tree *parent_contents = parent ? parent->base->data : NULL;
+    const struct focus_target *target = parent_contents ? parent_contents->node.parent->node.data : NULL;
+    map_window(window, target ? target->window : NULL,
+        window->handle->requested.maximized, window->handle->requested.fullscreen);
+    struct compartment_view *view = window->compartment_view;
+    if (view && view->startup_timer) {
+        const bool locked = window->server->locked;
+        finish_compartment_start(view, locked ? "locked" : "accepted");
+        if (locked && view->pid > 0) kill(-view->pid, SIGKILL);
+    }
+}
+
+static void unmap_window(struct window *window) {
     struct server *server = window->server;
-    if (server->capture_window == window) {
-        stop_capture(server);
+    struct window_share *share = share_for_window(server, window);
+    if (share) {
+        stop_capture(share);
     }
     if (server->grabbed_window == window) {
         finish_window_grab(server);
@@ -2114,6 +3147,7 @@ static void window_unmap(struct wl_listener *listener, void *data) {
     wl_list_init(&window->mapped_link);
     window->maximized = false;
     window->fullscreen = false;
+    window->fullscreen_moved = false;
     window->resize_anchor_edges = WLR_EDGE_NONE;
     if (server->front_fullscreen == window) {
         raise_fullscreen(server, NULL);
@@ -2124,28 +3158,28 @@ static void window_unmap(struct wl_listener *listener, void *data) {
     }
 }
 
+static void xdg_window_unmap(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, unmap);
+    unmap_window(window);
+}
+
 static int layout_coordinate(double coordinate);
 
 static void window_commit(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, commit);
-    if (window->server->capture_window == window && window->server->capture_indicator
-            && !size_capture_indicator(window->server, window)) {
-        stop_capture(window->server);
+    struct window_share *share = share_for_window(window->server, window);
+    if (share && share->indicator && !size_capture_indicator(share, window)) {
+        stop_capture(share);
     }
     if (window->handle->base->initial_commit) {
         wlr_xdg_toplevel_set_wm_capabilities(window->handle,
             WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
                 | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE);
-        struct server *server = window->server;
-        struct output *output = usable_window_output(server, server->cursor->x, server->cursor->y);
-        if (output && !window->handle->parent &&
-                !window->handle->requested.fullscreen && !window->handle->requested.maximized) {
-            wlr_xdg_toplevel_set_bounds(window->handle, output->usable.width, output->usable.height);
-        }
-        wlr_xdg_toplevel_set_size(window->handle, 0, 0);
+        configure_unmapped_toplevel(window);
     }
-    if (window->resize_anchor_edges && window->handle->base->surface->mapped) {
+    if (window->resize_anchor_edges && window->surface->mapped) {
         const struct wlr_box anchor = window->resize_anchor;
         const struct wlr_box geometry = window->handle->base->geometry;
         struct wlr_scene_node *node = &window->tree->node;
@@ -2160,7 +3194,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
             window->resize_anchor_edges = WLR_EDGE_NONE;
         }
     }
-    if (window->server->capture_window == window) {
+    if (share && share->window) {
         check_capture_output(window->server);
     }
     sync_taskbar_output(window);
@@ -2169,8 +3203,12 @@ static void window_commit(struct wl_listener *listener, void *data) {
 static void window_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
-    if (window->server->capture_window == window) {
-        stop_capture(window->server);
+    struct window_share *share = share_for_window(window->server, window);
+    if (share) {
+        stop_capture(share);
+    }
+    if (window->compartment_view) {
+        window->compartment_view->window = NULL;
     }
     drop_taskbar_window(window);
     if (window->server->grabbed_window == window) {
@@ -2242,9 +3280,95 @@ static void new_decoration(struct wl_listener *listener, void *data) {
     choose_decoration_mode(decoration);
 }
 
+static struct wlr_box xdg_window_geometry(const struct window *window) {
+    return window->handle->base->geometry;
+}
+
+static struct window_size_limits xdg_window_size_limits(const struct window *window) {
+    const struct wlr_xdg_toplevel_state *state = &window->handle->current;
+    return (struct window_size_limits){
+        .min_width = state->min_width,
+        .min_height = state->min_height,
+        .max_width = state->max_width,
+        .max_height = state->max_height,
+    };
+}
+
+static void xdg_window_request_size(struct window *window, int width, int height) {
+    wlr_xdg_toplevel_set_size(window->handle, width, height);
+}
+
+static bool xdg_window_is_activated(const struct window *window) {
+    return window->handle->scheduled.activated;
+}
+
+static void xdg_window_set_activated(struct window *window, bool activated) {
+    wlr_xdg_toplevel_set_activated(window->handle, activated);
+}
+
+static struct window_identity xdg_window_identity(const struct window *window) {
+    return (struct window_identity){
+        .title = window->handle->title,
+        .app_id = window->handle->app_id,
+    };
+}
+
+static void xdg_window_request_close(struct window *window) {
+    wlr_xdg_toplevel_send_close(window->handle);
+}
+
+static void xdg_window_set_suspended(struct window *window, bool suspended) {
+    if (window->handle->scheduled.suspended != suspended) {
+        wlr_xdg_toplevel_set_suspended(window->handle, suspended);
+    }
+}
+
+static void xdg_window_set_maximized(struct window *window, bool maximized) {
+    wlr_xdg_toplevel_set_maximized(window->handle, maximized);
+}
+
+static void xdg_window_set_fullscreen(struct window *window, bool fullscreen) {
+    wlr_xdg_toplevel_set_fullscreen(window->handle, fullscreen);
+}
+
+static void xdg_window_schedule_configure(struct window *window) {
+    wlr_xdg_surface_schedule_configure(window->handle->base);
+}
+
+static struct wlr_output *xdg_window_fullscreen_output(const struct window *window) {
+    return window->handle->requested.fullscreen_output;
+}
+
+static const struct window_ops xdg_window_ops = {
+    .get_geometry = xdg_window_geometry,
+    .get_limits = xdg_window_size_limits,
+    .request_size = xdg_window_request_size,
+    .is_activated = xdg_window_is_activated,
+    .set_activated = xdg_window_set_activated,
+    .get_identity = xdg_window_identity,
+    .request_close = xdg_window_request_close,
+    .set_suspended = xdg_window_set_suspended,
+    .set_maximized = xdg_window_set_maximized,
+    .set_fullscreen = xdg_window_set_fullscreen,
+    .schedule_configure = xdg_window_schedule_configure,
+    .fullscreen_output = xdg_window_fullscreen_output,
+};
+
 static void new_toplevel(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_toplevel);
     struct wlr_xdg_toplevel *handle = data;
+    struct compartment_view *view = NULL;
+    struct wl_client *client = wl_resource_get_client(handle->resource);
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
+        if (server->compartment_views[i].client == client) {
+            view = &server->compartment_views[i];
+            break;
+        }
+    }
+    if (view && view->window) {
+        wlr_xdg_toplevel_send_close(handle);
+        return;
+    }
     struct window *window = calloc(1, sizeof(*window));
     if (!window) {
         wl_resource_post_no_memory(handle->resource);
@@ -2252,6 +3376,8 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     }
     window->server = server;
     window->handle = handle;
+    window->ops = &xdg_window_ops;
+    window->surface = handle->base->surface;
     struct wlr_scene_tree *container = wlr_scene_tree_create(server->layers[WINDOWS]);
     if (!container) {
         wl_resource_post_no_memory(handle->resource);
@@ -2265,14 +3391,18 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
         free(window);
         return;
     }
+    if (view) {
+        view->window = window;
+        window->compartment_view = view;
+    }
     window->tree = container;
     window->target.window = window;
     container->node.data = &window->target;
     handle->base->data = contents;
     wl_list_init(&window->mapped_link);
-    listen_wayland(&handle->base->surface->events.map, &window->map, window_map);
-    listen_wayland(&handle->base->surface->events.unmap, &window->unmap, window_unmap);
-    listen_wayland(&handle->base->surface->events.commit, &window->commit, window_commit);
+    listen_wayland(&window->surface->events.map, &window->map, xdg_window_map);
+    listen_wayland(&window->surface->events.unmap, &window->unmap, xdg_window_unmap);
+    listen_wayland(&window->surface->events.commit, &window->commit, window_commit);
     listen_wayland(&handle->events.destroy, &window->destroy, window_destroy);
     listen_wayland(&handle->events.request_maximize, &window->request_maximize, request_maximize);
     listen_wayland(&handle->events.request_fullscreen, &window->request_fullscreen, request_fullscreen);
@@ -2282,6 +3412,367 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     listen_wayland(&handle->events.set_title, &window->title_changed, window_title_changed);
     listen_wayland(&handle->events.set_app_id, &window->app_id_changed, window_app_id_changed);
 }
+
+#if WLR_HAS_XWAYLAND
+static void configure_xwayland(struct window *window, int x, int y, int width, int height) {
+    wlr_xwayland_surface_configure(window->xsurface,
+        x < INT16_MIN ? INT16_MIN : x > INT16_MAX ? INT16_MAX : x,
+        y < INT16_MIN ? INT16_MIN : y > INT16_MAX ? INT16_MAX : y,
+        width < 1 ? 1 : width > UINT16_MAX ? UINT16_MAX : width,
+        height < 1 ? 1 : height > UINT16_MAX ? UINT16_MAX : height);
+}
+
+static struct wlr_box xwayland_window_geometry(const struct window *window) {
+    return (struct wlr_box){.width = window->xsurface->width, .height = window->xsurface->height};
+}
+
+static struct window_size_limits xwayland_window_size_limits(const struct window *window) {
+    const xcb_size_hints_t *hints = window->xsurface->size_hints;
+    struct window_size_limits limits = {.max_width = UINT16_MAX, .max_height = UINT16_MAX};
+    if (hints && (hints->flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE)) {
+        limits.min_width = hints->min_width <= UINT16_MAX ? hints->min_width : UINT16_MAX;
+        limits.min_height = hints->min_height <= UINT16_MAX ? hints->min_height : UINT16_MAX;
+    }
+    if (hints && (hints->flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE)) {
+        if (hints->max_width > 0 && hints->max_width < limits.max_width) {
+            limits.max_width = hints->max_width;
+        }
+        if (hints->max_height > 0 && hints->max_height < limits.max_height) {
+            limits.max_height = hints->max_height;
+        }
+    }
+    return limits;
+}
+
+static void xwayland_window_request_size(struct window *window, int width, int height) {
+    configure_xwayland(window, window->tree->node.x, window->tree->node.y, width, height);
+}
+
+static void xwayland_window_request_resize_box(struct window *window, const struct wlr_box *box) {
+    configure_xwayland(window, box->x, box->y, box->width, box->height);
+    wlr_scene_node_set_position(&window->tree->node, window->xsurface->x, window->xsurface->y);
+    sync_taskbar_output(window);
+}
+
+static void xwayland_window_set_position(struct window *window, int x, int y) {
+    configure_xwayland(window, x, y, window->xsurface->width, window->xsurface->height);
+}
+
+static bool xwayland_window_is_activated(const struct window *window) {
+    return window->xwayland_activated;
+}
+
+static void xwayland_window_set_activated(struct window *window, bool activated) {
+    window->xwayland_activated = activated && !window->server->locked;
+    wlr_xwayland_surface_activate(window->xsurface, window->xwayland_activated);
+}
+
+static struct window_identity xwayland_window_identity(const struct window *window) {
+    return (struct window_identity){.title = window->xsurface->title, .app_id = window->xsurface->class};
+}
+
+static void xwayland_window_request_close(struct window *window) {
+    wlr_xwayland_surface_close(window->xsurface);
+}
+
+static void xwayland_window_set_suspended(struct window *window, bool suspended) {
+    if (suspended && window->xwayland_activated) {
+        xwayland_window_set_activated(window, false);
+    }
+}
+
+static void xwayland_window_set_minimized(struct window *window, bool minimized) {
+    wlr_xwayland_surface_set_minimized(window->xsurface, minimized);
+}
+
+static void xwayland_window_set_maximized(struct window *window, bool maximized) {
+    wlr_xwayland_surface_set_maximized(window->xsurface, maximized, maximized);
+}
+
+static void xwayland_window_set_fullscreen(struct window *window, bool fullscreen) {
+    wlr_xwayland_surface_set_fullscreen(window->xsurface, fullscreen);
+}
+
+static const struct window_ops xwayland_window_ops = {
+    .get_geometry = xwayland_window_geometry,
+    .get_limits = xwayland_window_size_limits,
+    .request_size = xwayland_window_request_size,
+    .request_resize_box = xwayland_window_request_resize_box,
+    .set_position = xwayland_window_set_position,
+    .is_activated = xwayland_window_is_activated,
+    .set_activated = xwayland_window_set_activated,
+    .get_identity = xwayland_window_identity,
+    .request_close = xwayland_window_request_close,
+    .set_suspended = xwayland_window_set_suspended,
+    .set_minimized = xwayland_window_set_minimized,
+    .set_maximized = xwayland_window_set_maximized,
+    .set_fullscreen = xwayland_window_set_fullscreen,
+};
+
+static void place_xwayland_popup(struct window *window) {
+    const struct window *parent = window->xwayland_popup_parent;
+    if (parent && window->tree) {
+        wlr_scene_node_set_position(&window->tree->node,
+            window->xsurface->x - parent->tree->node.x, window->xsurface->y - parent->tree->node.y);
+    }
+}
+
+static void xwayland_set_geometry(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, set_geometry);
+    if (window->xsurface->override_redirect) {
+        place_xwayland_popup(window);
+    } else if (window->tree) {
+        sync_taskbar_output(window);
+    }
+}
+
+static void xwayland_request_configure(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, request_configure);
+    const struct wlr_xwayland_surface_configure_event *event = data;
+    struct wlr_xwayland_surface *surface = window->xsurface;
+    int x = event->mask & XCB_CONFIG_WINDOW_X ? event->x : surface->x;
+    int y = event->mask & XCB_CONFIG_WINDOW_Y ? event->y : surface->y;
+    int width = event->mask & XCB_CONFIG_WINDOW_WIDTH ? event->width : surface->width;
+    int height = event->mask & XCB_CONFIG_WINDOW_HEIGHT ? event->height : surface->height;
+    if (window->tree && window->surface->mapped && !surface->override_redirect) {
+        const struct wlr_box box = window_layout_box(window);
+        if (window->server->grabbed_window == window) {
+            configure_xwayland(window, box.x, box.y, box.width, box.height);
+            return;
+        }
+        if (window->fullscreen || window->maximized) {
+            const struct wlr_box area = window->configured_area;
+            configure_xwayland(window, box.x, box.y,
+                area.width > 0 ? area.width : box.width, area.height > 0 ? area.height : box.height);
+            return;
+        }
+        // X11 may choose its own floating dimensions. The compositor owns placement.
+        x = box.x;
+        y = box.y;
+    }
+    configure_xwayland(window, x, y, width, height);
+}
+
+static void xwayland_tree_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, tree_destroy);
+    window->tree = NULL;
+    window->xwayland_popup_parent = NULL;
+    wl_list_remove(&window->tree_destroy.link);
+}
+
+static void xwayland_window_map(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, map);
+    struct wlr_xwayland_surface *surface = window->xsurface;
+    if (!window->tree) {
+        return;
+    }
+    struct window *parent = surface->parent ? surface->parent->data : NULL;
+    if (parent && (!parent->tree || wl_list_empty(&parent->mapped_link))) {
+        parent = NULL;
+    }
+    if (!surface->override_redirect) {
+        map_window(window, parent, surface->maximized_vert && surface->maximized_horz, surface->fullscreen);
+        return;
+    }
+    if (!parent) {
+        parent = keyboard_focused_window(window->server);
+        if (parent && !parent->xsurface) {
+            parent = NULL;
+        }
+    }
+    if (parent) {
+        window->xwayland_popup_parent = parent;
+        window->tree->node.data = &parent->target;
+        wlr_scene_node_reparent(&window->tree->node, parent->tree);
+        place_xwayland_popup(window);
+        wlr_scene_node_set_enabled(&window->tree->node, true);
+    }
+}
+
+static void xwayland_window_unmap(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, unmap);
+    if (window->server->xwayland_press_window == window) {
+        window->server->xwayland_press_window = NULL;
+    }
+    if (!wl_list_empty(&window->mapped_link)) {
+        unmap_window(window);
+    }
+    window->xwayland_activated = false;
+    if (window->tree) {
+        wlr_scene_node_set_enabled(&window->tree->node, false);
+        if (window->xwayland_popup_parent) {
+            window->xwayland_popup_parent = NULL;
+            window->tree->node.data = &window->target;
+            wlr_scene_node_reparent(&window->tree->node, window->server->layers[WINDOWS]);
+        }
+    }
+}
+
+static void xwayland_override_redirect_changed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, set_override_redirect);
+    if (window->surface && window->surface->mapped && window->tree) {
+        xwayland_window_unmap(&window->unmap, NULL);
+        xwayland_window_map(&window->map, NULL);
+    }
+}
+
+static void xwayland_associate(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, associate);
+    window->surface = window->xsurface->surface;
+    listen_wayland(&window->surface->events.map, &window->map, xwayland_window_map);
+    listen_wayland(&window->surface->events.unmap, &window->unmap, xwayland_window_unmap);
+    window->tree = wlr_scene_tree_create(window->server->layers[WINDOWS]);
+    if (!window->tree) {
+        wl_resource_post_no_memory(window->surface->resource);
+        return;
+    }
+    window->tree->node.data = &window->target;
+    listen_wayland(&window->tree->node.events.destroy, &window->tree_destroy, xwayland_tree_destroyed);
+    wlr_scene_node_set_enabled(&window->tree->node, false);
+    if (!wlr_scene_subsurface_tree_create(window->tree, window->surface)) {
+        wlr_scene_node_destroy(&window->tree->node);
+        wl_resource_post_no_memory(window->surface->resource);
+        return;
+    }
+    if (window->surface->mapped) {
+        xwayland_window_map(&window->map, NULL);
+    }
+}
+
+static void xwayland_detach(struct window *window) {
+    if (!window->surface) {
+        return;
+    }
+    xwayland_window_unmap(&window->unmap, NULL);
+    wl_list_remove(&window->map.link);
+    wl_list_remove(&window->unmap.link);
+    if (window->tree) {
+        wlr_scene_node_destroy(&window->tree->node);
+    }
+    window->surface = NULL;
+}
+
+static void xwayland_dissociate(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, dissociate);
+    xwayland_detach(window);
+}
+
+static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, destroy);
+    xwayland_detach(window);
+    window->xsurface->data = NULL;
+    wl_list_remove(&window->associate.link);
+    wl_list_remove(&window->dissociate.link);
+    wl_list_remove(&window->destroy.link);
+    wl_list_remove(&window->title_changed.link);
+    wl_list_remove(&window->app_id_changed.link);
+    wl_list_remove(&window->request_configure.link);
+    wl_list_remove(&window->request_maximize.link);
+    wl_list_remove(&window->request_fullscreen.link);
+    wl_list_remove(&window->request_minimize.link);
+    wl_list_remove(&window->request_move.link);
+    wl_list_remove(&window->request_resize.link);
+    wl_list_remove(&window->set_geometry.link);
+    wl_list_remove(&window->set_override_redirect.link);
+    free(window);
+}
+
+static void xwayland_request_maximize(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_maximize);
+    if (!wl_list_empty(&window->mapped_link)) {
+        maximize_window(window, window->xsurface->maximized_vert && window->xsurface->maximized_horz);
+    }
+}
+
+static void xwayland_request_fullscreen(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_fullscreen);
+    if (!wl_list_empty(&window->mapped_link)) {
+        fullscreen_window(window, window->xsurface->fullscreen);
+    }
+}
+
+static void xwayland_request_minimize(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, request_minimize);
+    const struct wlr_xwayland_minimize_event *event = data;
+    if (wl_list_empty(&window->mapped_link)) {
+        return;
+    }
+    if (event->minimize) {
+        minimize_window(window);
+    } else if (window->minimized && !window->server->locked && !window->server->focused_layer
+            && window->workspace == window->server->workspace) {
+        activate_task(window);
+    }
+}
+
+static bool begin_xwayland_grab(struct window *window) {
+    struct server *server = window->server;
+    const struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
+    // X11 requests carry no Wayland serial of their own. Match the primary
+    // press delivered to this toplevel and require that it still owns focus.
+    if (server->xwayland_press_window != window || !window->surface
+            || window->xsurface->override_redirect || window->minimized
+            || keyboard_focused_window(server) != window || !pointer->focused_client
+            || pointer->grab_button != BTN_LEFT || wlr_seat_pointer_has_grab(server->seat)
+            || !begin_window_grab(window, pointer->focused_client, server->xwayland_press_serial)) {
+        return false;
+    }
+    server->xwayland_press_window = NULL;
+    return true;
+}
+
+static void xwayland_request_move(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_move);
+    begin_xwayland_grab(window);
+}
+
+static void xwayland_request_resize(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, request_resize);
+    const struct wlr_xwayland_resize_event *event = data;
+    if (valid_resize_edges(event->edges) && begin_xwayland_grab(window)) {
+        start_window_resize(window, event->edges);
+    }
+}
+
+static void new_xwayland_surface(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_xwayland_surface);
+    struct wlr_xwayland_surface *surface = data;
+    struct window *window = calloc(1, sizeof(*window));
+    if (!window) {
+        return;
+    }
+    window->server = server;
+    window->xsurface = surface;
+    window->ops = &xwayland_window_ops;
+    window->target.window = window;
+    surface->data = window;
+    wl_list_init(&window->mapped_link);
+    listen_wayland(&surface->events.associate, &window->associate, xwayland_associate);
+    listen_wayland(&surface->events.dissociate, &window->dissociate, xwayland_dissociate);
+    listen_wayland(&surface->events.destroy, &window->destroy, xwayland_destroy_window);
+    listen_wayland(&surface->events.request_configure, &window->request_configure, xwayland_request_configure);
+    listen_wayland(&surface->events.request_maximize, &window->request_maximize, xwayland_request_maximize);
+    listen_wayland(&surface->events.request_fullscreen, &window->request_fullscreen, xwayland_request_fullscreen);
+    listen_wayland(&surface->events.request_minimize, &window->request_minimize, xwayland_request_minimize);
+    listen_wayland(&surface->events.request_move, &window->request_move, xwayland_request_move);
+    listen_wayland(&surface->events.request_resize, &window->request_resize, xwayland_request_resize);
+    listen_wayland(&surface->events.set_title, &window->title_changed, window_title_changed);
+    listen_wayland(&surface->events.set_class, &window->app_id_changed, window_app_id_changed);
+    listen_wayland(&surface->events.set_geometry, &window->set_geometry, xwayland_set_geometry);
+    listen_wayland(&surface->events.set_override_redirect, &window->set_override_redirect, xwayland_override_redirect_changed);
+}
+#endif
 
 static void fit_popup_to_display(struct popup *popup) {
     struct server *server = popup->server;
@@ -2392,6 +3883,13 @@ static void layer_map(struct wl_listener *listener, void *data) {
     struct layer *exclusive = exclusive_layer(layer->server);
     if (exclusive) {
         focus_layer(layer->server, exclusive);
+    } else if (!layer->server->locked && layer->server->private_desktop_session
+            && layer_of(layer) == OVERLAY
+            && layer->handle->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+            && wl_resource_get_client(layer->handle->resource) == layer->server->panel_client) {
+        // A supervised shell can open a task switcher from its navigation bar.
+        // Give the overlay keyboard focus before the first click inside it.
+        focus_layer(layer->server, layer);
     }
 }
 
@@ -2535,6 +4033,9 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     if (device->swallowed_shortcuts & shortcut) {
         if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
             device->swallowed_shortcuts &= ~shortcut;
+            if (device->server->volume_repeat_device == device && device->server->volume_repeat_key == shortcut) {
+                stop_volume_repeat(device->server);
+            }
         }
         return true;
     }
@@ -2548,8 +4049,15 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL;
     modifiers &= shortcut_modifiers;
     const bool can_navigate = !server->focused_layer || panel_owns_on_demand_focus(server);
+    if (shortcut == CAPTURE_KEY && modifiers == (WLR_MODIFIER_CTRL | WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
+            && server->share_count > 0 && !server->locked) {
+        device->swallowed_shortcuts |= shortcut;
+        stop_all_shares(server);
+        return true;
+    }
     if (shortcut == CAPTURE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
-            && server->capture && !server->locked && (!server->focused_layer || server->capture_window)) {
+            && server->share_count > 0 && !server->locked
+            && (!server->focused_layer || any_active_share(server))) {
         device->swallowed_shortcuts |= shortcut;
         toggle_capture(server);
         return true;
@@ -2591,8 +4099,11 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         select_workspace(server, event->keycode - KEY_1, move_to_workspace);
         return true;
     }
-    const bool switch_backward = shortcut == SWITCH_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
-    const bool switch_window = shortcut == SWITCH_KEY && modifiers == WLR_MODIFIER_LOGO;
+    const uint32_t switch_modifier = modifiers & ~WLR_MODIFIER_SHIFT;
+    const bool switch_key = shortcut == SWITCH_KEY
+        && (switch_modifier == WLR_MODIFIER_LOGO || switch_modifier == WLR_MODIFIER_ALT);
+    const bool switch_backward = switch_key && (modifiers & WLR_MODIFIER_SHIFT);
+    const bool switch_window = switch_key && !switch_backward;
     if (switch_backward && !server->locked && can_navigate) {
         device->swallowed_shortcuts |= shortcut;
         struct window *current = next_workspace_window(server, &server->mapped_windows);
@@ -2607,7 +4118,8 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         }
         return true;
     }
-    const bool close_window = shortcut == CLOSE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
+    const bool close_window = (shortcut == CLOSE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT))
+        || (shortcut == ALT_CLOSE_KEY && modifiers == WLR_MODIFIER_ALT);
     const bool maximize = shortcut == MAXIMIZE_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool fullscreen = shortcut == FULLSCREEN_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool move_display = (shortcut == NEXT_DISPLAY_KEY || shortcut == PREVIOUS_DISPLAY_KEY) && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
@@ -2620,7 +4132,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             return true;
         }
         if (close_window) {
-            wlr_xdg_toplevel_send_close(current->handle);
+            current->ops->request_close(current);
         } else if (maximize) {
             maximize_window(current, !current->maximized);
         } else if (move_display) {
@@ -2644,8 +4156,29 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         }
         return true;
     }
+    if (!server->locked && server->wpctl && modifiers == 0 &&
+            (shortcut & (VOLUME_UP_KEY | VOLUME_DOWN_KEY | MUTE_KEY | MIC_MUTE_KEY))) {
+        enum child_kind kind;
+        switch (shortcut) {
+        case VOLUME_UP_KEY: kind = VOLUME_UP_CHILD; break;
+        case VOLUME_DOWN_KEY: kind = VOLUME_DOWN_CHILD; break;
+        case MUTE_KEY: kind = MUTE_CHILD; break;
+        default: kind = MIC_MUTE_CHILD; break;
+        }
+        device->swallowed_shortcuts |= shortcut;
+        if (shortcut == VOLUME_UP_KEY || shortcut == VOLUME_DOWN_KEY) {
+            start_volume_repeat(device, shortcut);
+        }
+        if (server->audio_pending < sizeof(server->audio_queue) / sizeof(server->audio_queue[0])) {
+            server->audio_queue[server->audio_pending++] = kind;
+            run_pending_audio(server);
+        }
+        return true;
+    }
     const char *program = NULL;
-    if (shortcut == LOCK_KEY && modifiers == WLR_MODIFIER_LOGO && server->locker) {
+    const bool lock_shortcut = shortcut == LOCK_KEY
+        || (shortcut == PLASMA_LOCK_KEY && server->plasma_lock_shortcut);
+    if (lock_shortcut && modifiers == WLR_MODIFIER_LOGO && server->locker) {
         program = server->locker;
     } else if (server->locked) {
         return false;
@@ -2653,28 +4186,74 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         program = server->terminal;
     } else if (shortcut == LAUNCHER_KEY && modifiers == WLR_MODIFIER_LOGO && server->launcher) {
         program = server->launcher;
+    } else if ((shortcut == RUNNER_KEY || shortcut == RUNNER_F2_KEY) &&
+            modifiers == WLR_MODIFIER_ALT && server->runner) {
+        program = server->runner;
     } else if (shortcut == EXIT_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
             && server->session_menu) {
         program = server->session_menu;
     } else if (shortcut != EXIT_KEY || modifiers != (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
-            || !(server->terminal || server->launcher)) {
+            || !(server->exit_shortcut || server->terminal || server->launcher)) {
         return false;
     }
     device->swallowed_shortcuts |= shortcut;
     if (program) {
         enum child_kind kind = APP_CHILD;
-        if (shortcut == LOCK_KEY) {
+        if (lock_shortcut) {
+            if (shortcut == LOCK_KEY && server->locked && !server->sleep_veil &&
+                    (!server->lock || !server->lock_acknowledged) && server->locker_pid) {
+                // A foreground locker can stall before it presents a lock.
+                // Revoke its private client before asking the reaper to replace it.
+                if (server->lock_client) {
+                    wl_client_destroy(server->lock_client);
+                }
+                server->locker_recovery_attempted = false;
+                wlr_log(WLR_INFO, "Retrying the locker while the desktop remains hidden");
+                kill(server->locker_pid, SIGKILL);
+                return true;
+            }
             kind = LOCKER_CHILD;
+        } else if (shortcut == LAUNCHER_KEY) {
+            kind = LAUNCHER_CHILD;
         } else if (shortcut == EXIT_KEY) {
             kind = SESSION_MENU_CHILD;
         }
         start_child(server, program, kind);
-    } else if (server->desktop_session) {
+    } else if (server->desktop_session && !server->exit_shortcut) {
         wlr_log(WLR_INFO, "Session menu unavailable; use the desktop session's Log Out action");
     } else {
         wl_display_terminate(server->display);
     }
     return true;
+}
+
+static bool super_launcher_released(struct device *device, const struct wlr_keyboard_key_event *event) {
+    struct server *server = device->server;
+    if (!server->super_launcher_shortcut || !server->launcher || server->locked) return false;
+
+    if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        const bool tapped = server->super_tap_device == device && server->super_tap_key == event->keycode;
+        if (tapped) server->super_tap_device = NULL;
+        return tapped;
+    }
+
+    const bool another_press = server->super_tap_device != NULL;
+    server->super_tap_device = NULL;
+    if (another_press || (event->keycode != KEY_LEFTMETA && event->keycode != KEY_RIGHTMETA)) {
+        return false;
+    }
+
+    struct device *other;
+    wl_list_for_each(other, &server->devices, link) {
+        if (other->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+        struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(other->handle);
+        for (size_t i = 0; i < keyboard->num_keycodes; i++) {
+            if (other != device || keyboard->keycodes[i] != event->keycode) return false;
+        }
+    }
+    server->super_tap_device = device;
+    server->super_tap_key = event->keycode;
+    return false;
 }
 
 static void keyboard_key(struct wl_listener *listener, void *data) {
@@ -2684,10 +4263,12 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
     // Shortcuts can change focus, so the new client needs this keyboard's state.
     wlr_seat_set_keyboard(device->server->seat, keyboard);
+    const bool launch = super_launcher_released(device, event);
     if (keyboard_shortcut(device, keyboard, event)) {
         return;
     }
     wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
+    if (launch) start_child(device->server, device->server->launcher, LAUNCHER_CHILD);
 }
 
 static void keyboard_modifiers(struct wl_listener *listener, void *data) {
@@ -2704,6 +4285,8 @@ static void detach_touch_device(struct device *device);
 static void device_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct device *device = wl_container_of(listener, device, destroy);
+    if (device->server->super_tap_device == device) device->server->super_tap_device = NULL;
+    if (device->server->volume_repeat_device == device) stop_volume_repeat(device->server);
     if (device->handle->type == WLR_INPUT_DEVICE_KEYBOARD) {
         wl_list_remove(&device->key.link);
         wl_list_remove(&device->modifiers.link);
@@ -2910,10 +4493,26 @@ static bool touch_layout_coordinates(struct device *device, double x, double y,
     return isfinite(*lx) && isfinite(*ly);
 }
 
+static void focus_input_target(struct server *server, struct focus_target *target,
+        struct wlr_surface *surface) {
+    if (server->locked) {
+        if (surface) {
+            focus_lock_surface(server, wlr_surface_get_root_surface(surface));
+        }
+    } else if (target && target->window) {
+        focus_window(server, target->window);
+    } else if (target && target->layer && !exclusive_layer(server)
+            && target->layer->handle->current.keyboard_interactive
+                == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
+        focus_layer(server, target->layer);
+    }
+}
+
 static void touch_down(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_down);
     const struct wlr_touch_down_event *event = data;
     struct server *server = device->server;
+    server->super_tap_device = NULL;
     note_input_activity(server);
     if (find_touch(device, event->touch_id)) {
         return;
@@ -2958,15 +4557,7 @@ static void touch_down(struct wl_listener *listener, void *data) {
     listen_wayland(&node->events.destroy, &contact->node_destroy, touch_node_destroyed);
     listen_wayland(&surface->events.unmap, &contact->surface_unmap, touch_surface_unmapped);
 
-    if (server->locked) {
-        focus_lock_surface(server, wlr_surface_get_root_surface(surface));
-    } else if (target && target->window) {
-        focus_window(server, target->window);
-    } else if (target && target->layer && !exclusive_layer(server)
-            && target->layer->handle->current.keyboard_interactive
-                == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
-        focus_layer(server, target->layer);
-    }
+    focus_input_target(server, target, surface);
 }
 
 static void touch_up(struct wl_listener *listener, void *data) {
@@ -3081,25 +4672,115 @@ static int layout_coordinate(double coordinate) {
 static void resize_window(struct server *server) {
     struct window *window = server->grabbed_window;
     const struct wlr_box origin = server->resize_origin;
-    const struct wlr_xdg_toplevel_state *hint = &window->handle->current;
+    const struct window_size_limits limits = window->ops->get_limits(window);
     double dx = server->cursor->x - server->move_offset_x - origin.x;
     double dy = server->cursor->y - server->move_offset_y - origin.y;
     const uint32_t edges = server->resize_edges;
     int width = origin.width, height = origin.height;
     if (edges & (WLR_EDGE_LEFT | WLR_EDGE_RIGHT)) {
         width = clamp_window_size(origin.width + (edges & WLR_EDGE_LEFT ? -dx : dx),
-            hint->min_width, hint->max_width);
+            limits.min_width, limits.max_width);
     }
     if (edges & (WLR_EDGE_TOP | WLR_EDGE_BOTTOM)) {
         height = clamp_window_size(origin.height + (edges & WLR_EDGE_TOP ? -dy : dy),
-            hint->min_height, hint->max_height);
+            limits.min_height, limits.max_height);
     }
     if (width == server->resize_width && height == server->resize_height) {
         return;
     }
     server->resize_width = width;
     server->resize_height = height;
-    wlr_xdg_toplevel_set_size(window->handle, width, height);
+    if (window->ops->request_resize_box) {
+        struct wlr_box resize = {.x = origin.x, .y = origin.y, .width = width, .height = height};
+        if (edges & WLR_EDGE_LEFT) {
+            resize.x = layout_coordinate((double)origin.x + origin.width - width);
+        }
+        if (edges & WLR_EDGE_TOP) {
+            resize.y = layout_coordinate((double)origin.y + origin.height - height);
+        }
+        window->ops->request_resize_box(window, &resize);
+    } else {
+        window->ops->request_size(window, width, height);
+    }
+}
+
+static void constraint_pointer_focus_changed(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, constraint_pointer_focus);
+    const struct wlr_seat_pointer_focus_change_event *event = data;
+    if (server->pointer_constraint && event->new_surface != server->pointer_constraint->surface) {
+        clear_pointer_constraint(server);
+    }
+}
+
+static void constraint_keyboard_focus_changed(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, constraint_keyboard_focus);
+    const struct wlr_seat_keyboard_focus_change_event *event = data;
+    if (server->pointer_constraint && (!event->new_surface ||
+            wlr_surface_get_root_surface(event->new_surface) !=
+                wlr_surface_get_root_surface(server->pointer_constraint->surface))) {
+        clear_pointer_constraint(server);
+    }
+}
+
+static void pointer_constraint_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, pointer_constraint_destroy);
+    server->pointer_constraint = NULL;
+    wl_list_remove(&server->pointer_constraint_surface_commit.link);
+    wl_list_remove(&listener->link);
+}
+
+static void pointer_constraint_surface_commit_changed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, pointer_constraint_surface_commit);
+    struct wlr_surface *surface = NULL;
+    double sx = 0, sy = 0;
+    pointer_target(server, &surface, &sx, &sy);
+    if (!surface || surface != server->pointer_constraint->surface ||
+            !pixman_region32_contains_point(&server->pointer_constraint->region,
+                layout_coordinate(sx), layout_coordinate(sy), NULL)) {
+        clear_pointer_constraint(server);
+    }
+}
+
+static void update_pointer_constraint(struct server *server, struct wlr_surface *surface,
+        double sx, double sy) {
+    if (!server->pointer_constraints) return;
+    struct wlr_surface *keyboard = server->seat->keyboard_state.focused_surface;
+    if (server->locked || server->grabbed_window || wlr_seat_pointer_has_grab(server->seat) ||
+            !surface || !keyboard ||
+            wlr_surface_get_root_surface(surface) != wlr_surface_get_root_surface(keyboard) ||
+            surface != server->seat->pointer_state.focused_surface) {
+        clear_pointer_constraint(server);
+        return;
+    }
+    if (server->pointer_constraint && server->pointer_constraint->surface != surface) {
+        clear_pointer_constraint(server);
+    }
+    struct wlr_pointer_constraint_v1 *constraint =
+        wlr_pointer_constraints_v1_constraint_for_surface(server->pointer_constraints, surface, server->seat);
+    if (constraint && !pixman_region32_contains_point(&constraint->region,
+            layout_coordinate(sx), layout_coordinate(sy), NULL)) {
+        clear_pointer_constraint(server);
+        return;
+    }
+    if (constraint && !server->pointer_constraint) {
+        server->pointer_constraint = constraint;
+        listen_wayland(&constraint->events.destroy, &server->pointer_constraint_destroy,
+            pointer_constraint_destroyed);
+        listen_wayland(&surface->events.commit, &server->pointer_constraint_surface_commit,
+            pointer_constraint_surface_commit_changed);
+        wlr_pointer_constraint_v1_send_activated(constraint);
+    }
+}
+
+static void new_pointer_constraint(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, new_pointer_constraint);
+    struct wlr_surface *surface = NULL;
+    double sx = 0, sy = 0;
+    pointer_target(server, &surface, &sx, &sy);
+    update_pointer_constraint(server, surface, sx, sy);
 }
 
 static void pointer_motion(struct server *server, uint32_t time) {
@@ -3122,18 +4803,49 @@ static void pointer_motion(struct server *server, uint32_t time) {
     pointer_target(server, &surface, &sx, &sy);
     if (!surface) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
+        clear_pointer_constraint(server);
         wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
         return;
     }
     wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
-    wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
+    update_pointer_constraint(server, surface, sx, sy);
+    if (!server->pointer_constraint ||
+            server->pointer_constraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+        wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
+    }
 }
 
 static void cursor_motion(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, motion);
     note_input_activity(server);
     struct wlr_pointer_motion_event *event = data;
-    wlr_cursor_move(server->cursor, &event->pointer->base, event->delta_x, event->delta_y);
+    struct wlr_surface *surface = NULL;
+    double sx = 0, sy = 0;
+    const bool constrained = server->pointer_constraints &&
+        !wl_list_empty(&server->pointer_constraints->constraints);
+    if (constrained || (server->relative_pointer &&
+            !wl_list_empty(&server->relative_pointer->relative_pointers))) {
+        pointer_target(server, &surface, &sx, &sy);
+        update_pointer_constraint(server, surface, sx, sy);
+    }
+    if (server->relative_pointer && !server->locked && !server->grabbed_window &&
+            !wlr_seat_pointer_has_grab(server->seat)) {
+        // A window or output can move between input events while seat focus is unchanged.
+        if (surface && surface == server->seat->pointer_state.focused_surface) {
+            wlr_relative_pointer_manager_v1_send_relative_motion(server->relative_pointer,
+                server->seat, (uint64_t)event->time_msec * 1000, event->delta_x, event->delta_y,
+                event->unaccel_dx, event->unaccel_dy);
+        }
+    }
+    double dx = event->delta_x, dy = event->delta_y;
+    if (server->pointer_constraint) {
+        if (server->pointer_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) return;
+        double x, y;
+        if (!wlr_region_confine(&server->pointer_constraint->region, sx, sy, sx + dx, sy + dy, &x, &y)) return;
+        dx = x - sx;
+        dy = y - sy;
+    }
+    wlr_cursor_move(server->cursor, &event->pointer->base, dx, dy);
     pointer_motion(server, event->time_msec);
 }
 
@@ -3141,6 +4853,23 @@ static void cursor_absolute_motion(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, absolute_motion);
     note_input_activity(server);
     struct wlr_pointer_motion_absolute_event *event = data;
+    if (server->pointer_constraint) {
+        struct wlr_surface *surface = NULL;
+        double sx = 0, sy = 0;
+        pointer_target(server, &surface, &sx, &sy);
+        update_pointer_constraint(server, surface, sx, sy);
+        if (server->pointer_constraint) {
+            if (server->pointer_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) return;
+            double lx, ly, x, y;
+            wlr_cursor_absolute_to_layout_coords(server->cursor, &event->pointer->base, event->x, event->y, &lx, &ly);
+            if (wlr_region_confine(&server->pointer_constraint->region, sx, sy,
+                    sx + lx - server->cursor->x, sy + ly - server->cursor->y, &x, &y)) {
+                wlr_cursor_move(server->cursor, &event->pointer->base, x - sx, y - sy);
+                pointer_motion(server, event->time_msec);
+            }
+            return;
+        }
+    }
     wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
     pointer_motion(server, event->time_msec);
 }
@@ -3149,26 +4878,42 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
     note_input_activity(server);
     struct wlr_pointer_button_event *event = data;
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) server->super_tap_device = NULL;
+#if WLR_HAS_XWAYLAND
+    struct window *press_window = NULL;
+#endif
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED &&
             !wlr_seat_pointer_has_grab(server->seat)) {
         pointer_motion(server, event->time_msec);
         struct wlr_surface *surface = NULL;
         double sx, sy;
         struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
-        if (server->locked) {
-            if (surface) {
-                focus_lock_surface(server, wlr_surface_get_root_surface(surface));
-            }
-        } else if (target && target->window) {
-            focus_window(server, target->window);
-        } else if (target && target->layer && !exclusive_layer(server)
-                && target->layer->handle->current.keyboard_interactive
-                    == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
-            focus_layer(server, target->layer);
+        focus_input_target(server, target, surface);
+#if WLR_HAS_XWAYLAND
+        if (event->button == BTN_LEFT && !server->locked && !server->grabbed_window && target && target->window
+                && !server->seat->pointer_state.button_count && target->window->xsurface && surface
+                && wlr_surface_get_root_surface(surface) == target->window->surface
+                && server->seat->pointer_state.focused_surface == surface) {
+            press_window = target->window;
+        }
+#endif
+    }
+    const uint32_t serial = wlr_seat_pointer_notify_button(server->seat,
+        event->time_msec, event->button, event->state);
+    bool finish_grab = server->seat->pointer_state.button_count == 0;
+#if WLR_HAS_XWAYLAND
+    if (event->button == BTN_LEFT) {
+        server->xwayland_press_window = serial ? press_window : NULL;
+        server->xwayland_press_serial = serial;
+        if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && server->grabbed_window
+                && server->grabbed_window->xsurface) {
+            finish_grab = true;
         }
     }
-    wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button, event->state);
-    if (server->grabbed_window && server->seat->pointer_state.button_count == 0) {
+#else
+    (void)serial;
+#endif
+    if (server->grabbed_window && finish_grab) {
         finish_window_grab(server);
     }
     if (event->state == WL_POINTER_BUTTON_STATE_RELEASED &&
@@ -3302,17 +5047,92 @@ static void start_drag(struct wl_listener *listener, void *data) {
     }
 }
 
+static void shell_lock_request(struct wl_client *client, struct wl_resource *resource) {
+    struct server *server = wl_resource_get_user_data(resource);
+    if (client == server->panel_client && server->private_desktop_session && server->locker) {
+        start_child(server, server->locker, LOCKER_CHILD);
+    }
+}
+
+static const struct mytop_shell_lock_v1_interface shell_lock_requests = {
+    .lock = shell_lock_request,
+};
+
+static void destroy_shell_lock_resource(struct wl_resource *resource) {
+    wl_list_remove(wl_resource_get_link(resource));
+}
+
+static void bind_shell_lock(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct server *server = data;
+    if (client != server->panel_client) {
+        wl_client_post_implementation_error(client, "Mytop shell lock is restricted to the private desktop session");
+        return;
+    }
+    struct wl_resource *resource = wl_resource_create(client, &mytop_shell_lock_v1_interface, version, id);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &shell_lock_requests, server, destroy_shell_lock_resource);
+    wl_list_insert(&server->shell_lock_resources, wl_resource_get_link(resource));
+    if (version >= MYTOP_SHELL_LOCK_V1_ACTIVE_SINCE_VERSION) {
+        mytop_shell_lock_v1_send_active(resource, server->locked);
+    }
+}
+
+static bool compartment_view_global(const struct wl_global *global) {
+    const char *name = wl_global_get_interface(global)->name;
+    const char *const allowed[] = {
+        "wl_compositor", "wl_subcompositor", "wl_shm", "wl_output", "wl_seat",
+        "xdg_wm_base", "zxdg_decoration_manager_v1", "zxdg_output_manager_v1",
+        "wp_viewporter", "wp_fractional_scale_manager_v1",
+    };
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        if (strcmp(name, allowed[i]) == 0) return true;
+    }
+    return false;
+}
+
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
-    bool capture_global = window_capture_controls_global(server->capture, global);
-    if (window_capture_is_client(server->capture, client)) {
-        return capture_global || wl_global_get_interface(global) == &wl_shm_interface;
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
+        if (client == server->compartment_views[i].client) {
+            return compartment_view_global(global);
+        }
     }
-    if (capture_global) {
+    bool portal_global = (server->portal_output_source && global == server->portal_output_source->global)
+        || (server->portal_copy && global == server->portal_copy->global)
+        || global == server->portal_indicator_manager;
+    if (server->portal_client && client == server->portal_client) {
+        const struct wl_interface *interface = wl_global_get_interface(global);
+        return !server->locked && (portal_global || global == server->output_manager->global
+            || interface == &wl_output_interface || interface == &wl_shm_interface);
+    }
+    if (portal_global) {
         return false;
     }
+    bool capture_client = false;
+    for (size_t i = 0; i < server->share_count; i++) {
+        const struct window_capture *capture = server->shares[i].capture;
+        const bool owns_capture = window_capture_is_client(capture, client);
+        if (window_capture_controls_global(capture, global)) {
+            return !server->locked && owns_capture;
+        }
+        capture_client |= owns_capture;
+    }
+    if (capture_client) {
+        return !server->locked && wl_global_get_interface(global) == &wl_shm_interface;
+    }
+#if WLR_HAS_XWAYLAND
+    if (server->xwayland && server->xwayland->shell_v1 && global == server->xwayland->shell_v1->global) {
+        return server->xwayland->server && client == server->xwayland->server->client;
+    }
+#endif
     if (server->lock_manager && global == server->lock_manager->global) {
         return client == server->lock_client;
+    }
+    if (global == server->shell_lock_global) {
+        return client == server->panel_client;
     }
     if (global == workspace_server_global(server->workspaces)) {
         return client == server->panel_client;
@@ -3330,7 +5150,7 @@ static void lock_client_destroyed(struct wl_listener *listener, void *data) {
     wl_list_remove(&server->lock_client_destroy.link);
 }
 
-static bool attach_lock_client(struct server *server, int fd) {
+static struct wl_client *attach_private_client(struct wl_display *display, int fd, const char *option) {
     struct sockaddr_storage peer;
     socklen_t peer_size = sizeof(peer);
     int type;
@@ -3338,18 +5158,355 @@ static bool attach_lock_client(struct server *server, int fd) {
     if (getpeername(fd, (struct sockaddr *)&peer, &peer_size) < 0 || peer.ss_family != AF_UNIX
             || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) < 0 || type != SOCK_STREAM
             || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
-        wlr_log(WLR_ERROR, "--lock-fd needs a connected Unix stream socket");
+        wlr_log(WLR_ERROR, "%s needs a connected Unix stream socket", option);
+        close(fd);
+        return NULL;
+    }
+    struct wl_client *client = wl_client_create(display, fd);
+    if (!client) {
+        close(fd);
+    }
+    return client;
+}
+
+static void compartment_view_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct compartment_view *view = wl_container_of(listener, view, destroy);
+    view->client = NULL;
+    finish_compartment_start(view, "unavailable");
+    if (view->window) {
+        struct window_share *share = share_for_window(view->server, view->window);
+        if (share) stop_capture(share);
+    }
+    if (view->pid > 0) kill(-view->pid, SIGKILL);
+    wl_list_remove(&view->destroy.link);
+}
+
+static bool attach_compartment_view(struct server *server, struct compartment_view *view) {
+    const int fd = view->fd;
+    view->fd = -1;
+    view->server = server;
+    view->client = attach_private_client(server->display, fd, "--compartment-view-fd");
+    if (!view->client) return false;
+    view->destroy.notify = compartment_view_destroyed;
+    wl_client_add_destroy_listener(view->client, &view->destroy);
+    return true;
+}
+
+static int compartment_start_timeout(void *data) {
+    struct compartment_view *view = data;
+    finish_compartment_start(view, "timeout");
+    if (view->pid > 0) kill(-view->pid, SIGKILL);
+    return 0;
+}
+
+static const char *start_compartment_view(struct server *server, char *id, char *uuid, char *execution,
+        bool serial, const struct sockaddr_un *sender, socklen_t sender_size) {
+    struct compartment_view *view = NULL;
+    for (size_t i = server->compartment_view_count; i < MAX_COMPARTMENT_VIEWS; i++) {
+        struct compartment_view *slot = &server->compartment_views[i];
+        if (slot->pid && slot->serial == serial && strcmp(slot->id, id) == 0 &&
+                strcmp(slot->uuid, uuid) == 0 && strcmp(slot->execution, execution) == 0) {
+            return "duplicate";
+        }
+        if (!view && !slot->pid && !slot->client && !slot->window) {
+            view = slot;
+        }
+    }
+    if (!view) {
+        return "busy";
+    }
+    struct child_process *child = calloc(1, sizeof(*child));
+    if (!child) return "failed";
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0) {
+        free(child);
+        return "failed";
+    }
+    view->fd = pair[0];
+    if (!attach_compartment_view(server, view)) {
+        close(pair[1]);
+        free(child);
+        return "failed";
+    }
+    char *command[6] = {(char *)server->compartment_viewer};
+    size_t next = 1;
+    if (serial) command[next++] = "--serial";
+    command[next++] = id;
+    command[next++] = uuid;
+    command[next] = execution;
+    const int result = spawn_session_client(&child->pid, command, NULL, NULL, pair[0], pair[1], true);
+    close(pair[1]);
+    if (result) {
+        wl_client_destroy(view->client);
+        free(child);
+        wlr_log(WLR_ERROR, "Could not start the compartment viewer: %s", strerror(result));
+        return "failed";
+    }
+    view->pid = child->pid;
+    snprintf(view->id, sizeof(view->id), "%s", id);
+    snprintf(view->uuid, sizeof(view->uuid), "%s", uuid);
+    snprintf(view->execution, sizeof(view->execution), "%s", execution);
+    view->serial = serial;
+    child->compartment_view = view;
+    wl_list_insert(&server->children, &child->link);
+    if (sender_size) {
+        view->requester = *sender;
+        view->requester_size = sender_size;
+    }
+    view->startup_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+        compartment_start_timeout, view);
+    if (!view->startup_timer || wl_event_source_timer_update(view->startup_timer, 35000) < 0) {
+        compartment_start_timeout(view);
+    }
+    return NULL;
+}
+
+static bool valid_compartment_request(const char *id, const char *uuid, const char *execution) {
+    const char *hex = "0123456789abcdef";
+    if (!id || !uuid || !execution || id[0] < 'a' || id[0] > 'z' || strlen(id) > 64
+            || strlen(uuid) != 36 || strlen(execution) != 64
+            || strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(id)
+            || strspn(execution, hex) != 64) return false;
+    for (size_t i = 0; i < 36; i++) {
+        const bool separator = i == 8 || i == 13 || i == 18 || i == 23;
+        if (separator ? uuid[i] != '-' : !strchr(hex, uuid[i])) return false;
+    }
+    return true;
+}
+
+static int handle_compartment_request(int fd, uint32_t mask, void *data) {
+    struct server *server = data;
+    if (!(mask & WL_EVENT_READABLE)) return 0;
+    char record[176];
+    union {
+        struct cmsghdr alignment;
+        char bytes[CMSG_SPACE(sizeof(struct ucred))];
+    } control;
+    struct iovec payload = {.iov_base = record, .iov_len = sizeof(record) - 1};
+    struct sockaddr_un sender = {0};
+    struct msghdr message = {
+        .msg_name = &sender, .msg_namelen = sizeof(sender),
+        .msg_iov = &payload, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
+    };
+    const ssize_t length = recvmsg(fd, &message, MSG_CMSG_CLOEXEC);
+    if (length < 0) return 0;
+    bool authenticated = false;
+    bool unexpected = false;
+    for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level != SOL_SOCKET) {
+            unexpected = true;
+        } else if (header->cmsg_type == SCM_CREDENTIALS && header->cmsg_len == CMSG_LEN(sizeof(struct ucred))) {
+            struct ucred credentials;
+            memcpy(&credentials, CMSG_DATA(header), sizeof(credentials));
+            authenticated = credentials.uid == getuid();
+        } else {
+            unexpected = true;
+            if (header->cmsg_type == SCM_RIGHTS && header->cmsg_len >= CMSG_LEN(0)) {
+                const size_t count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                for (size_t i = 0; i < count; i++) {
+                    int received;
+                    memcpy(&received, CMSG_DATA(header) + i * sizeof(int), sizeof(received));
+                    close(received);
+                }
+            }
+        }
+    }
+    if (!authenticated || unexpected || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+            || memchr(record, '\0', length)) return 0;
+
+    const bool can_reply = sender.sun_family == AF_UNIX && sender.sun_path[0] == '\0'
+        && message.msg_namelen > offsetof(struct sockaddr_un, sun_path) + 1
+        && message.msg_namelen <= sizeof(sender);
+    const char *reply = server->locked ? "locked" : "invalid";
+    if (!server->locked) {
+        record[length] = '\0';
+        char *remainder;
+        char *id = strtok_r(record, " ", &remainder);
+        char *uuid = strtok_r(NULL, " ", &remainder);
+        char *execution = strtok_r(NULL, " ", &remainder);
+        char *mode = strtok_r(NULL, " ", &remainder);
+        if (valid_compartment_request(id, uuid, execution)
+                && (!mode || strcmp(mode, "serial") == 0) && !strtok_r(NULL, " ", &remainder)) {
+            reply = start_compartment_view(server, id, uuid, execution, mode != NULL,
+                &sender, can_reply ? message.msg_namelen : 0);
+        }
+    }
+    // Replies go only to the requester's temporary abstract socket.
+    if (reply && can_reply) {
+        sendto(fd, reply, strlen(reply), MSG_DONTWAIT,
+            (struct sockaddr *)&sender, message.msg_namelen);
+    }
+    return 0;
+}
+
+static bool start_compartment_requests(struct server *server) {
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    if (!runtime || runtime[0] != '/') return false;
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    int length = snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s.compartments",
+        runtime, server->display_socket);
+    if (length < 0 || (size_t)length >= sizeof(address.sun_path)) return false;
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return false;
+    int enabled = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) < 0
+            || bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
         close(fd);
         return false;
     }
-    server->lock_client = wl_client_create(server->display, fd);
-    if (!server->lock_client) {
+    if (chmod(address.sun_path, S_IRUSR | S_IWUSR) == 0) {
+        server->compartment_requests = wl_event_loop_add_fd(wl_display_get_event_loop(server->display),
+            fd, WL_EVENT_READABLE, handle_compartment_request, server);
+    }
+    if (!server->compartment_requests) {
         close(fd);
+        unlink(address.sun_path);
+        return false;
+    }
+    server->compartment_socket = fd;
+    memcpy(server->compartment_socket_path, address.sun_path, length + 1);
+    return true;
+}
+
+static bool attach_lock_client(struct server *server, int fd) {
+    server->lock_client = attach_private_client(server->display, fd, "--lock-fd");
+    if (!server->lock_client) {
         return false;
     }
     server->lock_client_destroy.notify = lock_client_destroyed;
     wl_client_add_destroy_listener(server->lock_client, &server->lock_client_destroy);
     return true;
+}
+
+static void stop_portal_group(struct server *server) {
+    if (server->portal_pid && kill(-server->portal_pid, SIGKILL) < 0 && errno != ESRCH) {
+        wlr_log(WLR_ERROR, "Could not stop the portal process group: %s", strerror(errno));
+    }
+}
+
+static void stop_portal(struct server *server) {
+    if (server->portal_client) {
+        wl_client_destroy(server->portal_client);
+    } else {
+        stop_portal_group(server);
+    }
+}
+
+static void portal_client_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, portal_client_destroy);
+    server->portal_client = NULL;
+    wl_list_remove(&server->portal_client_destroy.link);
+    stop_portal_group(server);
+}
+
+static void destroy_portal_indicator_object(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void release_portal_indicator(struct wl_resource *resource) {
+    struct output *output = wl_resource_get_user_data(resource);
+    if (--output->portal_capture_count == 0) {
+        wlr_scene_node_destroy(&output->portal_indicator->node);
+        output->portal_indicator = NULL;
+    }
+}
+
+static const struct mytop_portal_capture_lease_v1_interface portal_lease_impl = {
+    .destroy = destroy_portal_indicator_object,
+};
+
+static void begin_portal_indicator(struct wl_client *client, struct wl_resource *resource,
+        uint32_t id, struct wl_resource *output_resource) {
+    struct server *server = wl_resource_get_user_data(resource);
+    struct output *output = output_for(server, wlr_output_from_resource(output_resource));
+    if (server->locked || client != server->portal_client || !output) {
+        goto denied;
+    }
+    struct wl_resource *lease = wl_resource_create(client, &mytop_portal_capture_lease_v1_interface, 1, id);
+    if (!lease) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    if (!show_portal_indicator(output)) {
+        wl_resource_destroy(lease);
+        goto denied;
+    }
+    output->portal_capture_count++;
+    wl_resource_set_implementation(lease, &portal_lease_impl, output, release_portal_indicator);
+    return;
+
+denied:
+    wl_resource_post_error(resource, MYTOP_PORTAL_CAPTURE_INDICATOR_V1_ERROR_INDICATOR_UNAVAILABLE,
+        "Cannot show the capture indicator on this output");
+}
+
+static const struct mytop_portal_capture_indicator_v1_interface portal_indicator_impl = {
+    .destroy = destroy_portal_indicator_object,
+    .begin = begin_portal_indicator,
+};
+
+static void bind_portal_indicator(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct server *server = data;
+    if (client != server->portal_client || server->locked) {
+        wl_client_post_implementation_error(client, "The capture indicator is only for the private portal");
+        return;
+    }
+    struct wl_resource *resource = wl_resource_create(client, &mytop_portal_capture_indicator_v1_interface, version, id);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &portal_indicator_impl, server, NULL);
+}
+
+static bool install_portal_capture(struct server *server) {
+    server->portal_output_source = wlr_ext_output_image_capture_source_manager_v1_create(server->display, 1);
+    server->portal_copy = wlr_ext_image_copy_capture_manager_v1_create(server->display, 1);
+    server->portal_indicator_manager = wl_global_create(server->display,
+        &mytop_portal_capture_indicator_v1_interface, 1, server, bind_portal_indicator);
+    return server->portal_output_source && server->portal_copy && server->portal_indicator_manager;
+}
+
+static void start_portal(struct server *server) {
+    if (!server->portal_launcher || !server->portal_copy || server->locked || server->portal_pid ||
+            (server->activation_environment && !server->activation_ready)) {
+        return;
+    }
+    struct child_process *child = calloc(1, sizeof(*child));
+    if (!child) {
+        wlr_log(WLR_ERROR, "Could not track the portal capture launcher");
+        return;
+    }
+    int connection[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
+        wlr_log(WLR_ERROR, "Could not open the private portal capture socket: %s", strerror(errno));
+        free(child);
+        return;
+    }
+    server->portal_client = attach_private_client(server->display, connection[0], "--portal-capture-launcher");
+    if (!server->portal_client) {
+        close(connection[1]);
+        free(child);
+        return;
+    }
+    server->portal_client_destroy.notify = portal_client_destroyed;
+    wl_client_add_destroy_listener(server->portal_client, &server->portal_client_destroy);
+    char *command[] = {(char *)server->portal_launcher, (char *)server->portal_backend, NULL};
+    int result = spawn_session_client(&child->pid, command, server->display_socket, NULL,
+        connection[0], connection[1], true);
+    close(connection[1]);
+    if (result) {
+        stop_portal(server);
+        free(child);
+        wlr_log(WLR_ERROR, "Could not start the portal capture launcher: %s", strerror(result));
+        return;
+    }
+    server->portal_pid = child->pid;
+    wl_list_insert(&server->children, &child->link);
 }
 
 static bool install_session_lock(struct server *server, int fd) {
@@ -3381,6 +5538,41 @@ static bool attach_panel_client(struct server *server, int fd) {
     wl_client_add_destroy_listener(server->panel_client, &server->panel_client_destroy);
     sync_taskbar_windows(server);
     return true;
+}
+
+struct session_exit_child {
+    pid_t pid;
+    const char *name;
+};
+
+static void finish_session_children(struct session_exit_child *children, size_t count) {
+    // Wait for already-signalled children together so adding shares does
+    // not multiply the time the next login must wait.
+    const struct timespec interval = { .tv_nsec = 25 * 1000 * 1000L };
+    for (unsigned attempt = 0; attempt < 50; ++attempt) {
+        bool waiting = false;
+        for (size_t i = 0; i < count; ++i) {
+            pid_t pid = children[i].pid;
+            if (pid <= 0) continue;
+            pid_t result = waitpid(pid, NULL, WNOHANG);
+            if (result == pid || (result < 0 && errno != EINTR)) {
+                children[i].pid = 0;
+                continue;
+            }
+            waiting = true;
+            if (attempt == 39) {
+                wlr_log(WLR_INFO, "%s did not exit after SIGTERM, stopping it", children[i].name);
+                kill(pid, SIGKILL);
+            }
+        }
+        if (!waiting) return;
+        nanosleep(&interval, NULL);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (children[i].pid > 0) {
+            wlr_log(WLR_ERROR, "%s did not finish before logout", children[i].name);
+        }
+    }
 }
 
 static int stop(int signal, void *data) {
@@ -3429,6 +5621,28 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             *lock_fd = fd;
+        } else if (strcmp(name, "--compartment-view-fd") == 0 &&
+                server->compartment_view_count < MAX_COMPARTMENT_VIEWS) {
+            char *end;
+            errno = 0;
+            long fd = strtol(value, &end, 10);
+            if (errno || end == value || *end != '\0' || fd < 3 || fd > INT_MAX) return false;
+            for (size_t j = 0; j < server->compartment_view_count; j++) {
+                if (server->compartment_views[j].fd == fd) return false;
+            }
+            server->compartment_views[server->compartment_view_count++].fd = fd;
+#if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
+        } else if (strcmp(name, "--direct-logind") == 0 && !server->require_direct_logind && strcmp(value, "on") == 0) {
+            server->require_direct_logind = true;
+#endif
+#if WLR_HAS_XWAYLAND
+        } else if (strcmp(name, "--xwayland") == 0 && !server->enable_xwayland) {
+            if (strcmp(value, "on") != 0 && strcmp(value, "auto") != 0) {
+                return false;
+            }
+            server->enable_xwayland = true;
+            server->require_xwayland = strcmp(value, "on") == 0;
+#endif
         } else if (strcmp(name, "--touch-output") == 0 && !server->touch_output) {
             if (!*value) {
                 return false;
@@ -3453,6 +5667,14 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             server->idle_lock_delay_ms = (int)seconds * 1000;
+        } else if (strcmp(name, "--exit-shortcut") == 0 && !server->exit_shortcut && strcmp(value, "on") == 0) {
+            server->exit_shortcut = true;
+        } else if (strcmp(name, "--plasma-lock-shortcut") == 0
+                && !server->plasma_lock_shortcut && strcmp(value, "on") == 0) {
+            server->plasma_lock_shortcut = true;
+        } else if (strcmp(name, "--super-launcher-shortcut") == 0
+                && !server->super_launcher_shortcut && strcmp(value, "on") == 0) {
+            server->super_launcher_shortcut = true;
         } else if (strcmp(name, "--panel-config") == 0 && !server->panel_config) {
             if (!valid_option_file(name, value, R_OK)) {
                 return false;
@@ -3469,21 +5691,45 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->locker = value;
         } else if (strcmp(name, "--terminal") == 0 && !server->terminal) {
             server->terminal = value;
-        } else if (strcmp(name, "--launcher") == 0 && !server->launcher) {
+        } else if (!server->launcher &&
+                (strcmp(name, "--launcher") == 0 || strcmp(name, "--launcher-output") == 0)) {
             server->launcher = value;
+            server->launcher_takes_output = strcmp(name, "--launcher-output") == 0;
+        } else if (strcmp(name, "--runner") == 0 && !server->runner) {
+            server->runner = value;
+        } else if (strcmp(name, "--wpctl") == 0 && !server->wpctl) {
+            server->wpctl = value;
         } else if (strcmp(name, "--panel") == 0 && !server->panel) {
             server->panel = value;
             server->panel_requires_config = true;
         } else if (strcmp(name, "--shell-panel") == 0 && !server->panel) {
             server->panel = value;
+        } else if (strcmp(name, "--polkit-agent") == 0 && !server->polkit_agent && value[0] == '/') {
+            server->polkit_agent = value;
         } else if (strcmp(name, "--notifications") == 0 && !server->notifications) {
             server->notifications = value;
-        } else if (strcmp(name, "--capture-client") == 0 && !server->capture_command) {
-            server->capture_command = value;
+        } else if (strcmp(name, "--capture-client") == 0 &&
+                value[0] == '/' && server->share_count < MAX_WINDOW_SHARES) {
+            for (size_t share = 0; share < server->share_count; share++) {
+                if (strcmp(server->shares[share].command, value) == 0) return false;
+            }
+            server->shares[server->share_count++].command = value;
+        } else if (strcmp(name, "--portal-capture-launcher") == 0 && !server->portal_launcher) {
+            server->portal_launcher = value;
+        } else if (strcmp(name, "--portal-capture-backend") == 0 && !server->portal_backend) {
+            server->portal_backend = value;
+        } else if (strcmp(name, "--compartment-viewer") == 0 && !server->compartment_viewer) {
+            server->compartment_viewer = value;
         } else if (strcmp(name, "--desktop-session") == 0 && !server->desktop_session) {
             server->desktop_session = value;
+        } else if (strcmp(name, "--private-desktop-session") == 0 && !server->desktop_session) {
+            server->desktop_session = value;
+            server->private_desktop_session = true;
         } else if (strcmp(name, "--session-menu") == 0 && !server->session_menu) {
             server->session_menu = value;
+        } else if (strcmp(name, "--confirm-exit") == 0 && !server->session_menu) {
+            server->session_menu = value;
+            server->confirm_session_exit = true;
         } else if (strcmp(name, "--activation-environment") == 0 && !server->activation_environment) {
             server->activation_environment = value;
         } else if (strcmp(name, "--open-home") == 0 && !server->open_home) {
@@ -3496,21 +5742,37 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             return false;
         }
     }
+    for (size_t i = 0; i < server->compartment_view_count; i++) {
+        if (server->compartment_views[i].fd == *lock_fd) return false;
+    }
     return (*lock_fd < 0 || !server->locker)
+        && (!!server->portal_launcher == !!server->portal_backend)
+        && (!server->portal_launcher || *lock_fd >= 0 || server->locker)
         && (!server->idle_lock_delay_ms || server->locker)
+        && (!server->private_desktop_session || !server->panel)
+        && (!server->exit_shortcut || !server->session_menu)
         && (server->panel_requires_config == !!server->panel_config)
         && (!server->panel_style || server->panel_config);
 }
 
 int main(int argc, char *argv[]) {
-    struct server server = {0};
+    struct server server = {.compartment_socket = -1};
     int lock_fd = -1;
     bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
-            "[--launcher PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
-            "[--notifications PATH] [--desktop-session PATH] [--session-menu PATH] [--output-scale FACTOR] [--touch-output NAME] "
-            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]\n");
+            "[--launcher PATH | --launcher-output PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
+            "[--notifications PATH] [--polkit-agent PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
+            "[--session-menu PATH] [--confirm-exit PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--super-launcher-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
+            "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... [--compartment-view-fd FD]... [--compartment-viewer PATH] "
+            "[--portal-capture-launcher PATH --portal-capture-backend PATH]"
+#if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
+            " [--direct-logind on]"
+#endif
+#if WLR_HAS_XWAYLAND
+            " [--xwayland on] [--xwayland auto]"
+#endif
+            "\n");
         return help ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (!server.output_scale) {
@@ -3520,20 +5782,25 @@ int main(int argc, char *argv[]) {
     server.keyboard_repeat_rate = integer_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 0, 100);
     server.keyboard_repeat_delay = integer_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 0, 5000);
     int status = EXIT_FAILURE;
+    struct sleep_logind *sleep = NULL;
     bool listening = false;
+    char preferred_connector[128];
     wl_list_init(&server.devices);
     wl_list_init(&server.touch_contacts);
     wl_list_init(&server.mapped_windows);
     wl_list_init(&server.outputs);
     wl_list_init(&server.layer_surfaces);
     wl_list_init(&server.lock_surfaces);
+    wl_list_init(&server.shell_lock_resources);
     wl_list_init(&server.children);
     server.display = wl_display_create();
     if (!server.display) {
         return status;
     }
     struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
-    struct wlr_backend *backend = wlr_backend_autocreate(loop, NULL);
+    struct wlr_session *direct_session = NULL;
+    struct wlr_backend *backend = server.require_direct_logind
+        ? direct_logind_backend_create(loop, &direct_session) : wlr_backend_autocreate(loop, NULL);
     if (!backend) {
         goto cleanup;
     }
@@ -3566,6 +5833,7 @@ int main(int argc, char *argv[]) {
             || !server.idle_notifier || !server.idle_inhibit) {
         goto cleanup;
     }
+    server.relative_pointer = wlr_relative_pointer_manager_v1_create(server.display);
     wlr_cursor_attach_output_layout(server.cursor, server.layout);
     wlr_cursor_set_xcursor(server.cursor, server.cursor_theme, "default");
     struct wlr_xdg_shell *xdg = wlr_xdg_shell_create(server.display, 6);
@@ -3573,22 +5841,33 @@ int main(int argc, char *argv[]) {
     struct wlr_cursor_shape_manager_v1 *cursor_shape = wlr_cursor_shape_manager_v1_create(server.display, 1);
     struct wlr_xdg_foreign_registry *foreign_registry = wlr_xdg_foreign_registry_create(server.display);
     struct wlr_xdg_decoration_manager_v1 *decorations = wlr_xdg_decoration_manager_v1_create(server.display);
-    struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 4);
+    struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(server.display, 5);
+    struct wlr_compositor *compositor;
     if (!xdg || !server.activation || !cursor_shape || !decorations || !layer_shell || !foreign_registry
             || !wlr_xdg_foreign_v2_create(server.display, foreign_registry)
-            || !wlr_compositor_create(server.display, 5, server.renderer)
+            || !(compositor = wlr_compositor_create(server.display, 5, server.renderer))
             || !wlr_subcompositor_create(server.display)
             || !wlr_viewporter_create(server.display)
             || !wlr_fractional_scale_manager_v1_create(server.display, 1)
             || !wlr_data_device_manager_create(server.display)
             || !wlr_primary_selection_v1_device_manager_create(server.display)
-            || !wlr_xdg_output_manager_v1_create(server.display, server.layout)) {
+            || !(server.output_manager = wlr_xdg_output_manager_v1_create(server.display, server.layout))) {
+        goto cleanup;
+    }
+    server.output_config = output_config_load();
+    server.output_order = output_order_create(server.display,
+        output_config_primary(preferred_connector, sizeof(preferred_connector)));
+    if (!server.output_order) {
         goto cleanup;
     }
     if ((lock_fd >= 0 || server.locker) && !install_session_lock(&server, lock_fd)) {
         goto cleanup;
     }
-    if (server.panel) {
+    if (server.portal_launcher && !install_portal_capture(&server)) {
+        wlr_log(WLR_ERROR, "Could not initialize the private portal capture connection");
+        goto cleanup;
+    }
+    if (server.panel || server.private_desktop_session) {
         server.taskbar = wlr_foreign_toplevel_manager_v1_create(server.display);
         if (!server.taskbar) {
             wlr_log(WLR_ERROR, "Could not create the panel taskbar interface");
@@ -3598,15 +5877,46 @@ int main(int argc, char *argv[]) {
         if (!server.workspaces) {
             wlr_log(WLR_ERROR, "Could not create the panel workspace interface");
         }
-    }
-    if (server.capture_command) {
-        server.capture = window_capture_create(server.display, capture_ended, &server);
-        if (!server.capture) {
+        if (server.private_desktop_session && (!server.taskbar || !server.workspaces)) {
             goto cleanup;
         }
     }
-    if (server.lock_manager || server.workspaces || server.taskbar || server.capture) {
+    if (server.private_desktop_session && server.locker) {
+        server.shell_lock_global = wl_global_create(server.display, &mytop_shell_lock_v1_interface, 2,
+            &server, bind_shell_lock);
+        if (!server.shell_lock_global) {
+            goto cleanup;
+        }
+    }
+    for (size_t i = 0; i < server.share_count; i++) {
+        struct window_share *share = &server.shares[i];
+        share->server = &server;
+        share->capture = window_capture_create(server.display, capture_ended, share);
+        if (!share->capture) {
+            goto cleanup;
+        }
+    }
+#if WLR_HAS_XWAYLAND
+    if (server.enable_xwayland) {
+        server.xwayland = wlr_xwayland_create(server.display, compositor, true);
+        if (!server.xwayland) {
+            wlr_log(WLR_ERROR, "Could not initialize XWayland");
+            if (server.require_xwayland) {
+                goto cleanup;
+            }
+        } else {
+            server.x11_display = server.xwayland->display_name;
+            wlr_xwayland_set_seat(server.xwayland, server.seat);
+            listen_wayland(&server.xwayland->events.new_surface, &server.new_xwayland_surface, new_xwayland_surface);
+        }
+    }
+#endif
+    if (server.lock_manager || server.workspaces || server.taskbar || server.share_count > 0
+            || server.portal_copy || server.x11_display || server.compartment_view_count > 0 || server.compartment_viewer) {
         wl_display_set_global_filter(server.display, filter_global, &server);
+    }
+    for (size_t i = 0; i < server.compartment_view_count; i++) {
+        if (!attach_compartment_view(&server, &server.compartment_views[i])) goto cleanup;
     }
 
     listen_wayland(&backend->events.new_output, &server.new_output, new_output);
@@ -3620,6 +5930,15 @@ int main(int argc, char *argv[]) {
     listen_wayland(&xdg->events.new_popup, &server.new_popup, new_popup);
     listen_wayland(&layer_shell->events.new_surface, &server.new_layer, new_layer);
     listen_wayland(&server.layout->events.change, &server.layout_change, layout_changed);
+    server.pointer_constraints = wlr_pointer_constraints_v1_create(server.display);
+    if (server.pointer_constraints) {
+        listen_wayland(&server.pointer_constraints->events.new_constraint,
+            &server.new_pointer_constraint, new_pointer_constraint);
+        listen_wayland(&server.seat->pointer_state.events.focus_change,
+            &server.constraint_pointer_focus, constraint_pointer_focus_changed);
+        listen_wayland(&server.seat->keyboard_state.events.focus_change,
+            &server.constraint_keyboard_focus, constraint_keyboard_focus_changed);
+    }
     listen_wayland(&server.cursor->events.motion, &server.motion, cursor_motion);
     listen_wayland(&server.cursor->events.motion_absolute, &server.absolute_motion, cursor_absolute_motion);
     listen_wayland(&server.cursor->events.button, &server.button, cursor_button);
@@ -3641,6 +5960,24 @@ int main(int argc, char *argv[]) {
     if (!server.display_socket || !wlr_backend_start(backend)) {
         goto cleanup;
     }
+    if (server.compartment_viewer && !start_compartment_requests(&server)) {
+        wlr_log(WLR_ERROR, "Could not start the compartment request socket");
+    }
+    if (!wl_list_empty(&server.outputs)) {
+        wlr_log(WLR_INFO, "Display layout after backend startup:");
+        struct output *output;
+        wl_list_for_each(output, &server.outputs, link) {
+            if (output->handle->enabled) {
+                log_output_configuration(&server, output->handle);
+            }
+        }
+    }
+    if (direct_session) {
+        sleep = server.locker ? sleep_logind_create(loop, direct_session, &server) : NULL;
+        if (!sleep) {
+            wlr_log(WLR_ERROR, "Mytop suspend delay is unavailable; use the manual locker before sleep");
+        }
+    }
     if (server.idle_lock_delay_ms) {
         server.idle_lock_timer = wl_event_loop_add_timer(loop, lock_on_idle, &server);
         if (!server.idle_lock_timer) {
@@ -3648,7 +5985,11 @@ int main(int argc, char *argv[]) {
         }
         reset_idle_lock(&server);
     }
+    wlr_log(WLR_INFO, "Mytop compositor listening on %s", server.display_socket);
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
+    if (server.x11_display) {
+        printf("DISPLAY=%s\n", server.x11_display);
+    }
     fflush(stdout);
     if (server.activation_environment) {
         server.activation_timer = wl_event_loop_add_timer(loop, finish_activation, &server);
@@ -3669,6 +6010,18 @@ int main(int argc, char *argv[]) {
     status = server.desktop_session_status;
 
 cleanup:
+    if (server.compartment_requests) wl_event_source_remove(server.compartment_requests);
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
+        finish_compartment_start(&server.compartment_views[i], "unavailable");
+    }
+    if (server.compartment_socket >= 0) close(server.compartment_socket);
+    server.compartment_socket = -1;
+    if (server.compartment_socket_path[0]) unlink(server.compartment_socket_path);
+    sleep_logind_destroy(sleep);
+    stop_volume_repeat(&server);
+    if (server.audio_timer) {
+        wl_event_source_remove(server.audio_timer);
+    }
     if (server.activation_timer) {
         wl_event_source_remove(server.activation_timer);
     }
@@ -3682,29 +6035,59 @@ cleanup:
     if (status != EXIT_SUCCESS && server.desktop_session_status == 0) {
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
-    if (server.locker_pid) {
-        kill(server.locker_pid, SIGTERM);
+    struct session_exit_child retiring[MAX_WINDOW_SHARES + MAX_COMPARTMENT_VIEWS + 9] = {
+        { server.desktop_session_pid, "Desktop shell" },
+        { server.polkit_agent_pid, "Desktop authentication agent" },
+        { server.audio_pid, "Audio shortcut" },
+        { server.locker_pid, "Session locker" },
+        { server.panel_pid, "Desktop panel" },
+        { server.notifications_pid, "Notifications daemon" },
+        { server.session_menu_pid, "Session menu" },
+    };
+    size_t retiring_count = 7;
+    for (size_t i = 0; i < retiring_count; i++) {
+        if (retiring[i].pid > 0) kill(retiring[i].pid, SIGTERM);
     }
-    if (server.panel_pid) {
-        kill(server.panel_pid, SIGTERM);
-    }
-    if (server.notifications_pid) {
-        kill(server.notifications_pid, SIGTERM);
-    }
-    if (server.desktop_session_pid) {
-        kill(server.desktop_session_pid, SIGTERM);
-    }
-    if (server.session_menu_pid) {
-        kill(server.session_menu_pid, SIGTERM);
-    }
+    retiring[retiring_count++] = (struct session_exit_child){ server.activation_pid, "Desktop activation helper" };
+    retiring[retiring_count++] = (struct session_exit_child){ server.portal_pid, "ScreenCast backend" };
     cancel_touches(&server);
-    stop_capture(&server);
-    if (server.capture_stop_timer) {
-        wl_event_source_remove(server.capture_stop_timer);
-        server.capture_stop_timer = NULL;
-        kill(server.capture_pid, SIGKILL);
+    stop_portal(&server);
+    stop_all_shares(&server);
+    for (size_t i = 0; i < server.share_count; i++) {
+        struct window_share *share = &server.shares[i];
+        if (share->stop_timer) {
+            wl_event_source_remove(share->stop_timer);
+            share->stop_timer = NULL;
+        }
+        if (share->pid > 0) {
+            kill(-share->pid, SIGKILL);
+        }
+        retiring[retiring_count++] = (struct session_exit_child){ share->pid, "Window sharing client" };
+    }
+#if WLR_HAS_XWAYLAND
+    if (server.xwayland) {
+        wl_list_remove(&server.new_xwayland_surface.link);
+        wlr_xwayland_destroy(server.xwayland);
+        server.xwayland = NULL;
+    }
+#endif
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
+        const pid_t pid = server.compartment_views[i].pid;
+        if (pid <= 0) continue;
+        kill(-pid, SIGKILL);
+        retiring[retiring_count++] = (struct session_exit_child){pid, "Compartment viewer"};
+    }
+    clear_pointer_constraint(&server);
+    if (server.pointer_constraints) {
+        wl_list_remove(&server.new_pointer_constraint.link);
+        wl_list_remove(&server.constraint_pointer_focus.link);
+        wl_list_remove(&server.constraint_keyboard_focus.link);
     }
     wl_display_destroy_clients(server.display);
+    for (size_t i = 0; i < server.compartment_view_count; i++) {
+        if (server.compartment_views[i].fd >= 0) close(server.compartment_views[i].fd);
+    }
+    finish_session_children(retiring, retiring_count);
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server.children, link) {
         wl_list_remove(&child->link);
@@ -3714,7 +6097,12 @@ cleanup:
         wl_list_remove(&server.new_lock.link);
     }
     wl_display_set_global_filter(server.display, NULL, NULL);
-    window_capture_destroy(server.capture);
+    if (server.portal_indicator_manager) {
+        wl_global_destroy(server.portal_indicator_manager);
+    }
+    for (size_t i = 0; i < server.share_count; i++) {
+        window_capture_destroy(server.shares[i].capture);
+    }
     workspace_server_destroy(server.workspaces);
     if (listening) {
         wl_list_remove(&server.new_output.link);
@@ -3742,6 +6130,8 @@ cleanup:
     if (backend) {
         wlr_backend_destroy(backend);
     }
+    output_order_destroy(server.output_order);
+    output_config_destroy(server.output_config);
     if (server.cursor) {
         wlr_cursor_destroy(server.cursor);
     }
