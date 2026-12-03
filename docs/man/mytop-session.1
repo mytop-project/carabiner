@@ -1,0 +1,28 @@
+.TH MYTOP-SESSION 1
+.SH NAME
+mytop-session \- launch an Onii Lavender or Lilac preview session
+.SH SYNOPSIS
+.B mytop-session
+.RB { --native-lavender | --native-lilac }
+.SH DESCRIPTION
+This reference covers the OniiDroid wiring launcher at revision
+db309e89ef77d31e05af832597e017629300b576.
+Use the display manager entries for graphical sign-in.
+.TP
+.B --native-lavender
+Select the KDE Plasma desktop shell plugin.
+.TP
+.B --native-lilac
+Check for the mobile shell, select the KDE Plasma Mobile shell plugin
+and continue through the Lavender launcher.
+.SH SESSION BOUNDARIES
+The launcher requires an absolute, user-owned XDG_RUNTIME_DIR.
+A pre-existing display or a backend outside the direct DRM choices selects
+the nested profile before the compositor is started. The launcher uses a
+separate profile for mobile and starts the preview with a private D-Bus session.
+.SH RECOVERY
+Startup prerequisites can cause the launcher to exit. To return to stock KDE,
+select the stock session in the display manager when the greeter is available.
+.SH SOURCE
+See desktop-linux/mytop-session, desktop-linux/mytop-native-lavender.desktop
+and desktop-linux/mytop-lavender-env in OniiDroid at the revision above.
