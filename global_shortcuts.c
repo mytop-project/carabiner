@@ -1,6 +1,7 @@
 #include "global_shortcuts.h"
 
 #include <stdlib.h>
+#include <sys/types.h>
 #include <string.h>
 
 #include "mytop-global-shortcuts-v1-server-protocol.h"
