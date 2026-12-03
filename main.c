@@ -223,6 +223,7 @@ struct server {
     const char *desktop_session, *session_menu;
     bool private_desktop_session;
     bool exit_shortcut, plasma_lock_shortcut, super_launcher_shortcut;
+    bool confirm_session_exit;
     struct device *super_tap_device;
     uint32_t super_tap_key;
     const char *notifications, *polkit_agent, *activation_environment, *open_home;
@@ -1491,6 +1492,9 @@ static void set_locked(struct server *server, bool locked) {
     if (locked) {
         server->super_tap_device = NULL;
         stop_volume_repeat(server);
+        if (server->confirm_session_exit && server->session_menu_pid) {
+            kill(server->session_menu_pid, SIGTERM);
+        }
         server->audio_pending = 0;
         if (server->audio_pid > 0) {
             kill(server->audio_pid, SIGKILL);
@@ -1679,6 +1683,11 @@ static void start_child(struct server *server, const char *path, enum child_kind
             command[3] = "--style";
             command[4] = (char *)server->panel_style;
         }
+    } else if (kind == SESSION_MENU_CHILD && server->confirm_session_exit) {
+        command[1] = "--title";
+        command[2] = "Sign out";
+        command[3] = "--yesno";
+        command[4] = "Sign out of this session and return to the login screen?";
     } else if (kind == ACTIVATION_ENVIRONMENT_CHILD) {
         command[1] = "--systemd";
         command[2] = "WAYLAND_DISPLAY";
@@ -2134,6 +2143,10 @@ static int reap_children(int signal, void *data) {
             server->portal_restart_pending = false;
         } else if (server->session_menu_pid == child->pid) {
             server->session_menu_pid = 0;
+            if (server->confirm_session_exit && !server->locked && exited == child->pid &&
+                    WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0) {
+                wl_display_terminate(server->display);
+            }
             if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
                 wlr_log(WLR_ERROR, "Session menu exited with status %d", WEXITSTATUS(child_status));
             } else if (exited == child->pid && WIFSIGNALED(child_status)) {
@@ -5710,6 +5723,9 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->private_desktop_session = true;
         } else if (strcmp(name, "--session-menu") == 0 && !server->session_menu) {
             server->session_menu = value;
+        } else if (strcmp(name, "--confirm-exit") == 0 && !server->session_menu) {
+            server->session_menu = value;
+            server->confirm_session_exit = true;
         } else if (strcmp(name, "--activation-environment") == 0 && !server->activation_environment) {
             server->activation_environment = value;
         } else if (strcmp(name, "--open-home") == 0 && !server->open_home) {
@@ -5743,7 +5759,7 @@ int main(int argc, char *argv[]) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH | --launcher-output PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--polkit-agent PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
-            "[--session-menu PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--super-launcher-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
+            "[--session-menu PATH] [--confirm-exit PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--super-launcher-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... [--compartment-view-fd FD]... [--compartment-viewer PATH] "
             "[--portal-capture-launcher PATH --portal-capture-backend PATH]"
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
