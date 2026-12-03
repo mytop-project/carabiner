@@ -13,6 +13,7 @@ BuildRequires:  meson
 BuildRequires:  pkgconfig(libdrm)
 BuildRequires:  pkgconfig(libsystemd)
 BuildRequires:  pkgconfig(pixman-1)
+BuildRequires:  pkgconfig(wayland-client)
 BuildRequires:  pkgconfig(wayland-protocols) >= 1.39
 BuildRequires:  pkgconfig(wayland-scanner)
 BuildRequires:  pkgconfig(wayland-server)
@@ -122,6 +123,9 @@ cp %{SOURCE2} wlroots/protocol/
 %build
 %meson -Dwlroots_source_dir="$PWD/wlroots"
 %meson_build
+
+%check
+%meson_test
 
 %install
 %meson_install

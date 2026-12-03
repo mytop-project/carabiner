@@ -6,6 +6,7 @@ wlroots = dependency('wlroots-0.19', version: ['>=0.19.0', '<0.20.0'])
 xkbcommon = dependency('xkbcommon')
 libdrm = dependency('libdrm')
 pixman = dependency('pixman-1')
+wayland_client = dependency('wayland-client')
 systemd = dependency('libsystemd', required: false)
 scanner = find_program('wayland-scanner')
 cc = meson.get_compiler('c')
@@ -119,6 +120,32 @@ output_order_code = custom_target(
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+kde_output_device_xml = files('protocols/kde-output-device-v2.xml')
+kde_output_management_xml = files('protocols/kde-output-management-v2.xml')
+kde_output_server_headers = []
+kde_output_client_headers = []
+kde_output_code = []
+foreach protocol : [['device', kde_output_device_xml], ['management', kde_output_management_xml]]
+  kde_output_server_headers += custom_target(
+    'kde-output-' + protocol[0] + '-server-header',
+    input: protocol[1],
+    output: 'kde-output-' + protocol[0] + '-v2-server-protocol.h',
+    command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+  )
+  kde_output_client_headers += custom_target(
+    'kde-output-' + protocol[0] + '-client-header',
+    input: protocol[1],
+    output: 'kde-output-' + protocol[0] + '-v2-client-protocol.h',
+    command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+  )
+  kde_output_code += custom_target(
+    'kde-output-' + protocol[0] + '-code',
+    input: protocol[1],
+    output: 'kde-output-' + protocol[0] + '-v2-protocol.c',
+    command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+  )
+endforeach
+
 shell_lock_header = custom_target(
   'shell-lock-header',
   input: 'mytop-shell-lock-v1.xml',
@@ -135,11 +162,29 @@ shell_lock_code = custom_target(
 executable(
   'mytop-compositor',
   ['main.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
-   'window_capture.c', 'output_config.c', 'output_order.c',
+   'window_capture.c', 'output_config.c', 'output_order.c', 'output_management.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
-   portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers,
+   portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
+   + kde_output_server_headers + kde_output_code,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, systemd],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : []),
   install: true,
+)
+
+# Protocol tests on wlroots' headless backend. Run with `meson test`.
+test_c_args = ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L']
+output_management_test = executable(
+  'test-output-management',
+  ['tests/test_output_management.c', 'output_management.c']
+    + kde_output_server_headers + kde_output_client_headers + kde_output_code,
+  dependencies: [wayland_server, wayland_client, wlroots],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test(
+  'output-management',
+  output_management_test,
+  env: {'WLR_BACKENDS': 'headless', 'WLR_RENDERER': 'pixman', 'WLR_RENDERER_ALLOW_SOFTWARE': '1'},
+  timeout: 60,
 )
