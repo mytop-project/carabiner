@@ -782,21 +782,25 @@ static void log_output_configuration(struct server *server, struct wlr_output *o
 static void output_request_state(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, request_state);
     const struct wlr_output_event_request_state *event = data;
-    if (output->server->locked && (output->deferred_enable
-            || ((event->state->committed & WLR_OUTPUT_STATE_ENABLED)
-                && event->state->enabled != output->handle->enabled))) {
-        // A backend disable can cancel a pending hotplug enable. A geometry-only
-        // request does not carry an enabled value.
-        if (event->state->committed & WLR_OUTPUT_STATE_ENABLED) {
-            output->deferred_enable = event->state->enabled;
+    const bool changes_enabled = (event->state->committed & WLR_OUTPUT_STATE_ENABLED) != 0;
+    if (output->server->locked) {
+        if (changes_enabled && !event->state->enabled) {
+            // Turning a display off cannot reveal the desktop. Honor the backend
+            // request now and cancel any pending enable from an earlier hotplug.
+            output->deferred_enable = false;
+        } else if (output->deferred_enable ||
+                (changes_enabled && !output->handle->enabled)) {
+            if (changes_enabled) {
+                output->deferred_enable = true;
+            }
+            return;
         }
-        return;
     }
     if (!wlr_output_commit_state(output->handle, event->state)) {
         wlr_log(WLR_ERROR, "Could not apply requested state for %s", output->handle->name);
         return;
     }
-    if (!output->server->locked && (event->state->committed & WLR_OUTPUT_STATE_ENABLED)) {
+    if (!output->server->locked && changes_enabled) {
         // A fresh backend decision supersedes an enable that failed at unlock.
         output->deferred_enable = false;
     }
