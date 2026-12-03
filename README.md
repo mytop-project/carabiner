@@ -347,3 +347,9 @@ sleep veil stays in place until the authenticated logind service reports
 that sleep preparation has ended. The session log reports when the delay
 is armed. If logind reports no usable delay or denies the request, Mytop
 logs that manual locking is required.
+
+On equipment that powers an existing output down on suspend, verify that
+the first frame after wake shows only the lock screen or a blank background.
+Unlock and confirm that layout, scale and running applications are restored.
+A newly attached display can wait until unlock. A wake-commit failure
+leaves that output off and reports the display name in the session log.
