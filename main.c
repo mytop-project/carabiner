@@ -49,6 +49,7 @@
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_switch.h>
 #include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
@@ -69,6 +70,8 @@
 #include "output_config.h"
 #include "output_management.h"
 #include "global_shortcuts.h"
+#include "form_factor.h"
+#include "mytop-form-factor-v1-server-protocol.h"
 #include "mytop-global-shortcuts-v1-server-protocol.h"
 #include "output_order.h"
 #include "session_process.h"
@@ -207,6 +210,8 @@ struct server {
     struct output_order *output_order;
     struct output_management *output_management;
     struct global_shortcuts *global_shortcuts;
+    struct form_factor *form_factor;
+    struct wl_list tablet_switches;
     struct output_config *output_config;
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
@@ -312,6 +317,15 @@ struct device {
     bool touch_output_unavailable;
     struct wl_listener key, modifiers, destroy;
     struct wl_listener touch_down, touch_up, touch_motion, touch_cancel, touch_frame;
+};
+
+// A switch device (lid, tablet mode). It only counts for the form factor once
+// it has reported a tablet-mode state.
+struct tablet_switch {
+    struct server *server;
+    struct wl_list link;
+    bool reported, on;
+    struct wl_listener toggle, destroy;
 };
 
 struct touch_contact {
@@ -1150,7 +1164,7 @@ static enum output_management_tier output_management_tier_of(void *data, const s
 
 // Audit item G2: key grabs for the session's global shortcut host. Only the
 // private shell connection (and the helper it passes the socket to) may bind.
-static struct wl_client *global_shortcuts_authorized(void *data) {
+static struct wl_client *private_shell_client(void *data) {
     const struct server *server = data;
     return server->private_desktop_session ? server->panel_client : NULL;
 }
@@ -3216,7 +3230,10 @@ static void map_window(struct window *window, struct window *parent_window,
     position_window(window,
         box.x + display_relative_offset(x_offset, 0, box.width, geometry.width),
         box.y + display_relative_offset(y_offset, 0, box.height, geometry.height));
-    if (initially_maximized) {
+    // Under the touch profile a new top-level window fills the screen.
+    const bool touch_profile = !parent_window && !server->locked && server->form_factor
+        && form_factor_profile(server->form_factor) == FORM_FACTOR_PROFILE_TOUCH;
+    if (initially_maximized || touch_profile) {
         maximize_window(window, true);
     }
     if (initially_fullscreen) {
@@ -4115,6 +4132,30 @@ static void new_layer(struct wl_listener *listener, void *data) {
     listen_wayland(&handle->events.destroy, &layer->destroy, layer_destroy);
 }
 
+// Audit item G3: tells the form factor module what input hardware exists.
+static void update_form_factor_inputs(struct server *server) {
+    if (!server->form_factor) {
+        return;
+    }
+    struct form_factor_inputs inputs = {0};
+    const struct device *device;
+    wl_list_for_each(device, &server->devices, link) {
+        if (device->handle->type == WLR_INPUT_DEVICE_POINTER) {
+            inputs.pointer_devices++;
+        } else if (device->handle->type == WLR_INPUT_DEVICE_TOUCH) {
+            inputs.touch_devices++;
+        }
+    }
+    const struct tablet_switch *tablet_switch;
+    wl_list_for_each(tablet_switch, &server->tablet_switches, link) {
+        if (tablet_switch->reported) {
+            inputs.has_tablet_switch = true;
+            inputs.tablet_switch_on |= tablet_switch->on;
+        }
+    }
+    form_factor_set_inputs(server->form_factor, &inputs);
+}
+
 static void update_seat_devices(struct server *server) {
     uint32_t capabilities = 0;
     struct wlr_keyboard *keyboard = NULL;
@@ -4133,6 +4174,7 @@ static void update_seat_devices(struct server *server) {
             }
         }
     }
+    update_form_factor_inputs(server);
     if (keyboard != old_keyboard) {
         wlr_seat_set_keyboard(server->seat, keyboard);
     }
@@ -4452,9 +4494,42 @@ static void device_destroy(struct wl_listener *listener, void *data) {
     free(device);
 }
 
+static void tablet_switch_toggled(struct wl_listener *listener, void *data) {
+    struct tablet_switch *tablet_switch = wl_container_of(listener, tablet_switch, toggle);
+    const struct wlr_switch_toggle_event *event = data;
+    if (event->switch_type != WLR_SWITCH_TYPE_TABLET_MODE) {
+        return;
+    }
+    tablet_switch->reported = true;
+    tablet_switch->on = event->switch_state == WLR_SWITCH_STATE_ON;
+    update_form_factor_inputs(tablet_switch->server);
+}
+
+static void tablet_switch_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tablet_switch *tablet_switch = wl_container_of(listener, tablet_switch, destroy);
+    struct server *server = tablet_switch->server;
+    wl_list_remove(&tablet_switch->toggle.link);
+    wl_list_remove(&tablet_switch->destroy.link);
+    wl_list_remove(&tablet_switch->link);
+    free(tablet_switch);
+    update_form_factor_inputs(server);
+}
+
 static void new_input(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_input);
     struct wlr_input_device *handle = data;
+    if (handle->type == WLR_INPUT_DEVICE_SWITCH) {
+        struct tablet_switch *tablet_switch = calloc(1, sizeof(*tablet_switch));
+        if (tablet_switch) {
+            tablet_switch->server = server;
+            wl_list_insert(&server->tablet_switches, &tablet_switch->link);
+            listen_wayland(&wlr_switch_from_input_device(handle)->events.toggle,
+                &tablet_switch->toggle, tablet_switch_toggled);
+            listen_wayland(&handle->events.destroy, &tablet_switch->destroy, tablet_switch_destroyed);
+        }
+        return;
+    }
     if (handle->type != WLR_INPUT_DEVICE_KEYBOARD && handle->type != WLR_INPUT_DEVICE_POINTER
             && handle->type != WLR_INPUT_DEVICE_TOUCH) {
         return;
@@ -5286,6 +5361,10 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     if (server->lock_manager && global == server->lock_manager->global) {
         return client == server->lock_client;
     }
+    bool form_factor_visible = false;
+    if (form_factor_filter_global(server->form_factor, client, global, &form_factor_visible)) {
+        return form_factor_visible;
+    }
     if (global == server->shell_lock_global) {
         return client == server->panel_client;
     }
@@ -5945,6 +6024,7 @@ int main(int argc, char *argv[]) {
     bool listening = false;
     char preferred_connector[128];
     wl_list_init(&server.devices);
+    wl_list_init(&server.tablet_switches);
     wl_list_init(&server.touch_contacts);
     wl_list_init(&server.mapped_windows);
     wl_list_init(&server.outputs);
@@ -6067,11 +6147,19 @@ int main(int argc, char *argv[]) {
     if (server.private_desktop_session) {
         const struct global_shortcuts_host shortcuts_host = {
             .data = &server,
-            .authorized_client = global_shortcuts_authorized,
+            .authorized_client = private_shell_client,
             .locked = global_shortcuts_locked,
         };
         server.global_shortcuts = global_shortcuts_create(server.display, &shortcuts_host);
         if (!server.global_shortcuts) {
+            goto cleanup;
+        }
+        const struct form_factor_host form_factor_host = {
+            .data = &server,
+            .authorized_client = private_shell_client,
+        };
+        server.form_factor = form_factor_create(server.display, &form_factor_host);
+        if (!server.form_factor) {
             goto cleanup;
         }
     }
@@ -6314,7 +6402,11 @@ cleanup:
         wl_list_remove(&server.request_start_drag.link);
         wl_list_remove(&server.start_drag.link);
     }
+    // Input devices are destroyed later and still call into the form factor.
+    form_factor_destroy(server.form_factor);
+    server.form_factor = NULL;
     global_shortcuts_destroy(server.global_shortcuts);
+    server.global_shortcuts = NULL;
     output_management_destroy(server.output_management);
     if (backend) {
         wlr_backend_destroy(backend);

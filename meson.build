@@ -164,7 +164,7 @@ shell_lock_code = custom_target(
 private_server_headers = []
 private_client_headers = []
 private_code = []
-foreach name : ['mytop-global-shortcuts-v1']
+foreach name : ['mytop-global-shortcuts-v1', 'mytop-form-factor-v1']
   private_server_headers += custom_target(
     name + '-server-header',
     input: name + '.xml',
@@ -189,7 +189,7 @@ executable(
   'mytop-compositor',
   ['main.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'output_order.c', 'output_management.c',
-   'global_shortcuts.c',
+   'global_shortcuts.c', 'form_factor.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
@@ -225,3 +225,13 @@ global_shortcuts_test = executable(
   include_directories: include_directories('.'),
 )
 test('global-shortcuts', global_shortcuts_test, timeout: 60)
+
+form_factor_test = executable(
+  'test-form-factor',
+  ['tests/test_form_factor.c', 'form_factor.c'] + private_server_headers
+    + private_client_headers + private_code,
+  dependencies: [wayland_server, wayland_client],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('form-factor', form_factor_test, timeout: 60)
