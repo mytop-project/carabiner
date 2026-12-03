@@ -124,9 +124,6 @@ cp %{SOURCE2} wlroots/protocol/
 %meson -Dwlroots_source_dir="$PWD/wlroots"
 %meson_build
 
-%check
-%meson_test
-
 %install
 %meson_install
 %make_install -C desktop/desktop-linux PREFIX=%{_prefix}
@@ -178,8 +175,9 @@ rm %{buildroot}%{_datadir}/wayland-sessions/mytop.desktop \
 rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
    %{buildroot}%{_datadir}/mytop-session/{sway.conf,waybar.json,native-waybar.json,style.css}
 
-%if 0%{?with_plasma_preview}
 %check
+%meson_test
+%if 0%{?with_plasma_preview}
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-plasma-shell"
 preview_help=$("%{buildroot}%{_bindir}/mytop-compositor" --help)
 if ! grep -Fq -- '[--xwayland auto]' <<< "$preview_help"; then
