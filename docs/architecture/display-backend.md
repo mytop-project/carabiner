@@ -4,6 +4,12 @@ The compositor selects a backend during startup. With no explicit backend flag, 
 
 On builds with Xwayland, `--xwayland auto` allows startup to continue if Xwayland creation fails. With `--xwayland on`, that failure ends startup. This choice governs X11 application support within the selected compositor session. [Xwayland initialization](../../main.c#L5900)
 
+## Wiring launcher policy
+
+The pinned preview launcher resolves nested versus direct intent before invoking Carabiner. A nonempty inherited display address, or a backend selection outside the direct DRM choices, selects the nested profile. The launcher requests `--direct-logind on` when lock-before-sleep is enabled and its prerequisites hold. The direct-logind option is therefore a separate observation from a greeter login or a direct GPU session. Record the actual launch arguments and backend evidence. [Launcher profile selection](https://github.com/mytop-project/oniidroid/blob/db309e89ef77d31e05af832597e017629300b576/desktop-linux/mytop-session#L110-L158) · [Launcher backend policy](https://github.com/mytop-project/oniidroid/blob/db309e89ef77d31e05af832597e017629300b576/desktop-linux/mytop-session#L245-L301) · [Wiring compositor startup](https://github.com/mytop-project/carabiner/blob/b1431b1eb7e3608ed4054ee1a0c70283fb6b6c8f/main.c#L5916-L5923)
+
+For a non-nested preview, the default Xwayland policy requests optional Xwayland when the executable and compositor support are available. The nested preview skips that automatic request. Explicitly requiring Xwayland causes startup to fail if the executable, option support, or initialization is unavailable. [Launcher Xwayland policy](https://github.com/mytop-project/oniidroid/blob/db309e89ef77d31e05af832597e017629300b576/desktop-linux/mytop-session#L275-L301) · [Wiring compositor initialization](https://github.com/mytop-project/carabiner/blob/b1431b1eb7e3608ed4054ee1a0c70283fb6b6c8f/main.c#L6032-L6045)
+
 Returning to stock KDE is a separate session selection at the greeter. After signing out, choose the corresponding stock entry. If a preview attempt returns to the greeter, record that result before trying stock. [Session entries](../guides/lavender-lilac.md#choose-a-session) · [Troubleshooting](../guides/preview-session-troubleshooting.md)
 
 ## Evidence for a candidate

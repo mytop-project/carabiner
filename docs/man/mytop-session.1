@@ -20,6 +20,18 @@ The launcher requires an absolute, user-owned XDG_RUNTIME_DIR.
 A pre-existing display or a backend outside the direct DRM choices selects
 the nested profile before the compositor is started. The launcher uses a
 separate profile for mobile and starts the preview with a private D-Bus session.
+.SH ENVIRONMENT
+.TP
+.B MYTOP_NATIVE_XWAYLAND
+Select auto (the default), 0 (disabled), or 1 (required).
+Auto requests optional Xwayland for a non-nested preview when the Xwayland
+executable and compositor option are available.
+.TP
+.B MYTOP_NATIVE_LOCK_BEFORE_SLEEP
+Use 0 to disable or 1 to require direct logind for lock-before-sleep.
+If unset, a host mytop/lock-before-sleep file opts in for a non-nested
+preview. An explicit request without the required direct login or
+compositor option ends startup.
 .SH RECOVERY
 Startup prerequisites can cause the launcher to exit. To return to stock KDE,
 select the stock session in the display manager when the greeter is available.
