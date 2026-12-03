@@ -188,6 +188,12 @@ and the public socket never see them).
   500 ms debounce and an override. Under the touch profile new top-level
   windows open maximized. A switch is recognised from its first event, and
   docked is never detected, only requested.
+* `mytop_virtual_keyboard_v1`: on-screen keyboard state. The shell reports
+  whether a keyboard program is available and enabled; the compositor adds
+  whether the focused client has an enabled `zwp_text_input_v3` (now served to
+  applications) and derives active and visible: a keyboard that stops being
+  active is hidden. It draws and starts nothing, and carries no input-method
+  traffic, so `plasma-keyboard` (input-method v1) still cannot type through it.
 
 The Qt helper that hosts `KGlobalAccelD`, the D-Bus facade for unmodified
 consumers and the Plasma-side patches are separate work. Nothing here has been
