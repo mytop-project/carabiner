@@ -47,18 +47,21 @@ def setting(output):
 
 
 def convert(snapshot):
-    connected = [row for row in snapshot["outputs"] if row["connected"] is True]
+    outputs = snapshot["outputs"]
+    if any(type(row.get("connected")) is not bool for row in outputs):
+        raise ValueError("Expected a boolean connection state for each display")
+    connected = [row for row in outputs if row["connected"]]
     if len({connector_name(row) for row in connected}) != len(connected):
         raise ValueError("Expected unique names for the connected displays")
-    if any(type(row.get("enabled", True)) is not bool for row in connected):
+    if any(type(row.get("enabled")) is not bool for row in connected):
         raise ValueError("Expected a boolean enabled state for each connected display")
-    active = [row for row in connected if row.get("enabled", True)]
+    active = [row for row in connected if row["enabled"]]
     if not active:
         raise ValueError("Expected at least one active display")
     if any(row.get("replicationSource", 0) or row.get("clones") for row in active):
         raise ValueError("Lavender cannot preserve mirrored displays")
     settings = [
-        setting(row) if row.get("enabled", True) else f"{connector_name(row)} disabled"
+        setting(row) if row["enabled"] else f"{connector_name(row)} disabled"
         for row in connected
     ]
     # Some snapshots report coincident displays without explicit clone metadata.
