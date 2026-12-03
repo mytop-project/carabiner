@@ -245,7 +245,9 @@ struct server {
     bool portal_restart_pending;
     pid_t locker_pid, panel_pid, notifications_pid, polkit_agent_pid;
     pid_t audio_pid;
-    struct wl_event_source *audio_timer;
+    struct wl_event_source *audio_timer, *volume_repeat_timer;
+    struct device *volume_repeat_device;
+    uint32_t volume_repeat_key;
     unsigned audio_queue[16];
     size_t audio_pending;
     pid_t desktop_session_pid, session_menu_pid;
@@ -1475,10 +1477,20 @@ static void note_input_activity(struct server *server) {
 static void recover_panel(struct server *server);
 static void start_portal(struct server *server);
 
+static void stop_volume_repeat(struct server *server) {
+    if (server->volume_repeat_timer) {
+        wl_event_source_remove(server->volume_repeat_timer);
+        server->volume_repeat_timer = NULL;
+    }
+    server->volume_repeat_device = NULL;
+    server->volume_repeat_key = 0;
+}
+
 static void set_locked(struct server *server, bool locked) {
     if (locked && !server->locked) server->locker_recovery_attempted = false;
     if (locked) {
         server->super_tap_device = NULL;
+        stop_volume_repeat(server);
         server->audio_pending = 0;
         if (server->audio_pid > 0) {
             kill(server->audio_pid, SIGKILL);
@@ -1965,6 +1977,36 @@ static void run_pending_audio(struct server *server) {
                 kill(server->audio_pid, SIGKILL);
             }
         }
+    }
+}
+
+static int repeat_volume_shortcut(void *data) {
+    struct server *server = data;
+    if (server->locked || (server->desktop_session && !server->desktop_session_pid)) {
+        stop_volume_repeat(server);
+        return 0;
+    }
+    if (!server->audio_pid && !server->audio_pending) {
+        server->audio_queue[server->audio_pending++] =
+            server->volume_repeat_key == VOLUME_UP_KEY ? VOLUME_UP_CHILD : VOLUME_DOWN_CHILD;
+        run_pending_audio(server);
+    }
+    if (wl_event_source_timer_update(server->volume_repeat_timer, 120) != 0) {
+        stop_volume_repeat(server);
+    }
+    return 0;
+}
+
+static void start_volume_repeat(struct device *device, uint32_t key) {
+    struct server *server = device->server;
+    stop_volume_repeat(server);
+    struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
+    server->volume_repeat_timer = wl_event_loop_add_timer(loop, repeat_volume_shortcut, server);
+    if (!server->volume_repeat_timer) return;
+    server->volume_repeat_device = device;
+    server->volume_repeat_key = key;
+    if (wl_event_source_timer_update(server->volume_repeat_timer, 450) != 0) {
+        stop_volume_repeat(server);
     }
 }
 
@@ -3966,6 +4008,9 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     if (device->swallowed_shortcuts & shortcut) {
         if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
             device->swallowed_shortcuts &= ~shortcut;
+            if (device->server->volume_repeat_device == device && device->server->volume_repeat_key == shortcut) {
+                stop_volume_repeat(device->server);
+            }
         }
         return true;
     }
@@ -4100,6 +4145,9 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             server->audio_queue[server->audio_pending++] = kind;
             run_pending_audio(server);
         }
+        if (shortcut == VOLUME_UP_KEY || shortcut == VOLUME_DOWN_KEY) {
+            start_volume_repeat(device, shortcut);
+        }
         return true;
     }
     const char *program = NULL;
@@ -4213,6 +4261,7 @@ static void device_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct device *device = wl_container_of(listener, device, destroy);
     if (device->server->super_tap_device == device) device->server->super_tap_device = NULL;
+    if (device->server->volume_repeat_device == device) stop_volume_repeat(device->server);
     if (device->handle->type == WLR_INPUT_DEVICE_KEYBOARD) {
         wl_list_remove(&device->key.link);
         wl_list_remove(&device->modifiers.link);
@@ -5941,6 +5990,7 @@ cleanup:
     server.compartment_socket = -1;
     if (server.compartment_socket_path[0]) unlink(server.compartment_socket_path);
     sleep_logind_destroy(sleep);
+    stop_volume_repeat(&server);
     if (server.audio_timer) {
         wl_event_source_remove(server.audio_timer);
     }
