@@ -223,7 +223,7 @@ struct server {
     const char *desktop_session, *session_menu;
     bool private_desktop_session;
     bool exit_shortcut, plasma_lock_shortcut, super_launcher_shortcut;
-    bool confirm_session_exit;
+    bool confirm_session_exit, session_exit_cancelled;
     struct device *super_tap_device;
     uint32_t super_tap_key;
     const char *notifications, *polkit_agent, *activation_environment, *open_home;
@@ -1493,6 +1493,7 @@ static void set_locked(struct server *server, bool locked) {
         server->super_tap_device = NULL;
         stop_volume_repeat(server);
         if (server->confirm_session_exit && server->session_menu_pid) {
+            server->session_exit_cancelled = true;
             kill(server->session_menu_pid, SIGTERM);
         }
         server->audio_pending = 0;
@@ -1766,6 +1767,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
     } else if (kind == ACTIVATION_ENVIRONMENT_CHILD) {
         server->activation_pid = child->pid;
     } else if (kind == SESSION_MENU_CHILD) {
+        server->session_exit_cancelled = false;
         server->session_menu_pid = child->pid;
     }
     if (child->audio_shortcut) {
@@ -2143,11 +2145,13 @@ static int reap_children(int signal, void *data) {
             server->portal_restart_pending = false;
         } else if (server->session_menu_pid == child->pid) {
             server->session_menu_pid = 0;
-            if (server->confirm_session_exit && !server->locked && exited == child->pid &&
+            if (server->confirm_session_exit && !server->session_exit_cancelled && !server->locked &&
+                    exited == child->pid &&
                     WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0) {
                 wl_display_terminate(server->display);
             }
-            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
+            if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0 &&
+                    !(server->confirm_session_exit && WEXITSTATUS(child_status) == 1)) {
                 wlr_log(WLR_ERROR, "Session menu exited with status %d", WEXITSTATUS(child_status));
             } else if (exited == child->pid && WIFSIGNALED(child_status)) {
                 wlr_log(WLR_ERROR, "Session menu was terminated by signal %d", WTERMSIG(child_status));
