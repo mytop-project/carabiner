@@ -119,7 +119,7 @@ jobs:
           fi
           cp "$top"/RPMS/noarch/mytop-container-agent-vm-[0-9]*.rpm repository/
           if test "$plasma_preview" = 1; then
-            cp "$top"/RPMS/*/mytop-plasma-session-[0-9]*.rpm repository/
+            cp "$top"/RPMS/*/lavender-session-[0-9]*.rpm repository/
           fi
           printf 'mytop-compositor %s\ndroidtop %s\nmytop-containers %s\n' "$GITHUB_SHA" \
             "$DESKTOP_REVISION" "$CONTAINERS_REVISION" > repository/source-revisions.txt
@@ -128,15 +128,58 @@ jobs:
         run: |
           set -eu
           if test "$(rpm -E '%fedora')" = 45; then
-            dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install mytop-plasma-session
+            # Stock Plasma first, as on the host. Lavender's own Plasma pieces are
+            # built by the Plasma Workspace workflow, so a stub of that package
+            # (only its name, version and plasmashell path) stands in here.
+            dnf -y install plasma-workspace plasma-desktop rpm-build
+            rpm -qa --qf '%{NAME}\n' | grep -E '^(plasma-|libplasma|libkworkspace|kwin|kf6-)' | sort > stock-names
+            rpm -Va $(cat stock-names) > verify-before || true
+            rpm -q $(cat stock-names) --qf '[%{FILENAMES}\n]' | sort -u > stock-files
+            rpm -q $(cat stock-names) --provides | sed 's/ .*//' | sort -u > stock-provides
+            stub=$(mktemp -d)
+            mkdir -p "$stub/SPECS"
+            cat > "$stub/SPECS/stub.spec" <<'SPEC'
+          Name: lavender-plasma-workspace
+          Version: 6.8.3
+          Release: 0.ci.stub
+          Summary: CI stub of the Lavender Plasma pieces built by the Plasma Workspace workflow
+          License: GPL-2.0-or-later
+          BuildArch: noarch
+          AutoReqProv: no
+          %description
+          Stands in for the real package so the session package can be installed in CI.
+          %install
+          install -D -m 755 /dev/stdin %{buildroot}/usr/lib/lavender/bin/plasmashell <<'EOS'
+          #!/bin/sh
+          exit 0
+          EOS
+          %files
+          /usr/lib/lavender/bin/plasmashell
+          SPEC
+            rpmbuild -bb --define "_topdir $stub" "$stub/SPECS/stub.spec"
+            cp "$stub"/RPMS/noarch/lavender-plasma-workspace-*.rpm "$stub/"
+            dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$stub"/lavender-plasma-workspace-*.rpm lavender-session
             if rpm -q lxqt-session; then
               printf '%s\n' 'The Plasma preview must install without LXQt.' >&2
               exit 1
             fi
+            # Lavender must leave every stock Plasma package untouched and share nothing with it.
+            rpm -Va $(cat stock-names) > verify-after || true
+            diff verify-before verify-after
+            rpm -ql lavender-session mytop-compositor mytop-session-common | sort -u > mytop-files
+            if comm -12 stock-files mytop-files | grep .; then echo 'Lavender session files overlap stock Plasma.' >&2; exit 1; fi
+            rpm -q --provides lavender-session mytop-compositor mytop-session-common | sed 's/ .*//' | sort -u > mytop-provides
+            if comm -12 stock-provides mytop-provides | grep .; then echo 'Lavender session provides stock capabilities.' >&2; exit 1; fi
+            rpm -q --conflicts --obsoletes lavender-session mytop-compositor mytop-session-common
+            others=$(ls /usr/share/wayland-sessions | grep -vx 'plasma.desktop' || true)
+            printf 'Non-stock session entries: %s\n' "$others"
+            test "$others" = mytop-native-plasma.desktop
             test -r /usr/share/wayland-sessions/mytop-native-plasma.desktop
+            grep -Fx 'TryExec=/usr/lib/lavender/bin/plasmashell' /usr/share/wayland-sessions/mytop-native-plasma.desktop
             test -x /usr/share/mytop-session/mytop-plasma-shell
             test -x /usr/share/mytop-session/mytop-plasma-launcher
-            test -r /usr/share/xdg-desktop-portal/mytop-plasma-portals.conf
+            test -r /usr/share/mytop-session/mytop-plasma-env
+            test -r /usr/lib/lavender/share/xdg-desktop-portal/mytop-plasma-portals.conf
             command -v Xwayland
             compositor_help=$(mytop-compositor --help)
             if ! printf '%s\n' "$compositor_help" | grep -Fq -- '--xwayland auto'; then

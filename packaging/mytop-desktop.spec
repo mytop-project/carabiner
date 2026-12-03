@@ -1,3 +1,5 @@
+%global lavender_prefix %{_prefix}/lib/lavender
+
 Name:           mytop-compositor
 Version:        0.1
 Release:        %{build_release}.unstable%{?dist}
@@ -35,7 +37,6 @@ Requires:       foot
 Requires:       qt6-qtwayland
 Requires:       swaylock
 Requires:       xdg-utils
-Recommends:     mytop-container-tools
 
 %description -n mytop-session-common
 Shared session launcher and compositor-granted Windowcast launcher.
@@ -48,6 +49,7 @@ Requires:       lxqt-qtplugin
 Requires:       lxqt-runner
 Requires:       lxqt-session
 Requires:       pcmanfm-qt
+Recommends:     mytop-container-tools
 Recommends:     xdg-desktop-portal-lxqt
 Recommends:     xdg-desktop-portal-gtk
 
@@ -56,13 +58,16 @@ Display manager entry and session files for running the LXQt desktop
 on the native Mytop compositor.
 
 %if 0%{?with_plasma_preview}
-%package -n mytop-plasma-session
+%package -n lavender-session
 Summary:        Lavender desktop preview based on KDE Plasma
+Obsoletes:      mytop-plasma-session < 0.1-14
 Requires:       mytop-session-common = %{version}-%{release}
+# Lavender's own Plasma pieces. Stock Plasma, KDE Frameworks, Qt and the KDE
+# applications are consumed as installed, and nothing here replaces them.
+Requires:       lavender-plasma-workspace >= 6.8.3
 Requires:       kdialog
 Requires:       plasma-desktop
 Requires:       plasma-pa
-Requires:       plasma-workspace
 Requires:       /usr/bin/busctl
 Requires:       /usr/bin/kreadconfig6
 Requires:       /usr/bin/wpctl
@@ -72,11 +77,14 @@ Recommends:     fuzzel
 Recommends:     plasma-nm
 Requires:       xorg-x11-server-Xwayland
 
-%description -n mytop-plasma-session
+%description -n lavender-session
 Lavender is a desktop environment preview based on KDE Plasma and part of
 Onii Rainbow by Onii Mediaworks. This package includes the Lavender login
 entry, branding, launchers, and portal settings for the Carabiner
-compositor. KDE Plasma retains its upstream credits and licensing.
+compositor. It starts only Lavender's own Plasma files from
+%{lavender_prefix}, on a private D-Bus session with private configuration
+roots, and leaves a stock Plasma session of the same user untouched.
+KDE Plasma retains its upstream credits and licensing.
 %endif
 
 %package -n mytop-container-tools
@@ -126,7 +134,7 @@ cp %{SOURCE2} wlroots/protocol/
 
 %install
 %meson_install
-%make_install -C desktop/desktop-linux PREFIX=%{_prefix}
+%make_install -C desktop/desktop-linux PREFIX=%{_prefix} LAVENDER_PREFIX=%{lavender_prefix}
 %if 0%{?with_plasma_preview}
 # Plasma Login Manager passes Exec to a shell wrapper that splits it on spaces.
 # The Fedora bindir has no spaces, so it needs no Desktop Entry quoting.
@@ -138,15 +146,17 @@ preview_entry=%{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.deskt
 grep -Fx 'Exec=%{_bindir}/mytop-session --native-plasma' "$preview_entry"
 grep -Fx 'Name=Lavender (Preview)' "$preview_entry"
 grep -Fx 'Icon=mytop-preview' "$preview_entry"
-grep -Fx 'TryExec=plasmashell' "$preview_entry"
+grep -Fx 'TryExec=%{lavender_prefix}/bin/plasmashell' "$preview_entry"
 grep -Fx 'DesktopNames=Mytop-Plasma;Mytop;KDE;' "$preview_entry"
 test -x %{buildroot}%{_bindir}/mytop-session
 test -x %{buildroot}%{_bindir}/mytop-compositor
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-plasma-shell
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-plasma-launcher
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-plasma-lock
+test -r %{buildroot}%{_datadir}/mytop-session/mytop-plasma-env
+grep -Fx 'lavender_prefix=%{lavender_prefix}' %{buildroot}%{_datadir}/mytop-session/mytop-plasma-env
 test -s %{buildroot}%{_datadir}/mytop-session/lavender-wallpaper.svg
-test -s %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf
+test -s %{buildroot}%{lavender_prefix}/share/xdg-desktop-portal/mytop-plasma-portals.conf
 test -s %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
 %endif
 %if 0%{?with_obs_capture_draft}
@@ -162,7 +172,8 @@ install -m 644 packaging/portal-capture-draft/mytop-plasma-screencast-portals.co
 %endif
 %if ! 0%{?with_plasma_preview}
 rm -f %{buildroot}%{_datadir}/wayland-sessions/mytop-native-plasma.desktop \
-   %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf \
+   %{buildroot}%{_prefix}/lib/lavender/share/xdg-desktop-portal/mytop-plasma-portals.conf \
+   %{buildroot}%{_datadir}/mytop-session/mytop-plasma-env \
    %{buildroot}%{_datadir}/mytop-session/mytop-plasma-shell \
    %{buildroot}%{_datadir}/mytop-session/mytop-plasma-launcher \
    %{buildroot}%{_datadir}/mytop-session/mytop-plasma-lock \
@@ -179,6 +190,8 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
 %meson_test
 %if 0%{?with_plasma_preview}
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-plasma-shell"
+/bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-plasma-env"
+/bin/sh -n "%{buildroot}%{_bindir}/mytop-session"
 preview_help=$("%{buildroot}%{_bindir}/mytop-compositor" --help)
 if ! grep -Fq -- '[--xwayland auto]' <<< "$preview_help"; then
     printf '%s\n' 'The Fedora Plasma preview requires a compositor built with XWayland support.' >&2
@@ -204,16 +217,20 @@ fi
 %{_datadir}/xdg-desktop-portal/mytop-lxqt-portals.conf
 
 %if 0%{?with_plasma_preview}
-%files -n mytop-plasma-session
+%files -n lavender-session
 %license desktop/LICENSE
 %{_bindir}/lavender-display-layout
+%{_datadir}/mytop-session/mytop-plasma-env
 %{_datadir}/mytop-session/mytop-plasma-shell
 %{_datadir}/mytop-session/mytop-plasma-launcher
 %{_datadir}/mytop-session/mytop-plasma-lock
 %{_datadir}/mytop-session/lavender-wallpaper.svg
 %{_datadir}/wayland-sessions/mytop-native-plasma.desktop
 %{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
-%{_datadir}/xdg-desktop-portal/mytop-plasma-portals.conf
+%dir %{lavender_prefix}
+%dir %{lavender_prefix}/share
+%dir %{lavender_prefix}/share/xdg-desktop-portal
+%{lavender_prefix}/share/xdg-desktop-portal/mytop-plasma-portals.conf
 %endif
 
 %files -n mytop-container-tools
