@@ -3,8 +3,11 @@
 
 import argparse
 import json
+import os
+from pathlib import Path
 import re
 import sys
+import tempfile
 
 
 ROTATION = {1: 0, 2: 90, 4: 180, 8: 270}
@@ -68,15 +71,38 @@ def convert(snapshot):
     return "\n".join(settings), primary[0]
 
 
+def install_new(layout):
+    base = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    if not base.is_absolute():
+        base = Path.home() / ".config"
+    directory = base / "mytop"
+    override = directory / "primary-output"
+    if os.path.lexists(override):
+        raise ValueError(f"An existing primary display override was kept at {override}")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = directory / "output-layout"
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory) as staged:
+        staged.write(layout + "\n")
+        staged.flush()
+        # Publish the complete file without replacing an existing layout.
+        os.link(staged.name, target)
+    return target
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("part", choices=("output-layout", "primary-output"))
+    parser.add_argument("part", choices=("output-layout", "primary-output", "install-new"))
     args = parser.parse_args()
     try:
         layout, primary = convert(json.load(sys.stdin))
-    except (KeyError, TypeError, ValueError, OverflowError) as error:
-        parser.exit(1, f"Could not convert Plasma display settings: {error}\n")
-    print(layout if args.part == "output-layout" else primary)
+        if args.part == "install-new":
+            print(f"Saved the Lavender layout to {install_new(layout)}")
+        else:
+            print(layout if args.part == "output-layout" else primary)
+    except FileExistsError as error:
+        parser.exit(1, f"Kept the existing Lavender layout: {error.filename2 or error.filename}\n")
+    except (KeyError, TypeError, ValueError, OverflowError, OSError) as error:
+        parser.exit(1, f"Could not prepare Lavender display settings: {error}\n")
 
 
 if __name__ == "__main__":
