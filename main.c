@@ -783,6 +783,11 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     struct output *output = wl_container_of(listener, output, request_state);
     const struct wlr_output_event_request_state *event = data;
     const bool changes_enabled = (event->state->committed & WLR_OUTPUT_STATE_ENABLED) != 0;
+    if (output->server->locked &&
+            (event->state->committed & (WLR_OUTPUT_STATE_BUFFER | WLR_OUTPUT_STATE_LAYERS))) {
+        wlr_log(WLR_ERROR, "Refusing a backend buffer or layer update for locked output %s", output->handle->name);
+        return;
+    }
     if (output->server->locked && output->deferred_enable) {
         // A newly attached output stays off until unlock unless the backend
         // explicitly cancels its deferred enable.
@@ -798,6 +803,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         // The desktop layers are hidden. Submit a fresh buffer with the enable
         // so waking the connector cannot scan out a pre-lock desktop buffer.
         struct wlr_scene_output *view = wlr_scene_get_scene_output(output->server->scene, output->handle);
+        if (view) wlr_damage_ring_add_whole(&view->damage_ring);
         struct wlr_output_state state;
         wlr_output_state_init(&state);
         committed = view && wlr_output_state_copy(&state, event->state) &&
