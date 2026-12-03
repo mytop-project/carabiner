@@ -67,6 +67,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "output_config.h"
+#include "output_management.h"
 #include "output_order.h"
 #include "session_process.h"
 #include "mytop-portal-capture-indicator-v1-server-protocol.h"
@@ -202,6 +203,7 @@ struct server {
     unsigned workspace;
     struct wl_list outputs;
     struct output_order *output_order;
+    struct output_management *output_management;
     struct output_config *output_config;
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
@@ -861,6 +863,30 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     acknowledge_lock(output->server);
 }
 
+// Follows a display arrangement change made through kde_output_management_v2.
+static void output_arrangement_applied(struct output *output) {
+    struct server *server = output->server;
+    output_order_update(server->output_order, &output->order_entry,
+        output->handle->name, output->handle->global != NULL, output->handle->enabled);
+    output->lock_frame_pending = false;
+    output->lock_frame_presented = false;
+    check_capture_output(server);
+    if (output->handle->enabled) {
+        log_output_configuration(server, output->handle);
+    }
+    update_portal_indicators(server);
+    cancel_layout_gestures(server);
+    arrange_layers(server);
+    recover_floating_windows(server);
+    struct layer *focused = server->focused_layer;
+    if (!output->handle->enabled && focused && focused->output == output) {
+        release_layer_focus(focused);
+    }
+    arrange_lock_surfaces(server);
+    sync_taskbar_windows(server);
+    acknowledge_lock(server);
+}
+
 static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
@@ -1015,32 +1041,10 @@ static void remember_unmanaged_output(struct server *server, struct wlr_output *
     listen_wayland(&handle->events.destroy, &output->destroy, unmanaged_output_destroyed);
 }
 
-static void new_output(struct wl_listener *listener, void *data) {
-    struct server *server = wl_container_of(listener, server, new_output);
-    struct wlr_output *handle = data;
-    const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
-    if (settings && settings->disabled) {
-        if (handle->enabled && !configure_output(handle, false, server->output_scale, NULL)) {
-            remember_unmanaged_output(server, handle);
-            wlr_log(WLR_ERROR, "Could not disable %s as configured", handle->name);
-        } else {
-            wlr_log(WLR_INFO, "Leaving %s disabled as configured", handle->name);
-        }
-        return;
-    }
-    struct output *output = calloc(1, sizeof(*output));
-    if (!output || !wlr_output_init_render(handle, server->allocator, server->renderer)) {
-        remember_unmanaged_output(server, handle);
-        free(output);
-        wlr_log(WLR_ERROR, "Could not initialize %s", handle->name);
-        return;
-    }
-    if (!configure_output(handle, !server->locked, server->output_scale, settings)) {
-        remember_unmanaged_output(server, handle);
-        free(output);
-        wlr_log(WLR_ERROR, "Could not enable %s", handle->name);
-        return;
-    }
+// Puts an initialised and configured output into the layout and the scene.
+// Takes ownership of `output`, and leaves the connector unmanaged on failure.
+static void attach_output(struct server *server, struct output *output, struct wlr_output *handle,
+        const struct output_settings *settings, bool explicit_position, int x, int y) {
     struct wlr_scene_output *view = wlr_scene_output_create(server->scene, handle);
     if (view) {
         // Observe output destruction before the layout removes its Wayland resources.
@@ -1048,7 +1052,9 @@ static void new_output(struct wl_listener *listener, void *data) {
     }
     struct wlr_output_layout_output *layout_output = NULL;
     if (view) {
-        if (settings) {
+        if (explicit_position) {
+            layout_output = wlr_output_layout_add(server->layout, handle, x, y);
+        } else if (settings) {
             layout_output = wlr_output_layout_add(server->layout, handle, settings->x, settings->y);
         } else {
             layout_output = wlr_output_layout_add_auto(server->layout, handle);
@@ -1080,6 +1086,7 @@ static void new_output(struct wl_listener *listener, void *data) {
     listen_wayland(&handle->events.destroy, &output->destroy, output_destroy);
     output_order_update(server->output_order, &output->order_entry,
         handle->name, handle->global != NULL, handle->enabled);
+    output_management_output_changed(server->output_management, handle);
     arrange_layers(server);
     recover_floating_windows(server);
     arrange_lock_surfaces(server);
@@ -1088,6 +1095,111 @@ static void new_output(struct wl_listener *listener, void *data) {
         wlr_output_schedule_frame(handle);
     } else if (handle->enabled) {
         log_output_configuration(server, handle);
+    }
+}
+
+
+static void start_output(struct server *server, struct wlr_output *handle,
+        const struct output_settings *settings) {
+    struct output *output = calloc(1, sizeof(*output));
+    if (!output || !wlr_output_init_render(handle, server->allocator, server->renderer)) {
+        remember_unmanaged_output(server, handle);
+        free(output);
+        wlr_log(WLR_ERROR, "Could not initialize %s", handle->name);
+        return;
+    }
+    if (!configure_output(handle, !server->locked, server->output_scale, settings)) {
+        remember_unmanaged_output(server, handle);
+        free(output);
+        wlr_log(WLR_ERROR, "Could not enable %s", handle->name);
+        return;
+    }
+    attach_output(server, output, handle, settings, false, 0, 0);
+}
+
+static void new_output(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_output);
+    struct wlr_output *handle = data;
+    output_management_add_output(server->output_management, handle);
+    const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
+    if (settings && settings->disabled) {
+        if (handle->enabled && !configure_output(handle, false, server->output_scale, NULL)) {
+            remember_unmanaged_output(server, handle);
+            wlr_log(WLR_ERROR, "Could not disable %s as configured", handle->name);
+        } else {
+            wlr_log(WLR_INFO, "Leaving %s disabled as configured", handle->name);
+        }
+        return;
+    }
+    start_output(server, handle, settings);
+}
+
+// Only the private desktop shell connection may read or change the display
+// arrangement. Every other client, including guests and capture clients, sees
+// neither global.
+static enum output_management_tier output_management_tier_of(void *data, const struct wl_client *client) {
+    const struct server *server = data;
+    if (server->panel_client && client == server->panel_client) {
+        return OUTPUT_MANAGEMENT_WRITE;
+    }
+    return OUTPUT_MANAGEMENT_NONE;
+}
+
+static bool output_management_busy(void *data) {
+    const struct server *server = data;
+    return server->locked;
+}
+
+static int output_management_get_priority(void *data, struct wlr_output *handle) {
+    struct server *server = data;
+    const struct output *output = output_for(server, handle);
+    return output ? output->order_entry.priority : 0;
+}
+
+static void output_management_set_priority(void *data, struct wlr_output *handle, int priority) {
+    struct server *server = data;
+    struct output *output = output_for(server, handle);
+    if (output) {
+        output_order_set_priority(server->output_order, &output->order_entry, priority);
+    }
+}
+
+static bool output_management_prepare_enable(void *data, struct wlr_output *handle) {
+    struct server *server = data;
+    return handle->renderer || wlr_output_init_render(handle, server->allocator, server->renderer);
+}
+
+static bool output_management_attach(void *data, struct wlr_output *handle, int x, int y) {
+    struct server *server = data;
+    struct output *output = output_for(server, handle);
+    if (output) {
+        struct wlr_scene_output *view = wlr_scene_get_scene_output(server->scene, handle);
+        struct wlr_output_layout_output *layout_output = view ? wlr_output_layout_add(server->layout, handle, x, y) : NULL;
+        if (!layout_output) {
+            return false;
+        }
+        wlr_scene_output_layout_add_output(server->scene_layout, layout_output, view);
+        return true;
+    }
+    output = calloc(1, sizeof(*output));
+    if (!output) {
+        return false;
+    }
+    // On failure this leaves the connector unmanaged, so report whether it is attached.
+    attach_output(server, output, handle, NULL, true, x, y);
+    return output_for(server, handle) != NULL;
+}
+
+static void output_management_detach(void *data, struct wlr_output *handle) {
+    struct server *server = data;
+    wlr_output_layout_remove(server->layout, handle);
+}
+
+static void output_management_applied(void *data, struct wlr_output *handle) {
+    struct server *server = data;
+    struct output *output = output_for(server, handle);
+    if (output) {
+        output_arrangement_applied(output);
     }
 }
 
@@ -5100,6 +5212,10 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
             return compartment_view_global(global);
         }
     }
+    bool output_management_visible = false;
+    if (output_management_filter_global(server->output_management, client, global, &output_management_visible)) {
+        return output_management_visible;
+    }
     bool portal_global = (server->portal_output_source && global == server->portal_output_source->global)
         || (server->portal_copy && global == server->portal_copy->global)
         || global == server->portal_indicator_manager;
@@ -5860,6 +5976,23 @@ int main(int argc, char *argv[]) {
     if (!server.output_order) {
         goto cleanup;
     }
+    {
+        const struct output_management_host management_host = {
+            .data = &server,
+            .tier = output_management_tier_of,
+            .busy = output_management_busy,
+            .get_priority = output_management_get_priority,
+            .set_priority = output_management_set_priority,
+            .prepare_enable = output_management_prepare_enable,
+            .attach = output_management_attach,
+            .detach = output_management_detach,
+            .applied = output_management_applied,
+        };
+        server.output_management = output_management_create(server.display, server.layout, &management_host);
+        if (!server.output_management) {
+            goto cleanup;
+        }
+    }
     if ((lock_fd >= 0 || server.locker) && !install_session_lock(&server, lock_fd)) {
         goto cleanup;
     }
@@ -5911,7 +6044,7 @@ int main(int argc, char *argv[]) {
         }
     }
 #endif
-    if (server.lock_manager || server.workspaces || server.taskbar || server.share_count > 0
+    if (server.output_management || server.lock_manager || server.workspaces || server.taskbar || server.share_count > 0
             || server.portal_copy || server.x11_display || server.compartment_view_count > 0 || server.compartment_viewer) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
@@ -6127,6 +6260,7 @@ cleanup:
         wl_list_remove(&server.request_start_drag.link);
         wl_list_remove(&server.start_drag.link);
     }
+    output_management_destroy(server.output_management);
     if (backend) {
         wlr_backend_destroy(backend);
     }
