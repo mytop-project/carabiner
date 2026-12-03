@@ -1947,6 +1947,7 @@ static int audio_shortcut_timed_out(void *data) {
     struct server *server = data;
     if (server->audio_pid > 0) {
         wlr_log(WLR_ERROR, "Audio shortcut timed out; discarding queued adjustments");
+        stop_volume_repeat(server);
         server->audio_pending = 0;
         kill(server->audio_pid, SIGKILL);
     }
@@ -1964,18 +1965,22 @@ static void run_pending_audio(struct server *server) {
         memmove(server->audio_queue, server->audio_queue + 1,
             server->audio_pending * sizeof(server->audio_queue[0]));
         start_child(server, server->wpctl, next);
-        if (server->audio_pid) {
-            struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
-            server->audio_timer = wl_event_loop_add_timer(loop, audio_shortcut_timed_out, server);
-            if (!server->audio_timer || wl_event_source_timer_update(server->audio_timer, 2000) != 0) {
-                if (server->audio_timer) {
-                    wl_event_source_remove(server->audio_timer);
-                    server->audio_timer = NULL;
-                }
-                wlr_log(WLR_ERROR, "Could not monitor wpctl; discarding queued audio shortcuts");
-                server->audio_pending = 0;
-                kill(server->audio_pid, SIGKILL);
+        if (!server->audio_pid) {
+            stop_volume_repeat(server);
+            server->audio_pending = 0;
+            return;
+        }
+        struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
+        server->audio_timer = wl_event_loop_add_timer(loop, audio_shortcut_timed_out, server);
+        if (!server->audio_timer || wl_event_source_timer_update(server->audio_timer, 2000) != 0) {
+            if (server->audio_timer) {
+                wl_event_source_remove(server->audio_timer);
+                server->audio_timer = NULL;
             }
+            wlr_log(WLR_ERROR, "Could not monitor wpctl; discarding queued audio shortcuts");
+            stop_volume_repeat(server);
+            server->audio_pending = 0;
+            kill(server->audio_pid, SIGKILL);
         }
     }
 }
@@ -1991,7 +1996,8 @@ static int repeat_volume_shortcut(void *data) {
             server->volume_repeat_key == VOLUME_UP_KEY ? VOLUME_UP_CHILD : VOLUME_DOWN_CHILD;
         run_pending_audio(server);
     }
-    if (wl_event_source_timer_update(server->volume_repeat_timer, 120) != 0) {
+    if (server->volume_repeat_timer &&
+            wl_event_source_timer_update(server->volume_repeat_timer, 120) != 0) {
         stop_volume_repeat(server);
     }
     return 0;
@@ -2167,10 +2173,12 @@ static int reap_children(int signal, void *data) {
             }
             if (exited == child->pid && WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0) {
                 // Adjustments queued before an audio service failure are stale.
+                stop_volume_repeat(server);
                 server->audio_pending = 0;
                 wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl exited with status %d",
                     WEXITSTATUS(child_status));
             } else if (exited == child->pid && WIFSIGNALED(child_status)) {
+                stop_volume_repeat(server);
                 server->audio_pending = 0;
                 wlr_log(WLR_ERROR, "Audio shortcut failed: wpctl was terminated by signal %d",
                     WTERMSIG(child_status));
@@ -4141,12 +4149,12 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         default: kind = MIC_MUTE_CHILD; break;
         }
         device->swallowed_shortcuts |= shortcut;
+        if (shortcut == VOLUME_UP_KEY || shortcut == VOLUME_DOWN_KEY) {
+            start_volume_repeat(device, shortcut);
+        }
         if (server->audio_pending < sizeof(server->audio_queue) / sizeof(server->audio_queue[0])) {
             server->audio_queue[server->audio_pending++] = kind;
             run_pending_audio(server);
-        }
-        if (shortcut == VOLUME_UP_KEY || shortcut == VOLUME_DOWN_KEY) {
-            start_volume_repeat(device, shortcut);
         }
         return true;
     }
