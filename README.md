@@ -84,6 +84,10 @@ of `lavender-display-layout`. Save the two results under the corresponding names
 directory after checking the connector names. The converter preserves active
 display positions, scale, rotation, current mode and display priority. It also
 records connected disabled outputs. The converter rejects mirrored layouts.
+For a fresh preview, `lavender-display-layout install-new < plasma-displays.json`
+saves one Lavender layout file. Its priority sets the primary display. The
+installer keeps any existing Lavender layout or primary override, and does
+not write the stock Plasma configuration.
 
 
 Put one `CONNECTOR X Y` entry per monitor in
