@@ -29,6 +29,8 @@ The pinned RPM spec declares these executable payloads. Compare the installed fi
 
 Record each result at the level exercised. The nested wiring trial starts the installed launcher with `mytop-session --native-lavender` and observes the test window and teardown. Graphical greeter login, direct GPU use and return to stock KDE each require separate evidence. [Launcher reference](../man/mytop-session.1) · [Display backend evidence](../architecture/display-backend.md#evidence-for-a-candidate)
 
+The wiring Workspace workflow builds desktop Workspace packages, and the Carabiner RPM spec declares the Lavender entry. Before scoring Lilac rows, confirm a matching Lilac shell and session entry in the intended mobile package set. Keep those rows pending while that payload is unverified. [Workspace workflow](https://github.com/mytop-project/lavender-workspace/blob/8e959ca1a6f7b05462c6985505b6198271b92fd0/.github/workflows/fedora-lavender-workspace.yml) · [Carabiner package spec](https://github.com/mytop-project/carabiner/blob/b1431b1eb7e3608ed4054ee1a0c70283fb6b6c8f/packaging/mytop-desktop.spec)
+
 ## Graphical trial
 
 Record pass, fail, or pending for each row. Attach the observed session name, compositor process and executable, and a screenshot or a short relevant log excerpt where available.
