@@ -1,0 +1,10 @@
+# Move a KDE Plasma display layout to Lavender
+
+The Fedora preview packaging installs the snapshot converter as `lavender-display-layout`. The converter reads JSON from standard input and writes Lavender settings only when invoked with `install-new`. [RPM specification](../../packaging/mytop-desktop.spec#L134) · [Converter source](../../tools/plasma-display-layout.py) · [Command reference](../man/lavender-display-layout.1)
+
+1. From the stock KDE Plasma session, save the output of `kscreen-doctor --json` to a file you choose. Keep the display connections the same while reviewing the conversion.
+2. Feed the snapshot file to `lavender-display-layout output-layout` and review the printed connector settings. Use `lavender-display-layout primary-output` with the same file to confirm the primary connector. Both modes print to standard output.
+3. To adopt the settings for the current user, feed the snapshot to `lavender-display-layout install-new`. It creates `output-layout` under the per-user `mytop` settings directory. If a layout or primary override already exists, it reports the conflict and preserves the existing setting. Avoid moving or replacing an existing setting during the preview trial.
+4. Save open work and use the [session selector](lavender-lilac.md#choose-a-session) to try Lavender. Compare the connected displays and primary output with the stock session. If the preview layout is unsuitable, sign out and choose the stock KDE Plasma entry. This switches sessions and retains the Lavender settings file for review.
+
+The converter checks that the snapshot has one active primary display and rejects mirrored or same-origin active displays. It also checks connector names, positions, scale, rotation and current modes before installing. A successful conversion establishes that the snapshot met those input checks. Verify display behavior in the actual graphical session. [Converter source](../../tools/plasma-display-layout.py) · [Fedora 45 acceptance worksheet](fedora45-preview-acceptance.md)

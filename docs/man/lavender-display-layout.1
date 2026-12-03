@@ -1,0 +1,28 @@
+.TH LAVENDER-DISPLAY-LAYOUT 1
+.SH NAME
+lavender-display-layout \- convert a KDE Plasma display snapshot for Lavender
+.SH SYNOPSIS
+.B lavender-display-layout
+.RB { output-layout | primary-output | install-new }
+.SH DESCRIPTION
+Reads a JSON snapshot from standard input, such as the output of
+.BR "kscreen-doctor --json" .
+.TP
+.B output-layout
+Print the converted connector settings.
+.TP
+.B primary-output
+Print the connector name of the primary display.
+.TP
+.B install-new
+Create the per-user output-layout file and print its path. An existing
+output-layout file or primary-output override prevents installation.
+.SH FILES
+The settings directory is mytop under an absolute XDG_CONFIG_HOME.
+If XDG_CONFIG_HOME is unset, empty or relative, the directory is
+.IR ~/.config/mytop .
+.SH EXIT STATUS
+Conversion or write errors reported by the converter return 1.
+Argument parsing errors return 2.
+.SH SOURCE
+See tools/plasma-display-layout.py and packaging/mytop-desktop.spec.
