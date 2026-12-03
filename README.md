@@ -194,6 +194,10 @@ and the public socket never see them).
   applications) and derives active and visible: a keyboard that stops being
   active is hidden. It draws and starts nothing, and carries no input-method
   traffic, so `plasma-keyboard` (input-method v1) still cannot type through it.
+* `zwlr_data_control_manager_v1` and `ext_data_control_manager_v1`: offered to
+  the shell connection only (and not while locked), so the shell's clipboard
+  history can watch selections. Other clients, including privileged-looking
+  helpers on the public socket, cannot bind them.
 
 The Qt helper that hosts `KGlobalAccelD`, the D-Bus facade for unmodified
 consumers and the Plasma-side patches are separate work. Nothing here has been
