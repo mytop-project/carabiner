@@ -1,7 +1,7 @@
 name: Fedora Unstable packages
 on:
   push:
-    branches: [unstable]
+    branches: [unstable, "review/**"]
   workflow_dispatch:
 
 permissions:
@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   sources:
-    if: github.ref == 'refs/heads/unstable'
+    if: github.ref == 'refs/heads/unstable' || startsWith(github.ref, 'refs/heads/review/')
     runs-on: ubuntu-24.04
     outputs:
       desktop: ${{ steps.revisions.outputs.desktop }}
@@ -24,11 +24,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ $GITHUB_REF == refs/heads/review/* ]]; then
+            source_ref=$GITHUB_REF
+          else
+            source_ref=refs/heads/unstable
+          fi
           for source in desktop:droidtop containers:mytop-containers; do
             name=${source%%:*}
             repository=${source#*:}
             revision=$(git ls-remote --exit-code "https://github.com/mytop-project/$repository.git" \
-              refs/heads/unstable | cut -f1)
+              "$source_ref" | cut -f1)
             if [[ ! $revision =~ ^[0-9a-f]{40}$ ]]; then
               printf 'Invalid Unstable revision for %s\n' "$repository" >&2
               exit 1
@@ -37,7 +42,7 @@ jobs:
           done
   rpm:
     needs: sources
-    if: github.ref == 'refs/heads/unstable'
+    if: github.ref == 'refs/heads/unstable' || startsWith(github.ref, 'refs/heads/review/')
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -123,7 +128,7 @@ jobs:
         run: |
           set -eu
           if test "$(rpm -E '%fedora')" = 45; then
-            dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-plasma-session
+            dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install mytop-plasma-session
             if rpm -q lxqt-session; then
               printf '%s\n' 'The Plasma preview must install without LXQt.' >&2
               exit 1
@@ -143,8 +148,8 @@ jobs:
               exit 1
             fi
           fi
-          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-desktop-session mytop-container-tools
-          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install mytop-container-agent-vm
+          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install mytop-desktop-session mytop-container-tools
+          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install mytop-container-agent-vm
           /usr/bin/python3 -I -c 'import libvirt'
           test -x /usr/bin/virsh
           mytop-compositor --help
@@ -153,7 +158,8 @@ jobs:
           test -r /usr/lib/systemd/user/mytop-container-agent.service
           test -x /usr/bin/mytop-containers
           runtime=$(mktemp -d)
-          install -d -m 0700 "$runtime/mytop-container-agent"
+          install -d -m 0700 "$runtime/mytop-container-agent" "$runtime/home"
+          export HOME="$runtime/home"
           socket="$runtime/mytop-container-agent/agent.sock"
           XDG_RUNTIME_DIR="$runtime" mytop-container-agent --listen "$socket" &
           agent_pid=$!
