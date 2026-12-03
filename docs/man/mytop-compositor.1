@@ -1,0 +1,35 @@
+.TH MYTOP-COMPOSITOR 1
+.SH NAME
+mytop-compositor \- run the Mytop Wayland compositor
+.SH SYNOPSIS
+.B mytop-compositor
+.B --help
+.br
+.B mytop-compositor
+.RI [ options ]
+.SH DESCRIPTION
+Starts the Wayland compositor. Run
+.B mytop-compositor --help
+for the full option list supported by the installed binary.
+.SH OPTIONS
+.TP
+.B --help
+Print usage to standard output and exit successfully. Use this option by itself.
+.TP
+.BI --output-scale " FACTOR"
+Set the default output scale. The accepted range is 1 through 4, inclusive.
+The default is 1.
+.TP
+.BI --idle-lock " SECONDS"
+Set the idle lock delay in whole seconds. Zero disables the delay.
+A positive value requires
+.BR --locker .
+.TP
+.BI --locker " PATH"
+Select an executable locker. This option is mutually exclusive with
+.BR --lock-fd .
+.SH EXIT STATUS
+Invalid options print usage to standard error and return failure.
+.SH SOURCE
+See parse_options and main in main.c for argument validation, defaults, and
+build-dependent options.
