@@ -28,6 +28,14 @@ A positive value requires
 .BI --locker " PATH"
 Select an executable locker. This option is mutually exclusive with
 .BR --lock-fd .
+.TP
+.B --direct-logind on
+If listed in the installed binary help, select the direct logind backend.
+Backend initialization failure ends compositor startup.
+.TP
+.BR "--xwayland auto" ", " "--xwayland on"
+If listed in the installed binary help, enable Xwayland. With auto, startup
+continues if Xwayland creation fails. With on, that failure ends startup.
 .SH EXIT STATUS
 Invalid options print usage to standard error and return failure.
 .SH SOURCE
