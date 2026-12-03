@@ -1,0 +1,12 @@
+# Lavender and Lilac session lifecycle
+
+The OniiDroid wiring launcher chooses the KDE Plasma desktop plugin for Lavender and the Plasma Mobile plugin for Lilac. The Lilac branch checks for the mobile shell before entering the shared Lavender launch path. Both modes choose a preview profile and run the compositor inside a private D-Bus session. [Mode and profile selection](https://github.com/mytop-project/oniidroid/blob/db309e89ef77d31e05af832597e017629300b576/desktop-linux/mytop-session#L110-L157) · [Private bus launch](https://github.com/mytop-project/oniidroid/blob/db309e89ef77d31e05af832597e017629300b576/desktop-linux/mytop-session#L619-L628)
+
+## From compositor to shell
+
+- The launcher passes a Lavender shell helper to the compositor. The helper checks the shell path against the Lavender prefix, then starts `plasmashell` with the Wayland platform, no respawn, and the selected shell plugin. The helper starts the desktop autostart helper only for Lavender. [Launcher shell selection](https://github.com/mytop-project/oniidroid/blob/db309e89ef77d31e05af832597e017629300b576/desktop-linux/mytop-session#L175-L216) · [Shell helper](https://github.com/mytop-project/oniidroid/blob/db309e89ef77d31e05af832597e017629300b576/desktop-linux/mytop-lavender-shell#L26-L50)
+- In a nested session, the shell helper publishes the child display to the private D-Bus activation environment before starting the shell. Publishing failure ends the helper with an error. The direct login path uses the compositor's activation helper. [Activation branches](https://github.com/mytop-project/oniidroid/blob/db309e89ef77d31e05af832597e017629300b576/desktop-linux/mytop-lavender-shell#L4-L24) · [Launcher activation wiring](https://github.com/mytop-project/oniidroid/blob/db309e89ef77d31e05af832597e017629300b576/desktop-linux/mytop-session#L603-L616)
+
+## Exit and return to stock
+
+Carabiner tracks the desktop child. When it exits, Carabiner records the child's exit status and terminates its display loop. In a graphical trial, record whether the greeter becomes available and whether stock KDE starts after selecting its own entry. A nested trial can record child teardown while the owner-controlled outer session continues. [Desktop child exit handler](https://github.com/mytop-project/carabiner/blob/b1431b1eb7e3608ed4054ee1a0c70283fb6b6c8f/main.c#L2278-L2296) · [Preview acceptance worksheet](../guides/fedora45-preview-acceptance.md) · [Backend and session boundaries](display-backend.md)
