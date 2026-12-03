@@ -167,7 +167,7 @@ jobs:
             rpm -Va $(cat stock-names) > verify-after || true
             diff verify-before verify-after
             rpm -ql lavender-session mytop-compositor mytop-session-common | sort -u > mytop-files
-            if comm -12 stock-files mytop-files | grep .; then echo 'Lavender session files overlap stock Plasma.' >&2; exit 1; fi
+            if comm -12 stock-files mytop-files | while read -r f; do test -d "$f" || echo "$f"; done | grep .; then echo 'Lavender session files overlap stock Plasma.' >&2; exit 1; fi
             rpm -q --provides lavender-session mytop-compositor mytop-session-common | sed 's/ .*//' | sort -u > mytop-provides
             if comm -12 stock-provides mytop-provides | grep .; then echo 'Lavender session provides stock capabilities.' >&2; exit 1; fi
             rpm -q --conflicts --obsoletes lavender-session mytop-compositor mytop-session-common
