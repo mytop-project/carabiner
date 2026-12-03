@@ -75,16 +75,16 @@ preview package supplies a command to preview both settings without writing
 to either session:
 
 ```sh
-lavender-display-layout output-layout < plasma-displays.json
-lavender-display-layout primary-output < plasma-displays.json
+lavender-display-layout output-layout < lavender-displays.json
+lavender-display-layout primary-output < lavender-displays.json
 ```
 
-From a source checkout, use `python3 tools/plasma-display-layout.py` in place
+From a source checkout, use `python3 tools/lavender-display-layout.py` in place
 of `lavender-display-layout`. Save the two results under the corresponding names in Mytop's configuration
 directory after checking the connector names. The converter preserves active
 display positions, scale, rotation, current mode and display priority. It also
 records connected disabled outputs. The converter rejects mirrored layouts.
-For a fresh preview, `lavender-display-layout install-new < plasma-displays.json`
+For a fresh preview, `lavender-display-layout install-new < lavender-displays.json`
 saves one Lavender layout file. Its priority sets the primary display. The
 installer keeps any existing Lavender layout or primary override, and does
 not write the stock Plasma configuration.

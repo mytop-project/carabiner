@@ -96,7 +96,7 @@ enum shortcut_key {
     MINIMIZE_KEY = 1 << 6, PANEL_KEY = 1 << 7, MAXIMIZE_KEY = 1 << 8,
     FULLSCREEN_KEY = 1 << 9, WORKSPACE_KEY = 1 << 10, CAPTURE_KEY = 1 << 15,
     NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17, ALT_CLOSE_KEY = 1 << 18,
-    RUNNER_KEY = 1 << 19, PLASMA_LOCK_KEY = 1 << 20,
+    RUNNER_KEY = 1 << 19, LAVENDER_LOCK_KEY = 1 << 20,
     VOLUME_UP_KEY = 1 << 21, VOLUME_DOWN_KEY = 1 << 22, MUTE_KEY = 1 << 23, MIC_MUTE_KEY = 1 << 24,
     RUNNER_F2_KEY = 1 << 25,
 };
@@ -109,7 +109,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     }
     switch (keycode) {
     case KEY_ESC: return LOCK_KEY;
-    case KEY_L: return PLASMA_LOCK_KEY;
+    case KEY_L: return LAVENDER_LOCK_KEY;
     case KEY_ENTER: return TERMINAL_KEY;
     case KEY_D: return LAUNCHER_KEY;
     case KEY_SPACE: return RUNNER_KEY;
@@ -224,7 +224,7 @@ struct server {
     struct timespec panel_started;
     const char *desktop_session, *session_menu;
     bool private_desktop_session;
-    bool exit_shortcut, plasma_lock_shortcut, super_launcher_shortcut;
+    bool exit_shortcut, lavender_lock_shortcut, super_launcher_shortcut;
     bool confirm_session_exit, session_exit_cancelled;
     struct device *super_tap_device;
     uint32_t super_tap_key;
@@ -1813,7 +1813,7 @@ static void start_child(struct server *server, const char *path, enum child_kind
         // Plasma's toolkit and shell overrides belong to this session's children.
         // The systemd user manager can survive logout and start stock Plasma later.
         const char *desktop = getenv("XDG_SESSION_DESKTOP");
-        if (!desktop || strcmp(desktop, "mytop-native-plasma") != 0) {
+        if (!desktop || strcmp(desktop, "mytop-native-lavender") != 0) {
             for (size_t i = 0; i < sizeof(desktop_variables) / sizeof(desktop_variables[0]); i++) {
                 if (getenv(desktop_variables[i])) {
                     command[next++] = desktop_variables[i];
@@ -4289,7 +4289,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     }
     const char *program = NULL;
     const bool lock_shortcut = shortcut == LOCK_KEY
-        || (shortcut == PLASMA_LOCK_KEY && server->plasma_lock_shortcut);
+        || (shortcut == LAVENDER_LOCK_KEY && server->lavender_lock_shortcut);
     if (lock_shortcut && modifiers == WLR_MODIFIER_LOGO && server->locker) {
         program = server->locker;
     } else if (server->locked) {
@@ -5785,9 +5785,9 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
             server->idle_lock_delay_ms = (int)seconds * 1000;
         } else if (strcmp(name, "--exit-shortcut") == 0 && !server->exit_shortcut && strcmp(value, "on") == 0) {
             server->exit_shortcut = true;
-        } else if (strcmp(name, "--plasma-lock-shortcut") == 0
-                && !server->plasma_lock_shortcut && strcmp(value, "on") == 0) {
-            server->plasma_lock_shortcut = true;
+        } else if (strcmp(name, "--lavender-lock-shortcut") == 0
+                && !server->lavender_lock_shortcut && strcmp(value, "on") == 0) {
+            server->lavender_lock_shortcut = true;
         } else if (strcmp(name, "--super-launcher-shortcut") == 0
                 && !server->super_launcher_shortcut && strcmp(value, "on") == 0) {
             server->super_launcher_shortcut = true;
@@ -5879,7 +5879,7 @@ int main(int argc, char *argv[]) {
         fprintf(help ? stdout : stderr, "Usage: mytop-compositor [--lock-fd FD | --locker PATH] [--terminal PATH] "
             "[--launcher PATH | --launcher-output PATH] [--runner PATH] [--wpctl PATH] [--shell-panel PATH | --panel PATH --panel-config PATH [--panel-style PATH]] "
             "[--notifications PATH] [--polkit-agent PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
-            "[--session-menu PATH] [--confirm-exit PATH] [--exit-shortcut on] [--plasma-lock-shortcut on] [--super-launcher-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
+            "[--session-menu PATH] [--confirm-exit PATH] [--exit-shortcut on] [--lavender-lock-shortcut on] [--super-launcher-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... [--compartment-view-fd FD]... [--compartment-viewer PATH] "
             "[--portal-capture-launcher PATH --portal-capture-backend PATH]"
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION

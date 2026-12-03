@@ -35,18 +35,18 @@ static void broadcast(void *data) {
     const struct output_order_entry *primary =
         wl_list_empty(&order->entries) ? NULL : wl_container_of(order->entries.next, primary, link);
     if (primary && primary->enabled) {
-        wlr_log(WLR_INFO, "Plasma primary display: %s", primary->name);
+        wlr_log(WLR_INFO, "Lavender primary display: %s", primary->name);
         if (order->preferred && strcmp(primary->name, order->preferred) != 0) {
             wlr_log(WLR_INFO, "Preferred display %s is unavailable, using %s",
                 order->preferred, primary->name);
         }
     } else {
-        wlr_log(WLR_INFO, "Plasma primary display: no enabled outputs");
+        wlr_log(WLR_INFO, "Lavender primary display: no enabled outputs");
     }
     size_t index = 0;
     const struct output_order_entry *entry;
     wl_list_for_each(entry, &order->entries, link) {
-        wlr_log(WLR_INFO, "Plasma display order [%zu]: %s (%s, priority %d)",
+        wlr_log(WLR_INFO, "Lavender display order [%zu]: %s (%s, priority %d)",
             index++, entry->name, entry->enabled ? "enabled" : "disabled", entry->priority);
     }
     struct output_order_binding *binding;
