@@ -170,6 +170,30 @@ socket have no access to these protocols.
 Droidtop's embedded desktop additionally
 needs the existing host bridge operations or negotiated replacements.
 
+### KWin behaviour the Plasma shell expects
+
+In a private desktop session the compositor provides, on the shell connection
+only, replacements for state that Plasma components read from KWin. Each is
+hidden from every other client by the global filter (guests, capture clients
+and the public socket never see them).
+
+* `mytop_global_shortcuts_v1`: the process serving `org.kde.kglobalaccel`
+  registers (keysym, modifier mask) grabs. A matching press and its release go
+  to that process and to no client. Built-in accelerators run first, grabs are
+  inert while the session is locked and disappear with the host connection.
+  Modifier-only, pointer and axis shortcuts are not supported.
+* `mytop_form_factor_v1`: tablet mode (available, engaged) and a window
+  profile (touch, docked, desktop). Tablet mode follows a tablet-mode switch
+  that has reported a state, or touch hardware without a pointer, with a
+  500 ms debounce and an override. Under the touch profile new top-level
+  windows open maximized. A switch is recognised from its first event, and
+  docked is never detected, only requested.
+
+The Qt helper that hosts `KGlobalAccelD`, the D-Bus facade for unmodified
+consumers and the Plasma-side patches are separate work. Nothing here has been
+exercised against a real Plasma component; the protocol tests run against
+libwayland clients on the headless test display.
+
 The native session can start Waybar with
 `--panel /usr/bin/waybar --panel-config /path/to/native-waybar.json`
 and an optional `--panel-style` path. The panel discovers monitor geometry
