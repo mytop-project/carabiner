@@ -188,8 +188,7 @@ foreach name : ['mytop-global-shortcuts-v1', 'mytop-form-factor-v1',
 endforeach
 
 # zwp_input_method_v1 and zwp_input_panel_v1 come from wayland-protocols.
-input_method_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir')
-  / 'unstable/input-method/input-method-unstable-v1.xml'
+input_method_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/input-method/input-method-unstable-v1.xml'
 input_method_server_header = custom_target(
   'input-method-server-header',
   input: input_method_xml,
