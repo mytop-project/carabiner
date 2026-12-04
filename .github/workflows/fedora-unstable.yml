@@ -211,7 +211,7 @@ jobs:
             if test "$BUILD_A4" = true; then
               rpm -qpl repository/lavender-containers-0.1.0-*.rpm | sort -u > a4-files
               test -s a4-files
-              if grep -v '^/usr/lib/lavender/' a4-files || comm -12 stock-files a4-files | grep .; then
+              if grep -vE '^/usr/lib/(lavender/|\.build-id(/|$))' a4-files || comm -12 stock-files a4-files | grep .; then
                 echo 'A4 must install only private Lavender paths with no stock ownership overlap.' >&2
                 exit 1
               fi
