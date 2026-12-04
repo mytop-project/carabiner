@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Mytop (Native LXQt Preview)
+Comment=Launch the LXQt desktop on the experimental Mytop Wayland compositor
+Exec="@MYTOP_SESSION_EXEC@" --native-lxqt
+TryExec=mytop-compositor
+Type=Application
+DesktopNames=Mytop-LXQt;Mytop;LXQt;
