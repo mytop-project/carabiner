@@ -5,13 +5,16 @@
 # registration, because the signal can only come from a real key event.
 #
 # Run it inside the session whose bus and compositor are under test. Press
-# Ctrl+Alt+F12 yourself, or set KGA_PROBE_INJECT to a command that types it
+# Ctrl+Alt+P yourself, or set KGA_PROBE_INJECT to a command that types it
 # (for example a virtual-keyboard helper); the command runs once the shortcut is
-# registered. KGA_PROBE_TIMEOUT is the wait in seconds (default 20).
+# registered. The chord is Ctrl+Alt+P. Do not change it to Ctrl+Alt+F1..F12:
+# those are the VT-switch chords, which the outer compositor or the kernel
+# consumes before they reach the session. A typing helper must also send the
+# virtual keyboard's modifiers request, or the keys arrive without Ctrl and Alt. KGA_PROBE_TIMEOUT is the wait in seconds (default 20).
 #
-# Qt key code used: Ctrl (0x04000000) | Alt (0x08000000) | F12 (0x0100003b).
+# Qt key code used: Ctrl (0x04000000) | Alt (0x08000000) | P (0x50).
 set -u
-KEY=218103867
+KEY=201326672
 COMPONENT=mytop.probe
 ACTION=ping
 TIMEOUT=${KGA_PROBE_TIMEOUT:-20}
@@ -32,12 +35,12 @@ kept=$($BUS call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel setShor
     'asa(ai)u' 4 "$COMPONENT" "$ACTION" "Mytop probe" "Ping" 1 4 $KEY 0 0 0 0) \
     || die "setShortcutKeys failed (wire format?)"
 case "$kept" in *"$KEY"*) ;; *) die "the host did not keep the key: $kept" ;; esac
-echo "registered $COMPONENT/$ACTION on Ctrl+Alt+F12"
+echo "registered $COMPONENT/$ACTION on Ctrl+Alt+P"
 
 if [ -n "${KGA_PROBE_INJECT:-}" ]; then
     sh -c "$KGA_PROBE_INJECT"
 else
-    echo "press Ctrl+Alt+F12 within ${TIMEOUT}s"
+    echo "press Ctrl+Alt+P within ${TIMEOUT}s"
 fi
 
 pressed=no
