@@ -70,6 +70,8 @@ int kglobalaccel_qt_combined(uint32_t keysym, uint32_t modifiers) {
 #include <systemd/sd-event.h>
 #include <wlr/util/log.h>
 
+#include "bus_call_log.h"
+
 #define KGA_SERVICE "org.kde.kglobalaccel"
 #define KGA_PATH "/kglobalaccel"
 #define KGA_INTERFACE "org.kde.KGlobalAccel"
@@ -115,6 +117,8 @@ struct kglobalaccel_host {
     size_t component_count, total_actions;
     struct pressed pressed[MAX_PRESSED];
     bool blocked;
+    struct bus_call_log call_log;
+    sd_bus_slot *call_log_slot;
 };
 
 static void free_action(struct action *action) {
@@ -836,6 +840,7 @@ struct kglobalaccel_host *kglobalaccel_host_create_on_bus(struct wl_event_loop *
         kglobalaccel_host_destroy(host);
         return NULL;
     }
+    bus_call_log_init(&host->call_log, KGA_SERVICE, host->bus, &host->call_log_slot);
     host->source = wl_event_loop_add_fd(loop, sd_event_get_fd(host->event), WL_EVENT_READABLE, bus_ready, host);
     if (!host->source) {
         kglobalaccel_host_destroy(host);
@@ -876,6 +881,8 @@ void kglobalaccel_host_destroy(struct kglobalaccel_host *host) {
     if (host->source) wl_event_source_remove(host->source);
     for (size_t i = 0; i < MAX_PRESSED; i++) clear_pressed(&host->pressed[i]);
     sd_bus_slot_unref(host->slot);
+    sd_bus_slot_unref(host->call_log_slot);
+    bus_call_log_finish(&host->call_log);
     for (size_t i = 0; i < host->component_count; i++) free_component(host->components[i]);
     free(host->components);
     if (host->bus) {

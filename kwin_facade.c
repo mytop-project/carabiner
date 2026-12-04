@@ -10,6 +10,8 @@
 #include <systemd/sd-event.h>
 #include <wlr/util/log.h>
 
+#include "bus_call_log.h"
+
 #define KWIN_SERVICE "org.kde.KWin"
 #define TABLET_PATH "/org/kde/KWin"
 #define TABLET_INTERFACE "org.kde.KWin.TabletModeManager"
@@ -21,6 +23,8 @@ struct kwin_facade {
     sd_event *event;
     sd_bus_slot *kwin_slot, *tablet_slot;
     bool announced_available, announced_mode;
+    struct bus_call_log call_log;
+    sd_bus_slot *call_log_slot;
 };
 
 static int method_active_output_name(sd_bus_message *m, void *userdata, sd_bus_error *error) {
@@ -125,6 +129,7 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
         kwin_facade_destroy(facade);
         return NULL;
     }
+    bus_call_log_init(&facade->call_log, KWIN_SERVICE, facade->bus, &facade->call_log_slot);
     facade->source = wl_event_loop_add_fd(loop, sd_event_get_fd(facade->event), WL_EVENT_READABLE, bus_ready, facade);
     if (!facade->source) {
         kwin_facade_destroy(facade);
@@ -162,6 +167,8 @@ void kwin_facade_destroy(struct kwin_facade *facade) {
     if (facade->source) wl_event_source_remove(facade->source);
     sd_bus_slot_unref(facade->kwin_slot);
     sd_bus_slot_unref(facade->tablet_slot);
+    sd_bus_slot_unref(facade->call_log_slot);
+    bus_call_log_finish(&facade->call_log);
     if (facade->bus) {
         sd_bus_detach_event(facade->bus);
         sd_bus_flush_close_unref(facade->bus);
