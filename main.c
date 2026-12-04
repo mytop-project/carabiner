@@ -20,6 +20,10 @@
 #include <wayland-server-protocol.h>
 #include <wlr/backend.h>
 #include <wlr/backend/wayland.h>
+#ifdef MYTOP_HAVE_LIBINPUT
+#include <libinput.h>
+#include <wlr/backend/libinput.h>
+#endif
 #include <wlr/config.h>
 #if WLR_HAS_XWAYLAND
 #include <wlr/xwayland/server.h>
@@ -4629,6 +4633,18 @@ static void new_input(struct wl_listener *listener, void *data) {
             listen_wayland(&wlr_switch_from_input_device(handle)->events.toggle,
                 &tablet_switch->toggle, tablet_switch_toggled);
             listen_wayland(&handle->events.destroy, &tablet_switch->destroy, tablet_switch_destroyed);
+#ifdef MYTOP_HAVE_LIBINPUT
+            // A device that has a tablet-mode switch counts from the start, as
+            // "off" until it reports otherwise, so a detachable keyboard that
+            // is attached at login does not wait for its first toggle.
+            if (wlr_input_device_is_libinput(handle)) {
+                struct libinput_device *native = wlr_libinput_get_device_handle(handle);
+                if (native && libinput_device_switch_has_switch(native, LIBINPUT_SWITCH_TABLET_MODE) > 0) {
+                    tablet_switch->reported = true;
+                    update_form_factor_inputs(server);
+                }
+            }
+#endif
         }
         return;
     }

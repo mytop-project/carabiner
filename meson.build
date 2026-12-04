@@ -8,6 +8,7 @@ libdrm = dependency('libdrm')
 pixman = dependency('pixman-1')
 wayland_client = dependency('wayland-client')
 systemd = dependency('libsystemd', required: false)
+libinput = dependency('libinput', required: false)
 scanner = find_program('wayland-scanner')
 cc = meson.get_compiler('c')
 
@@ -195,8 +196,9 @@ executable(
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
    + kde_output_server_headers + kde_output_code + private_server_headers + private_code,
-  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, systemd],
-  c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : []),
+  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, systemd, libinput],
+  c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : [])
+    + (libinput.found() ? ['-DMYTOP_HAVE_LIBINPUT'] : []),
   install: true,
 )
 
