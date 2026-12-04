@@ -182,7 +182,7 @@ jobs:
             test "$(git -C controls rev-parse HEAD)" = "$CONTROLS_REVISION"
             git -C controls archive --prefix=lavender-containers-0.1.0/ \
               -o "$top/SOURCES/lavender-containers-0.1.0.tar.gz" HEAD LICENSE lavender-containers
-            rpmbuild -bb --define "_topdir $top" \
+            rpmbuild -bb --define "_topdir $top" --define "dist .$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.fc45" \
               controls/packaging/lavender-containers/lavender-containers.spec
             cp "$top"/RPMS/*/lavender-containers-0.1.0-*.rpm repository/
             printf 'lavender-containers %s\n' "$CONTROLS_REVISION" >> repository/source-revisions.txt
