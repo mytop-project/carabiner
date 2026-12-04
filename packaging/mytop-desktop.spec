@@ -7,9 +7,9 @@ Summary:        Mytop native Wayland compositor
 License:        GPL-3.0-only AND MIT-CMU
 URL:            https://github.com/mytop-project/mytop-compositor
 Source0:        compositor.tar.gz
-# Session sources: shared launcher and LXQt/sway entries (mytop-session), container launcher
-# (mytop-containers desktop/), compositor-granted launcher (windowcast packaging/linux).
-Source1:        session.tar.gz
+# Session sources: the shared launcher and LXQt/sway entries are in this repository (session/);
+# the container launcher is mytop-containers desktop/, the compositor-granted launcher is
+# windowcast packaging/linux.
 Source2:        wlr-layer-shell-unstable-v1.xml
 # Lavender session files, from mytop-project/lavender-session (not from the OniiDroid desktop-linux sources).
 Source3:        lavender-session.tar.gz
@@ -129,7 +129,6 @@ Mytop ScreenCast backend.
 
 %prep
 %setup -q -n compositor
-tar -xf %{SOURCE1}
 tar -xf %{SOURCE4}
 tar -xf %{SOURCE5}
 %if 0%{?with_lavender_session}
@@ -212,13 +211,13 @@ fi
 %{_bindir}/mytop-compositor
 
 %files -n mytop-session-common
-%license session/LICENSE windowcast/LICENSE
+%license LICENSE windowcast/LICENSE
 %{_bindir}/mytop-session
 %dir %{_datadir}/mytop-session
 %{_datadir}/mytop-session/mytop-windowcast
 
 %files -n mytop-desktop-session
-%license session/LICENSE
+%license LICENSE
 %{_datadir}/mytop-session/lxqt-managed-panel/
 %{_datadir}/wayland-sessions/mytop-native-lxqt.desktop
 %{_datadir}/xdg-desktop-portal/mytop-lxqt-portals.conf

@@ -16,7 +16,6 @@ jobs:
     if: github.ref == 'refs/heads/unstable' || startsWith(github.ref, 'refs/heads/review/')
     runs-on: ubuntu-24.04
     outputs:
-      desktop: ${{ steps.revisions.outputs.desktop }}
       containers: ${{ steps.revisions.outputs.containers }}
       lavender: ${{ steps.revisions.outputs.lavender }}
       windowcast: ${{ steps.revisions.outputs.windowcast }}
@@ -31,7 +30,7 @@ jobs:
           else
             source_ref=refs/heads/unstable
           fi
-          for source in desktop:mytop-session containers:mytop-containers lavender:lavender-session windowcast:windowcast; do
+          for source in containers:mytop-containers lavender:lavender-session windowcast:windowcast; do
             name=${source%%:*}
             repository=${source#*:}
             revision=$(git ls-remote --exit-code "https://github.com/mytop-project/$repository.git" \
@@ -65,12 +64,6 @@ jobs:
           path: compositor
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          repository: mytop-project/mytop-session
-          ref: ${{ needs.sources.outputs.desktop }}
-          persist-credentials: false
-          path: desktop
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
           repository: mytop-project/mytop-containers
           ref: ${{ needs.sources.outputs.containers }}
           persist-credentials: false
@@ -91,21 +84,18 @@ jobs:
             packaging/linux
       - name: Build the native session RPMs
         env:
-          DESKTOP_REVISION: ${{ needs.sources.outputs.desktop }}
           CONTAINERS_REVISION: ${{ needs.sources.outputs.containers }}
           LAVENDER_REVISION: ${{ needs.sources.outputs.lavender }}
           WINDOWCAST_REVISION: ${{ needs.sources.outputs.windowcast }}
         run: |
           set -eu
           test "$(git -C compositor rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git -C desktop rev-parse HEAD)" = "$DESKTOP_REVISION"
           test "$(git -C containers rev-parse HEAD)" = "$CONTAINERS_REVISION"
           test "$(git -C lavender rev-parse HEAD)" = "$LAVENDER_REVISION"
           test "$(git -C windowcast rev-parse HEAD)" = "$WINDOWCAST_REVISION"
           top="$RUNNER_TEMP/mytop-rpmbuild"
           mkdir -p "$top/SOURCES" repository
           git -C compositor archive --prefix=compositor/ -o "$top/SOURCES/compositor.tar.gz" HEAD
-          git -C desktop archive --prefix=session/ -o "$top/SOURCES/session.tar.gz" HEAD
           git -C containers archive --prefix=container-desktop/ -o "$top/SOURCES/container-desktop.tar.gz" HEAD LICENSE desktop
           git -C windowcast archive --prefix=windowcast/ -o "$top/SOURCES/windowcast-launcher.tar.gz" HEAD LICENSE packaging/linux
           git -C lavender archive --prefix=lavender-session/ -o "$top/SOURCES/lavender-session.tar.gz" HEAD
@@ -142,8 +132,8 @@ jobs:
           if test "$lavender_session" = 1; then
             cp "$top"/RPMS/*/lavender-session-[0-9]*.rpm repository/
           fi
-          printf 'mytop-compositor %s\nmytop-session %s\nmytop-containers %s\nlavender-session %s\nwindowcast %s\n' "$GITHUB_SHA" \
-            "$DESKTOP_REVISION" "$CONTAINERS_REVISION" "$LAVENDER_REVISION" "$WINDOWCAST_REVISION" > repository/source-revisions.txt
+          printf 'mytop-compositor %s\nmytop-containers %s\nlavender-session %s\nwindowcast %s\n' "$GITHUB_SHA" \
+            "$CONTAINERS_REVISION" "$LAVENDER_REVISION" "$WINDOWCAST_REVISION" > repository/source-revisions.txt
           createrepo_c repository
       - name: Check install and session registration
         run: |
