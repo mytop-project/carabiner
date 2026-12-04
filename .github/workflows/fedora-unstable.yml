@@ -121,7 +121,8 @@ jobs:
         run: |
           dnf -y install cmake gcc-c++ 'pkgconfig(Qt6Core)' 'pkgconfig(Qt6Gui)' \
             'pkgconfig(Qt6Network)' 'pkgconfig(Qt6Qml)' 'pkgconfig(Qt6Quick)' \
-            'pkgconfig(Qt6QuickControls2)' 'pkgconfig(Qt6Test)'
+            'pkgconfig(Qt6QuickControls2)' 'pkgconfig(Qt6Test)' \
+            extra-cmake-modules 'cmake(KF6CoreAddons)' 'cmake(KF6KCMUtils)'
       - name: Build the native session RPMs
         env:
           BUILD_A4: ${{ needs.sources.outputs.a4 }}
