@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-id128.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
 
@@ -56,7 +57,7 @@ static void pump(void) {
         wl_event_loop_dispatch(loop, 0);
         while (sd_bus_process(client, NULL) > 0) {
         }
-        usleep(1000);
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
     }
 }
 
