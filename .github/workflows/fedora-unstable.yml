@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   sources:
-    if: github.ref == 'refs/heads/unstable' || startsWith(github.ref, 'refs/heads/review/')
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
     runs-on: ubuntu-24.04
     outputs:
       containers: ${{ steps.revisions.outputs.containers }}
@@ -43,7 +43,7 @@ jobs:
           done
   rpm:
     needs: sources
-    if: github.ref == 'refs/heads/unstable' || startsWith(github.ref, 'refs/heads/review/')
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
