@@ -43,8 +43,8 @@ jobs:
             cat >> "$GITHUB_OUTPUT" <<'PINS'
           a4=true
           fedora=[45]
-          containers=b6552d975d657c58e808d1465c0c5092994f4a04
-          controls=768b59036c02c084b430ba7c110e564d5aec1109
+          containers=2805be5dae8cf31569b3b8abf4fe13f235f9cd1b
+          controls=2805be5dae8cf31569b3b8abf4fe13f235f9cd1b
           lavender=c57df4f1d91ba25f110c4faf62e90cadc3da590a
           windowcast=4ad23580fe87c0cef6f4ab2888113f46bd6564c3
           PINS
