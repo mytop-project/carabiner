@@ -19,6 +19,7 @@ jobs:
       desktop: ${{ steps.revisions.outputs.desktop }}
       containers: ${{ steps.revisions.outputs.containers }}
       lavender: ${{ steps.revisions.outputs.lavender }}
+      windowcast: ${{ steps.revisions.outputs.windowcast }}
     steps:
       - name: Resolve Unstable source revisions
         id: revisions
@@ -30,7 +31,7 @@ jobs:
           else
             source_ref=refs/heads/unstable
           fi
-          for source in desktop:droidtop containers:mytop-containers lavender:lavender-session; do
+          for source in desktop:mytop-session containers:mytop-containers lavender:lavender-session windowcast:windowcast; do
             name=${source%%:*}
             repository=${source#*:}
             revision=$(git ls-remote --exit-code "https://github.com/mytop-project/$repository.git" \
@@ -64,12 +65,10 @@ jobs:
           path: compositor
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          repository: mytop-project/droidtop
+          repository: mytop-project/mytop-session
           ref: ${{ needs.sources.outputs.desktop }}
           persist-credentials: false
           path: desktop
-          sparse-checkout: |
-            desktop-linux
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: mytop-project/mytop-containers
@@ -82,21 +81,33 @@ jobs:
           ref: ${{ needs.sources.outputs.lavender }}
           persist-credentials: false
           path: lavender
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: mytop-project/windowcast
+          ref: ${{ needs.sources.outputs.windowcast }}
+          persist-credentials: false
+          path: windowcast
+          sparse-checkout: |
+            packaging/linux
       - name: Build the native session RPMs
         env:
           DESKTOP_REVISION: ${{ needs.sources.outputs.desktop }}
           CONTAINERS_REVISION: ${{ needs.sources.outputs.containers }}
           LAVENDER_REVISION: ${{ needs.sources.outputs.lavender }}
+          WINDOWCAST_REVISION: ${{ needs.sources.outputs.windowcast }}
         run: |
           set -eu
           test "$(git -C compositor rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git -C desktop rev-parse HEAD)" = "$DESKTOP_REVISION"
           test "$(git -C containers rev-parse HEAD)" = "$CONTAINERS_REVISION"
           test "$(git -C lavender rev-parse HEAD)" = "$LAVENDER_REVISION"
+          test "$(git -C windowcast rev-parse HEAD)" = "$WINDOWCAST_REVISION"
           top="$RUNNER_TEMP/mytop-rpmbuild"
           mkdir -p "$top/SOURCES" repository
           git -C compositor archive --prefix=compositor/ -o "$top/SOURCES/compositor.tar.gz" HEAD
-          git -C desktop archive --prefix=desktop/ -o "$top/SOURCES/desktop-session.tar.gz" HEAD LICENSE desktop-linux
+          git -C desktop archive --prefix=session/ -o "$top/SOURCES/session.tar.gz" HEAD
+          git -C containers archive --prefix=container-desktop/ -o "$top/SOURCES/container-desktop.tar.gz" HEAD LICENSE desktop
+          git -C windowcast archive --prefix=windowcast/ -o "$top/SOURCES/windowcast-launcher.tar.gz" HEAD LICENSE packaging/linux
           git -C lavender archive --prefix=lavender-session/ -o "$top/SOURCES/lavender-session.tar.gz" HEAD
           curl --fail --silent --show-error --location --retry 3 \
             https://gitlab.freedesktop.org/wlroots/wlroots/-/raw/0.19.3/protocol/wlr-layer-shell-unstable-v1.xml \
@@ -131,8 +142,8 @@ jobs:
           if test "$lavender_session" = 1; then
             cp "$top"/RPMS/*/lavender-session-[0-9]*.rpm repository/
           fi
-          printf 'mytop-compositor %s\ndroidtop %s\nmytop-containers %s\nlavender-session %s\n' "$GITHUB_SHA" \
-            "$DESKTOP_REVISION" "$CONTAINERS_REVISION" "$LAVENDER_REVISION" > repository/source-revisions.txt
+          printf 'mytop-compositor %s\nmytop-session %s\nmytop-containers %s\nlavender-session %s\nwindowcast %s\n' "$GITHUB_SHA" \
+            "$DESKTOP_REVISION" "$CONTAINERS_REVISION" "$LAVENDER_REVISION" "$WINDOWCAST_REVISION" > repository/source-revisions.txt
           createrepo_c repository
       - name: Check install and session registration
         run: |
@@ -185,7 +196,7 @@ jobs:
             if rpm -ql mytop-session-common mytop-desktop-session mytop-container-tools | grep -i lavender; then
               echo 'A shared session package owns a Lavender file.' >&2; exit 1
             fi
-            if rpm -ql lavender-session | grep -E '/(mytop-session|mytop-windowcast|mytop-containers)$'; then
+            if rpm -ql lavender-session | grep -E '/(bin/mytop-session|mytop-windowcast|bin/mytop-containers)$'; then
               echo 'lavender-session owns a file that belongs to the shared session package.' >&2; exit 1
             fi
             rpm -q --conflicts --obsoletes lavender-session mytop-compositor mytop-session-common

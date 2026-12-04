@@ -7,10 +7,14 @@ Summary:        Mytop native Wayland compositor
 License:        GPL-3.0-only AND MIT-CMU
 URL:            https://github.com/mytop-project/mytop-compositor
 Source0:        compositor.tar.gz
-Source1:        desktop-session.tar.gz
+# Session sources: shared launcher and LXQt/sway entries (mytop-session), container launcher
+# (mytop-containers desktop/), compositor-granted launcher (windowcast packaging/linux).
+Source1:        session.tar.gz
 Source2:        wlr-layer-shell-unstable-v1.xml
 # Lavender session files, from mytop-project/lavender-session (not from the OniiDroid desktop-linux sources).
 Source3:        lavender-session.tar.gz
+Source4:        container-desktop.tar.gz
+Source5:        windowcast-launcher.tar.gz
 BuildRequires:  gcc
 BuildRequires:  make
 BuildRequires:  meson
@@ -126,6 +130,8 @@ Mytop ScreenCast backend.
 %prep
 %setup -q -n compositor
 tar -xf %{SOURCE1}
+tar -xf %{SOURCE4}
+tar -xf %{SOURCE5}
 %if 0%{?with_lavender_session}
 tar -xf %{SOURCE3}
 %endif
@@ -138,7 +144,9 @@ cp %{SOURCE2} wlroots/protocol/
 
 %install
 %meson_install
-%make_install -C desktop/desktop-linux PREFIX=%{_prefix}
+%make_install -C session PREFIX=%{_prefix}
+%make_install -C container-desktop/desktop PREFIX=%{_prefix}
+%make_install -C windowcast/packaging/linux PREFIX=%{_prefix}
 %if 0%{?with_lavender_session}
 %make_install -C lavender-session PREFIX=%{_prefix} LAVENDER_PREFIX=%{lavender_prefix}
 # Plasma Login Manager passes Exec to a shell wrapper that splits it on spaces.
@@ -204,13 +212,13 @@ fi
 %{_bindir}/mytop-compositor
 
 %files -n mytop-session-common
-%license desktop/LICENSE
+%license session/LICENSE windowcast/LICENSE
 %{_bindir}/mytop-session
 %dir %{_datadir}/mytop-session
 %{_datadir}/mytop-session/mytop-windowcast
 
 %files -n mytop-desktop-session
-%license desktop/LICENSE
+%license session/LICENSE
 %{_datadir}/mytop-session/lxqt-managed-panel/
 %{_datadir}/wayland-sessions/mytop-native-lxqt.desktop
 %{_datadir}/xdg-desktop-portal/mytop-lxqt-portals.conf
@@ -240,7 +248,7 @@ fi
 %endif
 
 %files -n mytop-container-tools
-%license desktop/LICENSE
+%license container-desktop/LICENSE
 %{_bindir}/mytop-containers
 %{_datadir}/applications/mytop-containers.desktop
 
