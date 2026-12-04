@@ -1,0 +1,35 @@
+{
+    "layer": "top",
+    "position": "top",
+    "exclusive": true,
+    "modules-left": ["custom/apps", "sway/workspaces"],
+    "modules-center": ["wlr/taskbar"],
+    "modules-right": ["tray", "network", "pulseaudio", "battery", "clock"],
+    "custom/apps": {
+        "format": "Apps",
+        "tooltip": false,
+        "on-click": "fuzzel"
+    },
+    "wlr/taskbar": {
+        "format": "{icon}",
+        "icon-size": 20,
+        "tooltip-format": "{title}",
+        "on-click": "activate"
+    },
+    "network": {
+        "format-wifi": "{essid}",
+        "format-ethernet": "Wired",
+        "format-disconnected": "Offline"
+    },
+    "pulseaudio": {
+        "format": "Audio {volume}%",
+        "format-muted": "Muted"
+    },
+    "battery": {
+        "format": "{capacity}%"
+    },
+    "clock": {
+        "format": "{:%H:%M}",
+        "tooltip-format": "{:%A, %B %d}"
+    }
+}

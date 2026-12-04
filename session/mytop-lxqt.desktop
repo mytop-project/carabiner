@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Mytop (LXQt Wayland)
+Comment=Launch the LXQt desktop on Wayland
+Exec="@MYTOP_SESSION_EXEC@" --lxqt
+TryExec=startlxqtwayland
+Type=Application
+DesktopNames=LXQt

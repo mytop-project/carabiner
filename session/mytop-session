@@ -1,0 +1,657 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    --native-lavender) preview_name='Lavender (Preview)' ;;
+    --native-lilac) preview_name='Lilac (Preview)' ;;
+    *) preview_name='Mytop' ;;
+esac
+
+case "${XDG_RUNTIME_DIR:-}" in
+    /*)
+        if [ ! -d "$XDG_RUNTIME_DIR" ] || [ ! -O "$XDG_RUNTIME_DIR" ]; then
+            printf '%s needs a local login with a runtime directory owned by your user.\n' "$preview_name" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        printf '%s needs an absolute XDG_RUNTIME_DIR from the Linux login session.\n' "$preview_name" >&2
+        exit 1
+        ;;
+esac
+
+run_session() {
+    if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+        exec "$@"
+    fi
+    # Give all desktop clients the same bus, even on a TTY without an
+    # inherited address. Only use a socket owned by the logged-in user.
+    if [ -S "$XDG_RUNTIME_DIR/bus" ] && [ -O "$XDG_RUNTIME_DIR/bus" ]; then
+        bus_address=$(printf '%s' "$XDG_RUNTIME_DIR/bus" | LC_ALL=C sed \
+            -e 's/%/%25/g' -e 's/,/%2C/g' -e 's/;/%3B/g' -e 's/=/%3D/g' -e 's/ /%20/g')
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus_address"
+        exec "$@"
+    fi
+    if command -v dbus-run-session >/dev/null 2>&1; then
+        exec dbus-run-session -- "$@"
+    fi
+    printf '%s\n' 'Mytop needs a user D-Bus session or dbus-run-session.' >&2
+    exit 1
+}
+
+supports_windowcast() {
+    "$1" --help 2>/dev/null | grep -Fq -- 'droidtop-agent share-granted-window --listen'
+}
+
+use_lavender_keyboard_layout() {
+    # Explicit XKB layout or variant settings take precedence as a pair.
+    if [ "${XKB_DEFAULT_LAYOUT+x}" = x ] || [ "${XKB_DEFAULT_VARIANT+x}" = x ]; then
+        return 0
+    fi
+    command -v kreadconfig6 >/dev/null 2>&1 || return 0
+    # Lavender's own file first; the host's Plasma file is only read.
+    kxkbrc=$(lavender_kxkbrc "$1") || return 0
+    # Older Plasma records an explicit Use switch. Newer layouts omit it.
+    kreadconfig6 --file "$kxkbrc" --group Layout --key Use --type bool --default true || return 0
+    layout=$(kreadconfig6 --file "$kxkbrc" --group Layout --key LayoutList) || return 0
+    variant=$(kreadconfig6 --file "$kxkbrc" --group Layout --key VariantList) || return 0
+    case "$layout" in
+        ''|*[!a-zA-Z0-9_,+-]*) return 0 ;;
+    esac
+    case "$variant" in
+        '\0') variant= ;;
+        *[!a-zA-Z0-9_,+-]*) return 0 ;;
+    esac
+    export XKB_DEFAULT_LAYOUT="$layout" XKB_DEFAULT_VARIANT="$variant"
+    if [ "${XKB_DEFAULT_OPTIONS+x}" != x ]; then
+        options=$(kreadconfig6 --file "$kxkbrc" --group Layout --key Options) || return 0
+        case "$options" in
+            ''|*[!a-zA-Z0-9_:,+-]*) ;;
+            *) export XKB_DEFAULT_OPTIONS="$options" ;;
+        esac
+    fi
+}
+
+has_mobile_shell() (
+    IFS=:
+    set -f
+    for root in "${XDG_DATA_HOME:-${HOME:+$HOME/.local/share}}" ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do
+        case "$root" in
+            /*)
+                if [ -r "$root/plasma/shells/org.kde.plasma.mobileshell/metadata.json" ]; then
+                    exit 0
+                fi
+                ;;
+        esac
+    done
+    exit 1
+)
+
+require_native_shortcut_executable() {
+    case "$2" in
+        /*)
+            if [ -f "$2" ] && [ -x "$2" ]; then
+                return 0
+            fi
+            ;;
+    esac
+    printf '%s must name an absolute path to an executable file.\n' "$1" >&2
+    exit 1
+}
+
+case "${1:-}" in
+    --lxqt)
+        if ! command -v startlxqtwayland >/dev/null 2>&1; then
+            printf '%s\n' 'Install the LXQt Wayland session to use this desktop.' >&2
+            exit 1
+        fi
+        run_session startlxqtwayland
+        ;;
+    --native|--native-lxqt|--native-lavender|--native-lilac)
+        # The user manager may publish an empty DISPLAY for a session with
+        # no XWayland. Empty values must not turn a greeter login into a nested one.
+        [ -n "${WAYLAND_DISPLAY:-}" ] || unset WAYLAND_DISPLAY
+        [ -n "${WAYLAND_SOCKET:-}" ] || unset WAYLAND_SOCKET
+        [ -n "${DISPLAY:-}" ] || unset DISPLAY
+        desktop_mode=$1
+        if [ "$desktop_mode" = --native-lilac ]; then
+            if ! has_mobile_shell; then
+                printf '%s\n' 'Install the Lilac mobile shell to launch Lilac (Preview).' >&2
+                exit 1
+            fi
+            export MYTOP_LAVENDER_SHELL_PLUGIN=org.kde.plasma.mobileshell
+            desktop_mode=--native-lavender
+        elif [ "$desktop_mode" = --native-lavender ]; then
+            export MYTOP_LAVENDER_SHELL_PLUGIN=org.kde.plasma.desktop
+        fi
+        nested_lavender=false
+        shell_session_flag=--desktop-session
+        direct_backend=false
+        case "${WLR_BACKENDS:-}" in
+            ''|drm|libinput,drm|drm,libinput) direct_backend=true ;;
+        esac
+        if [ "$desktop_mode" = --native-lavender ]; then
+            if ! "$direct_backend" || [ -n "${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-}${DISPLAY:-}" ]; then
+                nested_lavender=true
+            fi
+            # Lavender keeps its own Plasma files, D-Bus session and state
+            # for every Lavender or Lilac session. Nothing above this line
+            # has touched the host's Plasma configuration.
+            lavender_env="@MYTOP_SESSION_DATADIR@/mytop-lavender-env"
+            if [ ! -r "$lavender_env" ]; then
+                printf 'Reinstall the Lavender session package to launch %s.\n' "$preview_name" >&2
+                exit 1
+            fi
+            . "$lavender_env"
+            lavender_require_prefix || exit 1
+            if ! command -v dbus-run-session >/dev/null 2>&1; then
+                printf '%s\n' 'Install dbus-run-session. Lavender runs on its own D-Bus session.' >&2
+                exit 1
+            fi
+            profile=session
+            if "$nested_lavender"; then profile=nested; fi
+            lavender_mobile=
+            if [ "${MYTOP_LAVENDER_SHELL_PLUGIN:-}" = org.kde.plasma.mobileshell ]; then lavender_mobile=mobile; fi
+            lavender_profile_root "$profile" $lavender_mobile || exit 1
+            use_lavender_keyboard_layout "$root/config"
+            lavender_enter_environment "$root"
+        fi
+        if [ "$desktop_mode" = --native-lxqt ]; then
+            if ! "$direct_backend"; then
+                printf '%s\n' 'Start the native LXQt preview with a direct Linux display backend.' >&2
+                exit 1
+            fi
+            if [ -n "${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-}${DISPLAY:-}" ]; then
+                printf '%s\n' 'Start the native LXQt preview from the display manager or a Linux TTY.' >&2
+                exit 1
+            fi
+        fi
+        for dependency in mytop-compositor swaylock; do
+            if ! command -v "$dependency" >/dev/null 2>&1; then
+                printf 'The native Mytop session needs %s.\n' "$dependency" >&2
+                exit 1
+            fi
+        done
+        compositor_help=$(mytop-compositor --help 2>&1 || :)
+        if [ "$desktop_mode" != --native ] &&
+            ! printf '%s\n' "$compositor_help" | grep -Fq -- '--desktop-session PATH'; then
+            printf '%s\n' 'Update mytop-compositor to start a desktop shell.' >&2
+            exit 1
+        fi
+        if [ "$desktop_mode" = --native-lavender ]; then
+            lavender_shell=$lavender_prefix/bin/plasmashell
+            desktop_session="@MYTOP_SESSION_DATADIR@/mytop-lavender-shell"
+            if [ ! -x "$desktop_session" ]; then
+                printf 'Reinstall the Mytop session package to launch %s.\n' "$preview_name" >&2
+                exit 1
+            fi
+            export MYTOP_LAVENDER_EXEC="$lavender_shell"
+            lavender_adapters=${MYTOP_LAVENDER_ADAPTERS:-auto}
+            case "$lavender_adapters" in
+                auto|0|1) ;;
+                *)
+                    printf '%s\n' 'Set MYTOP_LAVENDER_ADAPTERS to auto, 0, or 1.' >&2
+                    exit 1
+                    ;;
+            esac
+            if printf '%s\n' "$compositor_help" | grep -Fq -- '--private-desktop-session PATH'; then
+                case "$lavender_adapters" in
+                    1)
+                        shell_session_flag=--private-desktop-session
+                        ;;
+                    auto)
+                        marker="$lavender_prefix/bin/lavender-adapters-v1"
+                        if [ -f "$marker" ] && grep -Fxq -- 'lavender-adapters-v1' "$marker"; then
+                            shell_session_flag=--private-desktop-session
+                        fi
+                        ;;
+                esac
+            elif [ "$lavender_adapters" = 1 ]; then
+                printf '%s\n' 'Update mytop-compositor for the Lavender task and workspace adapters.' >&2
+                exit 1
+            fi
+            if [ "$lavender_adapters" = auto ] &&
+                [ "$shell_session_flag" != --private-desktop-session ]; then
+                printf '%s\n' 'The Lavender task and workspace adapters are unavailable. Taskbars and workspace controls may be incomplete.' >&2
+            fi
+        fi
+        if [ -n "${MYTOP_NATIVE_TERMINAL:-}" ]; then
+            terminal=$MYTOP_NATIVE_TERMINAL
+            require_native_shortcut_executable MYTOP_NATIVE_TERMINAL "$terminal"
+        elif [ "$desktop_mode" = --native-lavender ] && terminal=$(command -v konsole); then
+            :
+        elif [ "$desktop_mode" = --native-lxqt ] && terminal=$(command -v qterminal); then
+            :
+        elif ! terminal=$(command -v foot); then
+            case "$desktop_mode" in
+                --native-lavender) message="Install Konsole or Foot to launch $preview_name." ;;
+                --native-lxqt) message='Install QTerminal or Foot to launch the LXQt preview.' ;;
+                *) message='Install Foot to launch the native Mytop session.' ;;
+            esac
+            printf '%s\n' "$message" >&2
+            exit 1
+        fi
+        export XDG_CURRENT_DESKTOP=Mytop
+        export XDG_SESSION_DESKTOP=mytop-native
+        export XDG_SESSION_TYPE=wayland
+        locker=$(command -v swaylock)
+        if [ "$desktop_mode" = --native-lavender ] &&
+            [ -x "@MYTOP_SESSION_DATADIR@/mytop-lavender-lock" ]; then
+            locker="@MYTOP_SESSION_DATADIR@/mytop-lavender-lock"
+        fi
+        set -- mytop-compositor --locker "$locker" --terminal "$terminal"
+        # Mytop's own settings live in the host config directory. In a Lavender
+        # session XDG_CONFIG_HOME is Lavender's private root, so use the saved host path.
+        config_root=${LAVENDER_HOST_CONFIG_HOME:-${XDG_CONFIG_HOME:-}}
+        case "$config_root" in
+            /*) ;;
+            *) config_root=${HOME:+$HOME/.config} ;;
+        esac
+        lock_before_sleep=${MYTOP_NATIVE_LOCK_BEFORE_SLEEP:-0}
+        if [ -z "${MYTOP_NATIVE_LOCK_BEFORE_SLEEP+x}" ] &&
+            [ "$desktop_mode" = --native-lavender ] && ! "$nested_lavender" &&
+            [ -n "$config_root" ] && [ -f "$config_root/mytop/lock-before-sleep" ]; then
+            lock_before_sleep=1
+        fi
+        case "$lock_before_sleep" in
+            0) ;;
+            1)
+                if [ "$desktop_mode" != --native-lavender ] || ! "$direct_backend" ||
+                    [ -n "${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-}${DISPLAY:-}" ]; then
+                    printf 'Lock before sleep requires a direct %s login from the display manager or a Linux TTY.\n' "$preview_name" >&2
+                    exit 1
+                fi
+                if ! printf '%s\n' "$compositor_help" | grep -Fq -- '--direct-logind on'; then
+                    printf '%s\n' 'Update mytop-compositor to use the native lock-before-sleep option.' >&2
+                    exit 1
+                fi
+                set -- "$@" --direct-logind on
+                ;;
+            *)
+                printf '%s\n' 'Set MYTOP_NATIVE_LOCK_BEFORE_SLEEP to 0 or 1.' >&2
+                exit 1
+                ;;
+        esac
+        case "${MYTOP_NATIVE_XWAYLAND:-auto}" in
+            1)
+                if ! command -v Xwayland >/dev/null 2>&1; then
+                    printf 'Install XWayland before starting %s with native X11 support required.\n' "$preview_name" >&2
+                    exit 1
+                fi
+                if ! printf '%s\n' "$compositor_help" | grep -Fq -- '--xwayland on'; then
+                    printf '%s\n' 'Install a mytop-compositor build with XWayland support to enable native X11 apps.' >&2
+                    exit 1
+                fi
+                set -- "$@" --xwayland on
+                ;;
+            auto)
+                if [ "$desktop_mode" = --native-lavender ] && ! "$nested_lavender"; then
+                    if command -v Xwayland >/dev/null 2>&1 &&
+                        printf '%s\n' "$compositor_help" | grep -Fq -- '--xwayland auto'; then
+                        set -- "$@" --xwayland auto
+                    else
+                        printf '%s is starting without XWayland. X11 applications will be unavailable.\n' "$preview_name" >&2
+                    fi
+                fi
+                ;;
+            0) ;;
+            *)
+                printf '%s\n' 'Set MYTOP_NATIVE_XWAYLAND to auto, 0, or 1.' >&2
+                exit 1
+                ;;
+        esac
+        idle_lock=${MYTOP_NATIVE_IDLE_LOCK_SECONDS:-0}
+        if [ "$idle_lock" != 0 ]; then
+            if printf '%s\n' "$compositor_help" | grep -Fq -- '[--idle-lock SECONDS]'; then
+                set -- "$@" --idle-lock "$idle_lock"
+            else
+                printf '%s\n' 'Update mytop-compositor to use the configured automatic lock timeout.' >&2
+                exit 1
+            fi
+        fi
+        if [ "$desktop_mode" = --native-lavender ] &&
+            printf '%s\n' "$compositor_help" | grep -Fq -- '--lavender-lock-shortcut on'; then
+            set -- "$@" --lavender-lock-shortcut on
+        fi
+
+        if [ "$desktop_mode" = --native-lavender ] &&
+            printf '%s\n' "$compositor_help" | grep -Fq -- '--runner PATH'; then
+            if runner=$(command -v krunner) || runner=$(command -v fuzzel); then
+                set -- "$@" --runner "$runner"
+            else
+                printf 'Install KRunner or Fuzzel to use Alt+Space and Alt+F2 in %s.\n' "$preview_name" >&2
+            fi
+        fi
+
+        if [ "$desktop_mode" = --native-lavender ] &&
+            printf '%s\n' "$compositor_help" | grep -Fq -- '--wpctl PATH' &&
+            wpctl=$(command -v wpctl); then
+            set -- "$@" --wpctl "$wpctl"
+        fi
+
+        if [ -n "${MYTOP_NATIVE_LAUNCHER:-}" ]; then
+            require_native_shortcut_executable MYTOP_NATIVE_LAUNCHER "$MYTOP_NATIVE_LAUNCHER"
+            set -- "$@" --launcher "$MYTOP_NATIVE_LAUNCHER"
+        elif [ "$desktop_mode" = --native-lxqt ] && launcher=$(command -v lxqt-runner); then
+            set -- "$@" --launcher "$launcher"
+        elif [ "$desktop_mode" = --native-lavender ] && [ "$shell_session_flag" = --private-desktop-session ] &&
+            [ "${MYTOP_LAVENDER_SHELL_PLUGIN:-org.kde.plasma.desktop}" = org.kde.plasma.desktop ] &&
+            [ -x "@MYTOP_SESSION_DATADIR@/mytop-lavender-launcher" ]; then
+            launcher_flag=--launcher
+            if printf '%s\n' "$compositor_help" | grep -Fq -- '--launcher-output PATH'; then
+                launcher_flag=--launcher-output
+            fi
+            set -- "$@" "$launcher_flag" "@MYTOP_SESSION_DATADIR@/mytop-lavender-launcher"
+            if printf '%s\n' "$compositor_help" | grep -Fq -- '--super-launcher-shortcut on'; then
+                set -- "$@" --super-launcher-shortcut on
+            fi
+        elif launcher=$(command -v fuzzel); then
+            set -- "$@" --launcher "$launcher"
+        elif [ "$desktop_mode" = --native ]; then
+            printf '%s\n' 'The native Mytop session needs fuzzel.' >&2
+            exit 1
+        elif [ "$desktop_mode" = --native-lavender ]; then
+            printf '%s\n' 'Install Fuzzel to use Super+D in the Lavender preview.' >&2
+        else
+            printf '%s\n' 'Install LXQt Runner or Fuzzel to use Super+D. Applications can still open from the LXQt panel.' >&2
+        fi
+        if [ -n "${MYTOP_NATIVE_OUTPUT_SCALE:-}" ]; then
+            if printf '%s\n' "$compositor_help" | grep -Fq -- '[--output-scale FACTOR]'; then
+                set -- "$@" --output-scale "$MYTOP_NATIVE_OUTPUT_SCALE"
+            else
+                printf '%s\n' 'Update mytop-compositor to use MYTOP_NATIVE_OUTPUT_SCALE.' >&2
+            fi
+        fi
+        if [ -n "${MYTOP_NATIVE_TOUCH_OUTPUT:-}" ]; then
+            if printf '%s\n' "$compositor_help" | grep -Fq -- '[--touch-output NAME]'; then
+                set -- "$@" --touch-output "$MYTOP_NATIVE_TOUCH_OUTPUT"
+            else
+                printf '%s\n' 'Update mytop-compositor to use MYTOP_NATIVE_TOUCH_OUTPUT.' >&2
+            fi
+        fi
+        capture_list=${config_root:+$config_root/mytop/windowcast-launchers}
+        if [ -z "${MYTOP_NATIVE_CAPTURE_CLIENT:-}" ] && [ -n "$capture_list" ] && [ -f "$capture_list" ]; then
+            if ! printf '%s\n' "$compositor_help" | grep -Fq -- '[--capture-client PATH]...'; then
+                printf '%s\n' 'Update Carabiner to use the windowcast-launchers file. Starting without window sharing.' >&2
+            elif [ -r "$capture_list" ] && [ -O "$capture_list" ]; then
+                capture_paths=
+                capture_count=0
+                newline='
+'
+                while IFS= read -r path || [ -n "$path" ]; do
+                    case "$path" in
+                        ''|\#*) continue ;;
+                        /*) ;;
+                        *) capture_count=0; break ;;
+                    esac
+                    case "$newline$capture_paths" in
+                        *"$newline$path$newline"*) capture_count=0; break ;;
+                    esac
+                    if [ "$capture_count" -ge 4 ] || [ ! -f "$path" ] || [ ! -x "$path" ]; then
+                        capture_count=0
+                        break
+                    fi
+                    capture_count=$((capture_count + 1))
+                    capture_paths=$capture_paths$path$newline
+                done < "$capture_list"
+                if [ "$capture_count" -gt 0 ]; then
+                    while IFS= read -r path; do
+                        if [ -n "$path" ]; then set -- "$@" --capture-client "$path"; fi
+                    done <<EOF
+$capture_paths
+EOF
+                else
+                    printf '%s\n' 'List one to four distinct absolute executable paths in windowcast-launchers. Starting without window sharing.' >&2
+                fi
+            else
+                printf '%s\n' 'Use a readable windowcast-launchers file owned by your user. Starting without window sharing.' >&2
+            fi
+        elif [ -n "${MYTOP_NATIVE_CAPTURE_CLIENT:-}${MYTOP_WINDOWCAST_LISTEN:-}${MYTOP_WINDOWCAST_STATE:-}" ]; then
+            capture_client="@MYTOP_SESSION_DATADIR@/mytop-windowcast"
+            if ! printf '%s\n' "$compositor_help" | grep -Fq -- '[--capture-client PATH]'; then
+                printf '%s\n' 'This Mytop compositor does not support window sharing. Starting the desktop without it.' >&2
+            elif [ -n "${MYTOP_NATIVE_CAPTURE_CLIENT:-}" ]; then
+                if [ "${MYTOP_NATIVE_CAPTURE_CLIENT#/}" != "$MYTOP_NATIVE_CAPTURE_CLIENT" ] &&
+                    [ -f "$MYTOP_NATIVE_CAPTURE_CLIENT" ] && [ -x "$MYTOP_NATIVE_CAPTURE_CLIENT" ]; then
+                    set -- "$@" --capture-client "$MYTOP_NATIVE_CAPTURE_CLIENT"
+                else
+                    printf '%s\n' 'Set MYTOP_NATIVE_CAPTURE_CLIENT to an absolute executable path. Starting without window sharing.' >&2
+                fi
+            elif [ -z "${MYTOP_WINDOWCAST_LISTEN:-}" ] || [ -z "${MYTOP_WINDOWCAST_STATE:-}" ]; then
+                printf '%s\n' 'Set both MYTOP_WINDOWCAST_LISTEN and MYTOP_WINDOWCAST_STATE to enable window sharing.' >&2
+            elif [ ! -f "$capture_client" ] || [ ! -x "$capture_client" ]; then
+                printf 'The Windowcast launcher is missing or unusable at %s. Starting without window sharing.\n' "$capture_client" >&2
+            else
+                agent=$(command -v droidtop-agent || :)
+                user_agent=
+                case "${HOME:-}" in
+                    /*)
+                        if [ -f "$HOME/.local/bin/droidtop-agent" ] &&
+                            [ -x "$HOME/.local/bin/droidtop-agent" ]; then
+                            user_agent=$HOME/.local/bin/droidtop-agent
+                        fi
+                        ;;
+                esac
+                if [ "${MYTOP_WINDOWCAST_STATE#/}" = "$MYTOP_WINDOWCAST_STATE" ] ||
+                    [ ! -d "$MYTOP_WINDOWCAST_STATE" ] || [ ! -x "$MYTOP_WINDOWCAST_STATE" ]; then
+                    printf '%s\n' 'Set MYTOP_WINDOWCAST_STATE to an absolute directory the desktop user can access. Starting without window sharing.' >&2
+                elif [ -n "${MYTOP_WINDOWCAST_AGENT:-}" ]; then
+                    if [ "${MYTOP_WINDOWCAST_AGENT#/}" != "$MYTOP_WINDOWCAST_AGENT" ] &&
+                        [ -f "$MYTOP_WINDOWCAST_AGENT" ] && [ -x "$MYTOP_WINDOWCAST_AGENT" ] &&
+                        supports_windowcast "$MYTOP_WINDOWCAST_AGENT"; then
+                        export MYTOP_WINDOWCAST_AGENT
+                        set -- "$@" --capture-client "$capture_client"
+                    else
+                        printf '%s\n' 'Set MYTOP_WINDOWCAST_AGENT to an absolute Droidtop Agent executable with window sharing support. Starting without window sharing.' >&2
+                    fi
+                elif [ -z "$agent$user_agent" ]; then
+                    printf '%s\n' 'Install Droidtop Agent to enable window sharing.' >&2
+                elif [ -n "$agent" ] && supports_windowcast "$agent"; then
+                    export MYTOP_WINDOWCAST_AGENT="$agent"
+                    set -- "$@" --capture-client "$capture_client"
+                elif [ -n "$user_agent" ] && [ "$user_agent" != "$agent" ] && supports_windowcast "$user_agent"; then
+                    export MYTOP_WINDOWCAST_AGENT="$user_agent"
+                    set -- "$@" --capture-client "$capture_client"
+                else
+                    printf '%s\n' 'This Droidtop Agent does not support compositor-granted window sharing. Starting without window sharing.' >&2
+                fi
+            fi
+        fi
+        case "${HOME:-}" in
+            /*)
+                if [ -d "$HOME" ] &&
+                    printf '%s\n' "$compositor_help" | grep -Fq -- '[--open-home PATH]' &&
+                    { opener=$(command -v xdg-open) ||
+                        { [ "$desktop_mode" = --native-lxqt ] && opener=$(command -v pcmanfm-qt); }; }; then
+                    set -- "$@" --open-home "$opener"
+                fi
+                ;;
+        esac
+        if [ "$desktop_mode" = --native-lxqt ]; then
+            if ! desktop_session=$(command -v lxqt-session); then
+                printf '%s\n' 'Install LXQt to use this desktop.' >&2
+                exit 1
+            fi
+            export XDG_CURRENT_DESKTOP=Mytop-LXQt:Mytop:LXQt:wlroots
+            export XDG_SESSION_DESKTOP=mytop-native-lxqt
+            export QT_QPA_PLATFORM=wayland
+            export QT_QPA_PLATFORMTHEME=lxqt
+            export QT_ACCESSIBILITY=1
+            export XDG_MENU_PREFIX=lxqt-
+            set -- "$@" --desktop-session "$desktop_session"
+            if ! printf '%s\n' "$compositor_help" | grep -Fq -- '[--session-menu PATH]'; then
+                printf '%s\n' 'This Mytop compositor may end the session immediately on Super+Shift+E. Use LXQt Log Out or update the compositor.' >&2
+            elif session_menu=$(command -v lxqt-leave); then
+                set -- "$@" --session-menu "$session_menu"
+            else
+                printf '%s\n' 'Install lxqt-leave to open the LXQt session menu with Super+Shift+E.' >&2
+            fi
+            panel_mask="@MYTOP_SESSION_DATADIR@/lxqt-managed-panel"
+            user_autostart=
+            case "${XDG_CONFIG_HOME:-}" in
+                /*) user_autostart=$XDG_CONFIG_HOME/autostart ;;
+                *)
+                    case "${HOME:-}" in
+                        /*) user_autostart=$HOME/.config/autostart ;;
+                    esac
+                    ;;
+            esac
+            if [ "${MYTOP_NATIVE_PANEL:-1}" != 0 ] && ! panel=$(command -v lxqt-panel); then
+                printf '%s\n' 'Install lxqt-panel for the application menu, taskbar, and workspace controls. Starting LXQt without the panel.' >&2
+            elif [ "${MYTOP_NATIVE_PANEL:-1}" != 0 ] &&
+                printf '%s\n' "$compositor_help" | grep -Fq -- '--shell-panel PATH' &&
+                [ -f "$panel_mask/autostart/lxqt-panel_wayland.desktop" ] && [ -r "$panel_mask/autostart/lxqt-panel_wayland.desktop" ] &&
+                [ -f "$panel_mask/autostart/lxqt-panel.desktop" ] && [ -r "$panel_mask/autostart/lxqt-panel.desktop" ]; then
+                if [ -n "$user_autostart" ] && {
+                    [ -e "$user_autostart/lxqt-panel_wayland.desktop" ] ||
+                    [ -L "$user_autostart/lxqt-panel_wayland.desktop" ] ||
+                    [ -e "$user_autostart/lxqt-panel.desktop" ] ||
+                    [ -L "$user_autostart/lxqt-panel.desktop" ];
+                }; then
+                    printf '%s\n' 'Leaving LXQt panel startup to your existing autostart preferences.' >&2
+                else
+                    export XDG_CONFIG_DIRS="$panel_mask:${XDG_CONFIG_DIRS:-/etc/xdg}"
+                    set -- "$@" --shell-panel "$panel"
+                fi
+            elif [ "${MYTOP_NATIVE_PANEL:-1}" != 0 ]; then
+                printf '%s\n' 'Managed panel startup is unavailable. LXQt will use its normal autostart settings.' >&2
+            fi
+        elif [ "$desktop_mode" = --native-lavender ]; then
+            export XDG_CURRENT_DESKTOP=Mytop-Lavender:Mytop:KDE
+            screencast_backend=${MYTOP_NATIVE_SCREENCAST_BACKEND:-}
+            if [ -z "${MYTOP_NATIVE_SCREENCAST_BACKEND+x}" ] &&
+                [ "$MYTOP_LAVENDER_SHELL_PLUGIN" = org.kde.plasma.desktop ]; then
+                if [ -n "$config_root" ] && [ -f "$config_root/mytop/enable-screencast" ]; then
+                    screencast_backend=/usr/libexec/mytop-screencast-backend
+                fi
+            fi
+            if [ -n "$screencast_backend" ]; then
+                screencast_assets="@MYTOP_SESSION_DATADIR@/../mytop-obs-capture-draft"
+                portal_assets="@MYTOP_SESSION_DATADIR@/../xdg-desktop-portal"
+                case "$screencast_backend" in
+                    /*) ;;
+                    *) screencast_backend= ;;
+                esac
+                if "$nested_lavender" ||
+                    [ ! -f "$screencast_backend" ] || [ ! -x "$screencast_backend" ] ||
+                    [ ! -x /usr/bin/slurp ] || [ ! -x /usr/bin/timeout ] ||
+                    ! printf '%s\n' "$compositor_help" | grep -Fq -- '--portal-capture-launcher PATH' ||
+                    ! printf '%s\n' "$compositor_help" | grep -Fq -- '[--activation-environment PATH]' ||
+                    ! command -v dbus-update-activation-environment >/dev/null 2>&1 ||
+                    [ ! -x "$screencast_assets/start-wlr-portal" ] ||
+                    [ ! -r "$portal_assets/mytop-lavender-screencast-portals.conf" ] ||
+                    [ ! -r "$portal_assets/portals/mytop.portal" ]; then
+                    printf '%s\n' 'Mytop ScreenCast needs a direct login, current compositor and installed preview assets. Starting without ScreenCast.' >&2
+                else
+                    export XDG_CURRENT_DESKTOP="Mytop-Lavender-ScreenCast:$XDG_CURRENT_DESKTOP"
+                    set -- "$@" --portal-capture-launcher "$screencast_assets/start-wlr-portal" \
+                        --portal-capture-backend "$screencast_backend"
+                fi
+            fi
+            if [ -x /usr/bin/mytop-view-compartment ] &&
+                printf '%s\n' "$compositor_help" | grep -Fq -- '--compartment-viewer PATH'; then
+                set -- "$@" --compartment-viewer /usr/bin/mytop-view-compartment
+            fi
+            export XDG_SESSION_DESKTOP=mytop-native-lavender
+            export XDG_MENU_PREFIX=plasma-
+            polkit_agent=/usr/libexec/kf6/polkit-kde-authentication-agent-1
+            if ! "$nested_lavender" && [ -x "$polkit_agent" ] &&
+                printf '%s\n' "$compositor_help" | grep -Fq -- '[--polkit-agent PATH]'; then
+                set -- "$@" --polkit-agent "$polkit_agent"
+            fi
+            if [ "${MYTOP_LAVENDER_SHELL_PLUGIN:-}" = org.kde.plasma.mobileshell ]; then
+                export PLASMA_PLATFORM="${PLASMA_PLATFORM:-phone:handset}"
+                export QT_QUICK_CONTROLS_MOBILE="${QT_QUICK_CONTROLS_MOBILE:-true}"
+            else
+                # A desktop preview can be launched from inside a mobile session.
+                unset PLASMA_PLATFORM QT_QUICK_CONTROLS_MOBILE
+            fi
+            # Every Lavender session runs on its own D-Bus session.
+            export MYTOP_LAVENDER_PRIVATE_BUS=1
+            if "$nested_lavender"; then
+                export MYTOP_LAVENDER_NESTED=1
+            else
+                unset MYTOP_LAVENDER_NESTED
+            fi
+            if [ "$shell_session_flag" = --private-desktop-session ]; then
+                export MYTOP_LAVENDER_EXT_WORKSPACE=1 MYTOP_LAVENDER_WLR_TASKS=1
+            else
+                unset MYTOP_LAVENDER_EXT_WORKSPACE MYTOP_LAVENDER_WLR_TASKS
+            fi
+            set -- "$@" "$shell_session_flag" "$desktop_session"
+            if printf '%s\n' "$compositor_help" | grep -Fq -- '[--confirm-exit PATH]'; then
+                if confirmation=$(command -v kdialog); then
+                    set -- "$@" --confirm-exit "$confirmation"
+                fi
+            elif printf '%s\n' "$compositor_help" | grep -Fq -- '[--exit-shortcut on]'; then
+                set -- "$@" --exit-shortcut on
+            fi
+        elif [ "${MYTOP_NATIVE_PANEL:-1}" != 0 ] && panel=$(command -v waybar); then
+            panel_assets=${MYTOP_SESSION_CONFIG:-@MYTOP_SESSION_DATADIR@}
+            case "$panel_assets" in
+                /*) ;;
+                *) panel_assets=$PWD/$panel_assets ;;
+            esac
+            if [ -f "$panel_assets/native-waybar.json" ] && [ -r "$panel_assets/native-waybar.json" ] &&
+                [ -f "$panel_assets/style.css" ] && [ -r "$panel_assets/style.css" ]; then
+                set -- "$@" --panel "$panel" --panel-config "$panel_assets/native-waybar.json" \
+                    --panel-style "$panel_assets/style.css"
+            else
+                printf '%s\n' 'Mytop could not read the native panel configuration. Starting without the panel.' >&2
+            fi
+        fi
+        # Only a direct login can publish this compositor to desktop services.
+        if "$direct_backend" &&
+            [ -z "${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-}${DISPLAY:-}" ]; then
+            if activation_environment=$(command -v dbus-update-activation-environment) &&
+                printf '%s\n' "$compositor_help" | grep -Fq -- '[--activation-environment PATH]'; then
+                set -- "$@" --activation-environment "$activation_environment"
+            elif [ "$desktop_mode" = --native-lavender ]; then
+                printf '%s needs dbus-update-activation-environment and a current mytop-compositor. Select another session at the login screen.\n' "$preview_name" >&2
+                exit 1
+            elif [ "$desktop_mode" = --native-lxqt ]; then
+                printf '%s\n' 'Install dbus-update-activation-environment and a current mytop-compositor to publish the display for desktop services.' >&2
+            fi
+            if [ "$desktop_mode" = --native ] && notifications=$(command -v mako) &&
+                printf '%s\n' "$compositor_help" | grep -Fq -- '[--notifications PATH]'; then
+                set -- "$@" --notifications "$notifications"
+            fi
+        fi
+        if [ "$desktop_mode" = --native-lavender ]; then
+            # A private bus keeps D-Bus activation on Lavender's service
+            # directories and away from the user bus a stock Plasma session
+            # may be using. The address was unset in the environment above.
+            exec dbus-run-session -- "$@"
+        fi
+        run_session "$@"
+        ;;
+    '') ;;
+    *)
+        printf '%s\n' 'Usage: mytop-session [--lxqt | --native | --native-lxqt | --native-lavender | --native-lilac]' >&2
+        exit 2
+        ;;
+esac
+
+for dependency in sway swaybg swaymsg swaynag waybar fuzzel foot mako swaylock swayidle dbus-update-activation-environment; do
+    if ! command -v "$dependency" >/dev/null 2>&1; then
+        printf 'Mytop needs %s. Install it before starting the session.\n' "$dependency" >&2
+        exit 1
+    fi
+done
+
+MYTOP_SESSION_CONFIG=${MYTOP_SESSION_CONFIG:-@MYTOP_SESSION_DATADIR@}
+for asset in sway.conf waybar.json style.css; do
+    if [ ! -r "$MYTOP_SESSION_CONFIG/$asset" ]; then
+        printf 'Mytop cannot read %s/%s.\n' "$MYTOP_SESSION_CONFIG" "$asset" >&2
+        exit 1
+    fi
+done
+
+export MYTOP_SESSION_CONFIG
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+# Portals resolve their compositor backend using the desktop name.
+export XDG_CURRENT_DESKTOP=sway
+export XDG_SESSION_DESKTOP=mytop
+export XDG_SESSION_TYPE=wayland
+
+run_session sway --config "$MYTOP_SESSION_CONFIG/sway.conf"

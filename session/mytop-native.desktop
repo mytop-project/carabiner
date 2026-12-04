@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Mytop (Native Preview)
+Comment=Launch the experimental Mytop Wayland compositor
+Exec="@MYTOP_SESSION_EXEC@" --native
+TryExec=mytop-compositor
+Type=Application
+DesktopNames=Mytop

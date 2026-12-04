@@ -7,8 +7,14 @@ Summary:        Mytop native Wayland compositor
 License:        GPL-3.0-only AND MIT-CMU
 URL:            https://github.com/mytop-project/mytop-compositor
 Source0:        compositor.tar.gz
-Source1:        desktop-session.tar.gz
+# Session sources: the shared launcher and LXQt/sway entries are in this repository (session/);
+# the container launcher is mytop-containers desktop/, the compositor-granted launcher is
+# windowcast packaging/linux.
 Source2:        wlr-layer-shell-unstable-v1.xml
+# Lavender session files, from mytop-project/lavender-session (not from the OniiDroid desktop-linux sources).
+Source3:        lavender-session.tar.gz
+Source4:        container-desktop.tar.gz
+Source5:        windowcast-launcher.tar.gz
 BuildRequires:  gcc
 BuildRequires:  make
 BuildRequires:  meson
@@ -123,7 +129,11 @@ Mytop ScreenCast backend.
 
 %prep
 %setup -q -n compositor
-tar -xf %{SOURCE1}
+tar -xf %{SOURCE4}
+tar -xf %{SOURCE5}
+%if 0%{?with_lavender_session}
+tar -xf %{SOURCE3}
+%endif
 mkdir -p wlroots/protocol
 cp %{SOURCE2} wlroots/protocol/
 
@@ -133,8 +143,11 @@ cp %{SOURCE2} wlroots/protocol/
 
 %install
 %meson_install
-%make_install -C desktop/desktop-linux PREFIX=%{_prefix} LAVENDER_PREFIX=%{lavender_prefix}
+%make_install -C session PREFIX=%{_prefix}
+%make_install -C container-desktop/desktop PREFIX=%{_prefix}
+%make_install -C windowcast/packaging/linux PREFIX=%{_prefix}
 %if 0%{?with_lavender_session}
+%make_install -C lavender-session PREFIX=%{_prefix} LAVENDER_PREFIX=%{lavender_prefix}
 # Plasma Login Manager passes Exec to a shell wrapper that splits it on spaces.
 # The Fedora bindir has no spaces, so it needs no Desktop Entry quoting.
 sed -i 's|^Exec="\([^"]*\)" |Exec=\1 |' \
@@ -172,19 +185,6 @@ install -D -m 644 packaging/portal-capture-draft/mytop.portal \
 install -m 644 packaging/portal-capture-draft/mytop-lavender-screencast-portals.conf \
     %{buildroot}%{_datadir}/xdg-desktop-portal/
 %endif
-%if ! 0%{?with_lavender_session}
-rm -f %{buildroot}%{_datadir}/wayland-sessions/mytop-native-lavender.desktop \
-   %{buildroot}%{_prefix}/lib/lavender/share/xdg-desktop-portal/mytop-lavender-portals.conf \
-   %{buildroot}%{_datadir}/mytop-session/mytop-lavender-env \
-   %{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell \
-   %{buildroot}%{_datadir}/mytop-session/mytop-lavender-launcher \
-   %{buildroot}%{_datadir}/mytop-session/mytop-lavender-lock \
-   %{buildroot}%{_datadir}/mytop-session/mytop-lavender-autostart \
-   %{buildroot}%{_prefix}/lib/lavender/share/dbus-1/services/org.kde.KSplash.service \
-   %{buildroot}%{_prefix}/lib/lavender/etc/xdg/plasma-welcomerc \
-   %{buildroot}%{_datadir}/mytop-session/lavender-wallpaper.svg \
-   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
-%endif
 rm %{buildroot}%{_datadir}/wayland-sessions/mytop.desktop \
    %{buildroot}%{_datadir}/wayland-sessions/mytop-lxqt.desktop \
    %{buildroot}%{_datadir}/wayland-sessions/mytop-native.desktop
@@ -211,20 +211,20 @@ fi
 %{_bindir}/mytop-compositor
 
 %files -n mytop-session-common
-%license desktop/LICENSE
+%license LICENSE windowcast/LICENSE
 %{_bindir}/mytop-session
 %dir %{_datadir}/mytop-session
 %{_datadir}/mytop-session/mytop-windowcast
 
 %files -n mytop-desktop-session
-%license desktop/LICENSE
+%license LICENSE
 %{_datadir}/mytop-session/lxqt-managed-panel/
 %{_datadir}/wayland-sessions/mytop-native-lxqt.desktop
 %{_datadir}/xdg-desktop-portal/mytop-lxqt-portals.conf
 
 %if 0%{?with_lavender_session}
 %files -n lavender-session
-%license desktop/LICENSE
+%license lavender-session/LICENSE
 %{_bindir}/lavender-display-layout
 %{_datadir}/mytop-session/mytop-lavender-env
 %{_datadir}/mytop-session/mytop-lavender-shell
@@ -247,7 +247,7 @@ fi
 %endif
 
 %files -n mytop-container-tools
-%license desktop/LICENSE
+%license container-desktop/LICENSE
 %{_bindir}/mytop-containers
 %{_datadir}/applications/mytop-containers.desktop
 
