@@ -187,6 +187,28 @@ foreach name : ['mytop-global-shortcuts-v1', 'mytop-form-factor-v1',
   )
 endforeach
 
+# zwp_input_method_v1 and zwp_input_panel_v1 come from wayland-protocols.
+input_method_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir')
+  / 'unstable/input-method/input-method-unstable-v1.xml'
+input_method_server_header = custom_target(
+  'input-method-server-header',
+  input: input_method_xml,
+  output: 'input-method-unstable-v1-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+input_method_client_header = custom_target(
+  'input-method-client-header',
+  input: input_method_xml,
+  output: 'input-method-unstable-v1-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+input_method_code = custom_target(
+  'input-method-code',
+  input: input_method_xml,
+  output: 'input-method-unstable-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 executable(
   'mytop-compositor',
   ['main.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
@@ -270,3 +292,13 @@ if systemd.found()
   )
   test('kwin-facade', kwin_facade_test, timeout: 60)
 endif
+
+input_method_test = executable(
+  'test-input-method-v1',
+  ['tests/test_input_method_v1.c', 'input_method_v1.c', input_method_server_header,
+   input_method_client_header, input_method_code],
+  dependencies: [wayland_server, wayland_client],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-method-v1', input_method_test, timeout: 60)
