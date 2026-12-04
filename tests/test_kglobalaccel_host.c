@@ -1,0 +1,313 @@
+// The org.kde.kglobalaccel host over a direct peer connection, so no session
+// bus is needed. The "client" bus plays the part of KGlobalAccel; the host runs
+// on a wayland event loop and both are pumped from this one thread.
+
+#include <poll.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <systemd/sd-bus.h>
+#include <systemd/sd-id128.h>
+#include <unistd.h>
+#include <wayland-server-core.h>
+
+#include "kglobalaccel_host.h"
+
+static int failures;
+
+#define CHECK(condition) \
+    do { \
+        if (!(condition)) { \
+            fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #condition); \
+            failures++; \
+        } \
+    } while (0)
+
+#define REQUIRE(condition) \
+    do { \
+        if (!(condition)) { \
+            fprintf(stderr, "%s:%d: required check failed: %s\n", __FILE__, __LINE__, #condition); \
+            exit(1); \
+        } \
+    } while (0)
+
+#define IFACE "org.kde.KGlobalAccel"
+#define PATH "/kglobalaccel"
+
+#define CTRL_ALT_K (0x04000000 | 0x08000000 | 'K')
+
+static struct wl_event_loop *loop;
+static sd_bus *client;
+static bool locked;
+
+static bool is_locked(void *data) {
+    (void)data;
+    return locked;
+}
+
+static void pump(void) {
+    for (int i = 0; i < 20; i++) {
+        wl_event_loop_dispatch(loop, 0);
+        while (sd_bus_process(client, NULL) > 0) {
+        }
+        usleep(1000);
+    }
+}
+
+struct call_state {
+    bool done;
+    sd_bus_message *reply;
+};
+
+static int call_done(sd_bus_message *reply, void *data, sd_bus_error *error) {
+    (void)error;
+    struct call_state *state = data;
+    state->reply = sd_bus_message_ref(reply);
+    state->done = true;
+    return 0;
+}
+
+// Sends `message` and waits for the reply. Returns it, or NULL on an error reply.
+static sd_bus_message *finish_call(sd_bus_message *message, bool *errored) {
+    struct call_state state = {0};
+    sd_bus_slot *slot = NULL;
+    REQUIRE(sd_bus_call_async(client, &slot, message, call_done, &state, 0) >= 0);
+    sd_bus_message_unref(message);
+    for (int i = 0; i < 200 && !state.done; i++) pump();
+    sd_bus_slot_unref(slot);
+    REQUIRE(state.done);
+    if (errored) *errored = sd_bus_message_is_method_error(state.reply, NULL) > 0;
+    if (sd_bus_message_is_method_error(state.reply, NULL) > 0) {
+        sd_bus_message_unref(state.reply);
+        return NULL;
+    }
+    return state.reply;
+}
+
+static sd_bus_message *new_call(const char *member) {
+    sd_bus_message *message = NULL;
+    REQUIRE(sd_bus_message_new_method_call(client, &message, NULL, PATH, IFACE, member) >= 0);
+    return message;
+}
+
+static void append_id(sd_bus_message *m, const char *component, const char *action) {
+    REQUIRE(sd_bus_message_append(m, "as", 4, component, action, "Friendly component", "Friendly action") >= 0);
+}
+
+static void do_register(const char *component, const char *action) {
+    sd_bus_message *m = new_call("doRegister");
+    append_id(m, component, action);
+    sd_bus_message *reply = finish_call(m, NULL);
+    REQUIRE(reply);
+    sd_bus_message_unref(reply);
+}
+
+// Counts the sequences of an "a(ai)" reply and returns the first key of the first one.
+static size_t read_sequences(sd_bus_message *reply, int *first) {
+    size_t count = 0;
+    *first = 0;
+    REQUIRE(sd_bus_message_enter_container(reply, 'a', "(ai)") >= 0);
+    while (sd_bus_message_enter_container(reply, 'r', "ai") > 0) {
+        REQUIRE(sd_bus_message_enter_container(reply, 'a', "i") >= 0);
+        int key, index = 0;
+        while (sd_bus_message_read_basic(reply, 'i', &key) > 0) {
+            if (!count && !index) *first = key;
+            index++;
+        }
+        sd_bus_message_exit_container(reply);
+        sd_bus_message_exit_container(reply);
+        count++;
+    }
+    return count;
+}
+
+// Returns how many keys the host kept for the action.
+static size_t set_keys(const char *component, const char *action, int key, uint32_t flags, int *kept) {
+    sd_bus_message *m = new_call("setShortcutKeys");
+    append_id(m, component, action);
+    REQUIRE(sd_bus_message_append(m, "a(ai)u", 1, 4, key, 0, 0, 0, flags) >= 0);
+    sd_bus_message *reply = finish_call(m, NULL);
+    REQUIRE(reply);
+    const size_t count = read_sequences(reply, kept);
+    sd_bus_message_unref(reply);
+    return count;
+}
+
+struct signals {
+    int pressed, released;
+    char component[64], action[64];
+    int64_t time;
+};
+
+static int on_signal(sd_bus_message *m, void *data, sd_bus_error *error) {
+    (void)error;
+    struct signals *signals = data;
+    const char *component, *action;
+    int64_t time;
+    if (sd_bus_message_read(m, "ssx", &component, &action, &time) < 0) return 0;
+    snprintf(signals->component, sizeof(signals->component), "%s", component);
+    snprintf(signals->action, sizeof(signals->action), "%s", action);
+    signals->time = time;
+    if (!strcmp(sd_bus_message_get_member(m), "globalShortcutPressed")) {
+        signals->pressed++;
+    } else {
+        signals->released++;
+    }
+    return 0;
+}
+
+static void test_key_mapping(void) {
+    CHECK(kglobalaccel_qt_key_from_keysym('a') == 'A');
+    CHECK(kglobalaccel_qt_key_from_keysym('7') == '7');
+    CHECK(kglobalaccel_qt_key_from_keysym(0xff1b) == 0x01000000);
+    CHECK(kglobalaccel_qt_key_from_keysym(0xffc2) == 0x01000034); // F5
+    CHECK(kglobalaccel_qt_key_from_keysym(0x1008ff13) == 0x01000072);
+    CHECK(kglobalaccel_qt_key_from_keysym(0xfd00) == 0);
+    CHECK(kglobalaccel_qt_combined('k', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT) == CTRL_ALT_K);
+    CHECK(kglobalaccel_qt_combined(0xff09, KGLOBALACCEL_MOD_LOGO) == (0x10000000 | 0x01000001));
+    CHECK(kglobalaccel_qt_combined(0xfd00, 0) == 0);
+}
+
+int main(void) {
+    test_key_mapping();
+
+    int pair[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+    sd_id128_t id;
+    REQUIRE(sd_id128_randomize(&id) >= 0);
+    sd_bus *server_bus = NULL;
+    REQUIRE(sd_bus_new(&server_bus) >= 0);
+    REQUIRE(sd_bus_set_fd(server_bus, pair[0], pair[0]) >= 0);
+    REQUIRE(sd_bus_set_server(server_bus, 1, id) >= 0);
+    REQUIRE(sd_bus_new(&client) >= 0);
+    REQUIRE(sd_bus_set_fd(client, pair[1], pair[1]) >= 0);
+    REQUIRE(sd_bus_start(server_bus) >= 0);
+    REQUIRE(sd_bus_start(client) >= 0);
+
+    loop = wl_event_loop_create();
+    REQUIRE(loop);
+    const struct kglobalaccel_host_callbacks callbacks = {.locked = is_locked};
+    struct kglobalaccel_host *host = kglobalaccel_host_create_on_bus(loop, server_bus, &callbacks);
+    REQUIRE(host);
+    CHECK(!kglobalaccel_host_active(host));
+
+    struct signals signals = {0};
+    sd_bus_slot *pressed_slot = NULL, *released_slot = NULL;
+    REQUIRE(sd_bus_match_signal(client, &pressed_slot, NULL, "/component/test_app",
+        "org.kde.kglobalaccel.Component", "globalShortcutPressed", on_signal, &signals) >= 0);
+    REQUIRE(sd_bus_match_signal(client, &released_slot, NULL, "/component/test_app",
+        "org.kde.kglobalaccel.Component", "globalShortcutReleased", on_signal, &signals) >= 0);
+
+    // A component that does not exist is an error, not an empty path.
+    {
+        sd_bus_message *m = new_call("getComponent");
+        REQUIRE(sd_bus_message_append(m, "s", "test.app") >= 0);
+        bool errored = false;
+        sd_bus_message *reply = finish_call(m, &errored);
+        CHECK(!reply && errored);
+    }
+
+    do_register("test.app", "launch");
+    do_register("test.app", "other");
+    {
+        sd_bus_message *m = new_call("getComponent");
+        REQUIRE(sd_bus_message_append(m, "s", "test.app") >= 0);
+        sd_bus_message *reply = finish_call(m, NULL);
+        REQUIRE(reply);
+        const char *path = NULL;
+        CHECK(sd_bus_message_read(reply, "o", &path) >= 0);
+        CHECK(path && !strcmp(path, "/component/test_app"));
+        sd_bus_message_unref(reply);
+    }
+    // Registering alone grabs nothing.
+    CHECK(!kglobalaccel_host_active(host));
+    CHECK(!kglobalaccel_host_key(host, 1, 37, 'k', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+
+    int kept = 0;
+    CHECK(set_keys("test.app", "launch", CTRL_ALT_K, 0, &kept) == 1 && kept == CTRL_ALT_K);
+    CHECK(kglobalaccel_host_active(host));
+
+    // The same key for another action of the component is refused.
+    CHECK(set_keys("test.app", "other", CTRL_ALT_K, 0, &kept) == 0);
+
+    // The legacy integer form of the same call.
+    {
+        sd_bus_message *m = new_call("shortcut");
+        append_id(m, "test.app", "launch");
+        sd_bus_message *reply = finish_call(m, NULL);
+        REQUIRE(reply);
+        REQUIRE(sd_bus_message_enter_container(reply, 'a', "i") >= 0);
+        int key = 0;
+        CHECK(sd_bus_message_read_basic(reply, 'i', &key) > 0 && key == CTRL_ALT_K);
+        sd_bus_message_unref(reply);
+    }
+
+    // A default does not become active.
+    CHECK(set_keys("test.app", "other", 0x01000000 | 0x02000000, 8, &kept) == 1);
+    CHECK(!kglobalaccel_host_key(host, 2, 9, 0xff1b, KGLOBALACCEL_MOD_SHIFT, true));
+
+    // Press and release.
+    CHECK(!kglobalaccel_host_key(host, 3, 38, 'k', KGLOBALACCEL_MOD_CTRL, true));
+    CHECK(kglobalaccel_host_key(host, 1000, 37, 'k', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+    pump();
+    CHECK(signals.pressed == 1 && signals.released == 0);
+    CHECK(!strcmp(signals.component, "test.app") && !strcmp(signals.action, "launch") && signals.time == 1000);
+    // The release is announced even when the modifiers were let go first, and even under a lock.
+    locked = true;
+    CHECK(kglobalaccel_host_key(host, 1100, 37, 'k', 0, false));
+    pump();
+    CHECK(signals.released == 1);
+    CHECK(!kglobalaccel_host_key(host, 1200, 37, 'k', 0, false));
+
+    // While locked a press is not taken.
+    CHECK(!kglobalaccel_host_key(host, 1300, 37, 'k', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+    locked = false;
+
+    // An inactive action stops firing; setting keys again revives it.
+    {
+        sd_bus_message *m = new_call("setInactive");
+        append_id(m, "test.app", "launch");
+        sd_bus_message *reply = finish_call(m, NULL);
+        REQUIRE(reply);
+        sd_bus_message_unref(reply);
+    }
+    CHECK(!kglobalaccel_host_key(host, 1400, 37, 'k', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+    CHECK(set_keys("test.app", "launch", CTRL_ALT_K, 0, &kept) == 1);
+    CHECK(kglobalaccel_host_key(host, 1500, 37, 'k', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+    CHECK(kglobalaccel_host_key(host, 1510, 37, 'k', 0, false));
+
+    // Another component cannot take a held key; availability says so.
+    {
+        sd_bus_message *m = new_call("isGlobalShortcutAvailable");
+        REQUIRE(sd_bus_message_append(m, "is", CTRL_ALT_K, "someone.else") >= 0);
+        sd_bus_message *reply = finish_call(m, NULL);
+        REQUIRE(reply);
+        int available = 1;
+        CHECK(sd_bus_message_read(reply, "b", &available) >= 0 && !available);
+        sd_bus_message_unref(reply);
+    }
+
+    // unRegister drops the action and its key.
+    {
+        sd_bus_message *m = new_call("unRegister");
+        append_id(m, "test.app", "launch");
+        sd_bus_message *reply = finish_call(m, NULL);
+        REQUIRE(reply);
+        sd_bus_message_unref(reply);
+    }
+    CHECK(!kglobalaccel_host_key(host, 1600, 37, 'k', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+
+    sd_bus_slot_unref(pressed_slot);
+    sd_bus_slot_unref(released_slot);
+    kglobalaccel_host_destroy(host);
+    sd_bus_flush_close_unref(server_bus);
+    sd_bus_flush_close_unref(client);
+    wl_event_loop_destroy(loop);
+    if (failures) {
+        fprintf(stderr, "%d failures\n", failures);
+        return 1;
+    }
+    return 0;
+}

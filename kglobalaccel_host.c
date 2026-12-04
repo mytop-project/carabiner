@@ -1,0 +1,993 @@
+#include "kglobalaccel_host.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+// Qt key codes. Plain values, so nothing from Qt is needed.
+#define QT_SHIFT 0x02000000
+#define QT_CTRL 0x04000000
+#define QT_ALT 0x08000000
+#define QT_META 0x10000000
+
+int kglobalaccel_qt_key_from_keysym(uint32_t keysym) {
+    if (keysym >= 'a' && keysym <= 'z') {
+        return (int)(keysym - 'a' + 'A');
+    }
+    if (keysym >= 0x20 && keysym <= 0x7e) {
+        return (int)keysym;
+    }
+    if (keysym >= 0xffbe && keysym <= 0xffbe + 34) { // F1 .. F35
+        return 0x01000030 + (int)(keysym - 0xffbe);
+    }
+    switch (keysym) {
+    case 0xff1b: return 0x01000000; // Escape
+    case 0xff09: return 0x01000001; // Tab
+    case 0xfe20: return 0x01000002; // ISO_Left_Tab, Qt's Backtab
+    case 0xff08: return 0x01000003; // BackSpace
+    case 0xff0d: return 0x01000004; // Return
+    case 0xff8d: return 0x01000005; // KP_Enter
+    case 0xff63: return 0x01000006; // Insert
+    case 0xffff: return 0x01000007; // Delete
+    case 0xff13: return 0x01000008; // Pause
+    case 0xff61: return 0x01000009; // Print
+    case 0xff50: return 0x01000010; // Home
+    case 0xff57: return 0x01000011; // End
+    case 0xff51: return 0x01000012; // Left
+    case 0xff52: return 0x01000013; // Up
+    case 0xff53: return 0x01000014; // Right
+    case 0xff54: return 0x01000015; // Down
+    case 0xff55: return 0x01000016; // Page_Up
+    case 0xff56: return 0x01000017; // Page_Down
+    case 0xff67: return 0x01000055; // Menu
+    case 0x1008ff11: return 0x01000070; // AudioLowerVolume
+    case 0x1008ff12: return 0x01000071; // AudioMute
+    case 0x1008ff13: return 0x01000072; // AudioRaiseVolume
+    case 0x1008ff14: return 0x01000080; // AudioPlay
+    case 0x1008ff15: return 0x01000081; // AudioStop
+    case 0x1008ff16: return 0x01000082; // AudioPrev
+    case 0x1008ff17: return 0x01000083; // AudioNext
+    default: return 0;
+    }
+}
+
+int kglobalaccel_qt_combined(uint32_t keysym, uint32_t modifiers) {
+    const int key = kglobalaccel_qt_key_from_keysym(keysym);
+    if (!key) {
+        return 0;
+    }
+    int combined = key;
+    if (modifiers & KGLOBALACCEL_MOD_SHIFT) combined |= QT_SHIFT;
+    if (modifiers & KGLOBALACCEL_MOD_CTRL) combined |= QT_CTRL;
+    if (modifiers & KGLOBALACCEL_MOD_ALT) combined |= QT_ALT;
+    if (modifiers & KGLOBALACCEL_MOD_LOGO) combined |= QT_META;
+    return combined;
+}
+
+#if defined(MYTOP_HAVE_LOGIND)
+
+#include <errno.h>
+#include <systemd/sd-bus.h>
+#include <systemd/sd-event.h>
+#include <wlr/util/log.h>
+
+#define KGA_SERVICE "org.kde.kglobalaccel"
+#define KGA_PATH "/kglobalaccel"
+#define KGA_INTERFACE "org.kde.KGlobalAccel"
+#define KGA_COMPONENT_INTERFACE "org.kde.kglobalaccel.Component"
+
+#define MAX_COMPONENTS 256
+#define MAX_ACTIONS 4096
+#define MAX_KEYS 64
+#define MAX_PRESSED 16
+
+// SetShortcutFlag values of the interface.
+#define FLAG_IS_DEFAULT 0x8u
+
+struct action {
+    char *unique, *friendly;
+    int *keys;
+    size_t key_count;
+    int *defaults;
+    size_t default_count;
+    bool inactive;
+};
+
+struct component {
+    char *unique, *friendly, *path;
+    struct action **actions;
+    size_t action_count;
+    sd_bus_slot *slot;
+};
+
+struct pressed {
+    uint32_t keycode;
+    char *component, *action, *path;
+};
+
+struct kglobalaccel_host {
+    struct wl_event_loop *loop;
+    struct wl_event_source *source;
+    struct kglobalaccel_host_callbacks callbacks;
+    sd_bus *bus;
+    sd_event *event;
+    sd_bus_slot *slot;
+    struct component **components;
+    size_t component_count, total_actions;
+    struct pressed pressed[MAX_PRESSED];
+    bool blocked;
+};
+
+static void free_action(struct action *action) {
+    if (!action) return;
+    free(action->unique);
+    free(action->friendly);
+    free(action->keys);
+    free(action->defaults);
+    free(action);
+}
+
+static void free_component(struct component *component) {
+    if (!component) return;
+    sd_bus_slot_unref(component->slot);
+    for (size_t i = 0; i < component->action_count; i++) {
+        free_action(component->actions[i]);
+    }
+    free(component->actions);
+    free(component->unique);
+    free(component->friendly);
+    free(component->path);
+    free(component);
+}
+
+static void clear_pressed(struct pressed *entry) {
+    free(entry->component);
+    free(entry->action);
+    free(entry->path);
+    memset(entry, 0, sizeof(*entry));
+}
+
+static struct component *find_component(const struct kglobalaccel_host *host, const char *unique) {
+    for (size_t i = 0; i < host->component_count; i++) {
+        if (!strcmp(host->components[i]->unique, unique)) return host->components[i];
+    }
+    return NULL;
+}
+
+static struct action *find_action(const struct component *component, const char *unique) {
+    for (size_t i = 0; i < component->action_count; i++) {
+        if (!strcmp(component->actions[i]->unique, unique)) return component->actions[i];
+    }
+    return NULL;
+}
+
+static const sd_bus_vtable component_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_SIGNAL("globalShortcutPressed", "ssx", 0),
+    SD_BUS_SIGNAL("globalShortcutReleased", "ssx", 0),
+    SD_BUS_SIGNAL("globalShortcutRepeated", "ssx", 0),
+    SD_BUS_VTABLE_END,
+};
+
+static char *component_path(const char *unique) {
+    static const char prefix[] = "/component/";
+    char *path = malloc(sizeof(prefix) + strlen(unique) + 1);
+    if (!path) return NULL;
+    strcpy(path, prefix);
+    char *out = path + sizeof(prefix) - 1;
+    for (const char *p = unique; *p; p++) {
+        const bool plain = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_';
+        *out++ = plain ? *p : '_';
+    }
+    if (!*unique) *out++ = '_';
+    *out = '\0';
+    return path;
+}
+
+static struct component *ensure_component(struct kglobalaccel_host *host, const char *unique, const char *friendly) {
+    struct component *component = find_component(host, unique);
+    if (component) {
+        if (friendly && *friendly && strcmp(friendly, component->friendly)) {
+            char *copy = strdup(friendly);
+            if (copy) {
+                free(component->friendly);
+                component->friendly = copy;
+            }
+        }
+        return component;
+    }
+    if (host->component_count >= MAX_COMPONENTS || !*unique) return NULL;
+    component = calloc(1, sizeof(*component));
+    if (!component) return NULL;
+    component->unique = strdup(unique);
+    component->friendly = strdup(friendly && *friendly ? friendly : unique);
+    component->path = component_path(unique);
+    struct component **grown = realloc(host->components, (host->component_count + 1) * sizeof(*grown));
+    if (!component->unique || !component->friendly || !component->path || !grown
+            || sd_bus_add_object_vtable(host->bus, &component->slot, component->path,
+                KGA_COMPONENT_INTERFACE, component_vtable, component) < 0) {
+        if (grown) host->components = grown;
+        free_component(component);
+        return NULL;
+    }
+    host->components = grown;
+    host->components[host->component_count++] = component;
+    return component;
+}
+
+static struct action *ensure_action(struct kglobalaccel_host *host, struct component *component,
+        const char *unique, const char *friendly) {
+    struct action *action = find_action(component, unique);
+    if (action) {
+        if (friendly && *friendly && strcmp(friendly, action->friendly)) {
+            char *copy = strdup(friendly);
+            if (copy) {
+                free(action->friendly);
+                action->friendly = copy;
+            }
+        }
+        return action;
+    }
+    if (host->total_actions >= MAX_ACTIONS) return NULL;
+    action = calloc(1, sizeof(*action));
+    struct action **grown = realloc(component->actions, (component->action_count + 1) * sizeof(*grown));
+    if (!action || !grown) {
+        free(action);
+        return NULL;
+    }
+    component->actions = grown;
+    action->unique = strdup(unique);
+    action->friendly = strdup(friendly && *friendly ? friendly : unique);
+    if (!action->unique || !action->friendly) {
+        free_action(action);
+        return NULL;
+    }
+    component->actions[component->action_count++] = action;
+    host->total_actions++;
+    return action;
+}
+
+// The four strings that name an action: component, action, and their
+// friendly names.
+struct action_id {
+    char *part[4];
+    size_t count;
+};
+
+static void free_action_id(struct action_id *id) {
+    for (size_t i = 0; i < 4; i++) free(id->part[i]);
+    memset(id, 0, sizeof(*id));
+}
+
+static int read_action_id(sd_bus_message *m, struct action_id *id) {
+    memset(id, 0, sizeof(*id));
+    int r = sd_bus_message_enter_container(m, 'a', "s");
+    if (r < 0) return r;
+    const char *text;
+    while ((r = sd_bus_message_read_basic(m, 's', &text)) > 0) {
+        if (id->count < 4) {
+            id->part[id->count] = strdup(text);
+            if (!id->part[id->count]) {
+                free_action_id(id);
+                return -ENOMEM;
+            }
+            id->count++;
+        }
+    }
+    if (r < 0) {
+        free_action_id(id);
+        return r;
+    }
+    r = sd_bus_message_exit_container(m);
+    if (r < 0) {
+        free_action_id(id);
+        return r;
+    }
+    for (size_t i = id->count; i < 4; i++) {
+        id->part[i] = strdup("");
+        if (!id->part[i]) {
+            free_action_id(id);
+            return -ENOMEM;
+        }
+    }
+    return id->count >= 2 ? 0 : -EINVAL;
+}
+
+// "ai": a list of Qt key codes.
+static int read_ints(sd_bus_message *m, int **keys, size_t *count) {
+    *keys = NULL;
+    *count = 0;
+    int r = sd_bus_message_enter_container(m, 'a', "i");
+    if (r < 0) return r;
+    int value;
+    while ((r = sd_bus_message_read_basic(m, 'i', &value)) > 0) {
+        if (*count < MAX_KEYS) {
+            int *grown = realloc(*keys, (*count + 1) * sizeof(**keys));
+            if (!grown) {
+                free(*keys);
+                *keys = NULL;
+                return -ENOMEM;
+            }
+            *keys = grown;
+            (*keys)[(*count)++] = value;
+        }
+    }
+    if (r < 0) {
+        free(*keys);
+        *keys = NULL;
+        return r;
+    }
+    return sd_bus_message_exit_container(m);
+}
+
+// "(ai)": one key sequence. Only a sequence of a single key is kept; the first
+// key is returned through `key`, or 0 for a chord or an empty sequence.
+static int read_sequence(sd_bus_message *m, int *key) {
+    int *list;
+    size_t count;
+    int r = sd_bus_message_enter_container(m, 'r', "ai");
+    if (r < 0) return r;
+    r = read_ints(m, &list, &count);
+    if (r < 0) return r;
+    *key = 0;
+    if (count > 0 && list[0]) {
+        bool chord = false;
+        for (size_t i = 1; i < count; i++) chord = chord || list[i];
+        if (!chord) *key = list[0];
+    }
+    free(list);
+    return sd_bus_message_exit_container(m);
+}
+
+// "a(ai)": a set of key sequences.
+static int read_sequences(sd_bus_message *m, int **keys, size_t *count) {
+    *keys = NULL;
+    *count = 0;
+    int r = sd_bus_message_enter_container(m, 'a', "(ai)");
+    if (r < 0) return r;
+    while ((r = sd_bus_message_at_end(m, 0)) == 0) {
+        int key;
+        r = read_sequence(m, &key);
+        if (r < 0) {
+            free(*keys);
+            *keys = NULL;
+            return r;
+        }
+        if (key && *count < MAX_KEYS) {
+            int *grown = realloc(*keys, (*count + 1) * sizeof(**keys));
+            if (!grown) {
+                free(*keys);
+                *keys = NULL;
+                return -ENOMEM;
+            }
+            *keys = grown;
+            (*keys)[(*count)++] = key;
+        }
+    }
+    if (r < 0) {
+        free(*keys);
+        *keys = NULL;
+        return r;
+    }
+    return sd_bus_message_exit_container(m);
+}
+
+static int append_ints(sd_bus_message *reply, const int *keys, size_t count) {
+    int r = sd_bus_message_open_container(reply, 'a', "i");
+    for (size_t i = 0; r >= 0 && i < count; i++) r = sd_bus_message_append_basic(reply, 'i', &keys[i]);
+    return r < 0 ? r : sd_bus_message_close_container(reply);
+}
+
+static int append_sequence(sd_bus_message *reply, int key) {
+    const int zero = 0;
+    int r = sd_bus_message_open_container(reply, 'r', "ai");
+    if (r >= 0) r = sd_bus_message_open_container(reply, 'a', "i");
+    if (r >= 0) r = sd_bus_message_append_basic(reply, 'i', &key);
+    for (int i = 1; r >= 0 && i < 4; i++) r = sd_bus_message_append_basic(reply, 'i', &zero);
+    if (r >= 0) r = sd_bus_message_close_container(reply);
+    return r < 0 ? r : sd_bus_message_close_container(reply);
+}
+
+static int append_sequences(sd_bus_message *reply, const int *keys, size_t count) {
+    int r = sd_bus_message_open_container(reply, 'a', "(ai)");
+    for (size_t i = 0; r >= 0 && i < count; i++) r = append_sequence(reply, keys[i]);
+    return r < 0 ? r : sd_bus_message_close_container(reply);
+}
+
+static int append_action_id(sd_bus_message *reply, const struct component *component, const struct action *action) {
+    const char *parts[4] = {component->unique, action->unique, component->friendly, action->friendly};
+    int r = sd_bus_message_open_container(reply, 'a', "s");
+    for (size_t i = 0; r >= 0 && i < 4; i++) r = sd_bus_message_append_basic(reply, 's', parts[i]);
+    return r < 0 ? r : sd_bus_message_close_container(reply);
+}
+
+static bool key_taken_by_other(const struct kglobalaccel_host *host, int key, const struct action *self) {
+    for (size_t c = 0; c < host->component_count; c++) {
+        for (size_t a = 0; a < host->components[c]->action_count; a++) {
+            const struct action *other = host->components[c]->actions[a];
+            if (other == self || other->inactive) continue;
+            for (size_t k = 0; k < other->key_count; k++) {
+                if (other->keys[k] == key) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool replace_list(int **target, size_t *target_count, const int *keys, size_t count) {
+    int *copy = NULL;
+    if (count) {
+        copy = malloc(count * sizeof(*copy));
+        if (!copy) return false;
+        memcpy(copy, keys, count * sizeof(*copy));
+    }
+    free(*target);
+    *target = copy;
+    *target_count = count;
+    return true;
+}
+
+// Keys of `action` after dropping ones another action already holds. Writes the
+// kept keys back to `keys` and returns how many.
+static size_t apply_keys(struct kglobalaccel_host *host, struct action *action, int *keys, size_t count,
+        uint32_t flags) {
+    if (flags & FLAG_IS_DEFAULT) {
+        replace_list(&action->defaults, &action->default_count, keys, count);
+        return count;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        bool duplicate = false;
+        for (size_t j = 0; j < kept; j++) duplicate = duplicate || keys[j] == keys[i];
+        if (!keys[i] || duplicate || key_taken_by_other(host, keys[i], action)) continue;
+        keys[kept++] = keys[i];
+    }
+    if (replace_list(&action->keys, &action->key_count, keys, kept)) {
+        action->inactive = false;
+    } else {
+        kept = 0;
+    }
+    return kept;
+}
+
+static int reply_ok(sd_bus_message *m) {
+    const int r = sd_bus_reply_method_return(m, NULL);
+    return r < 0 ? r : 1;
+}
+
+static int bad_arguments(sd_bus_message *m) {
+    return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_INVALID_ARGS, "Unusable arguments (signature %s)",
+        sd_bus_message_get_signature(m, 1));
+}
+
+static int method_register(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kglobalaccel_host *host = userdata;
+    struct action_id id;
+    if (read_action_id(m, &id) < 0) return reply_ok(m); // the interface ignores a short id
+    struct component *component = ensure_component(host, id.part[0], id.part[2]);
+    if (component) ensure_action(host, component, id.part[1], id.part[3]);
+    free_action_id(&id);
+    return reply_ok(m);
+}
+
+static int method_unregister_id(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kglobalaccel_host *host = userdata;
+    struct action_id id;
+    if (read_action_id(m, &id) < 0) return reply_ok(m);
+    struct component *component = find_component(host, id.part[0]);
+    if (component) {
+        for (size_t i = 0; i < component->action_count; i++) {
+            if (!strcmp(component->actions[i]->unique, id.part[1])) {
+                free_action(component->actions[i]);
+                memmove(&component->actions[i], &component->actions[i + 1],
+                    (component->action_count - i - 1) * sizeof(*component->actions));
+                component->action_count--;
+                host->total_actions--;
+                break;
+            }
+        }
+    }
+    free_action_id(&id);
+    return reply_ok(m);
+}
+
+static int method_unregister_pair(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kglobalaccel_host *host = userdata;
+    const char *component_name, *action_name;
+    if (sd_bus_message_read(m, "ss", &component_name, &action_name) < 0) return bad_arguments(m);
+    bool removed = false;
+    struct component *component = find_component(host, component_name);
+    if (component) {
+        for (size_t i = 0; i < component->action_count; i++) {
+            if (!strcmp(component->actions[i]->unique, action_name)) {
+                free_action(component->actions[i]);
+                memmove(&component->actions[i], &component->actions[i + 1],
+                    (component->action_count - i - 1) * sizeof(*component->actions));
+                component->action_count--;
+                host->total_actions--;
+                removed = true;
+                break;
+            }
+        }
+    }
+    return sd_bus_reply_method_return(m, "b", removed) < 0 ? -EIO : 1;
+}
+
+// Shared body of setShortcut and setShortcutKeys. `legacy` selects "ai" over "a(ai)".
+static int set_shortcut(sd_bus_message *m, void *userdata, bool legacy) {
+    struct kglobalaccel_host *host = userdata;
+    struct action_id id;
+    int *keys = NULL;
+    size_t count = 0;
+    uint32_t flags = 0;
+    if (read_action_id(m, &id) < 0) return bad_arguments(m);
+    int r = legacy ? read_ints(m, &keys, &count) : read_sequences(m, &keys, &count);
+    if (r >= 0) r = sd_bus_message_read_basic(m, 'u', &flags);
+    if (r < 0) {
+        free_action_id(&id);
+        free(keys);
+        return bad_arguments(m);
+    }
+    struct component *component = ensure_component(host, id.part[0], id.part[2]);
+    struct action *action = component ? ensure_action(host, component, id.part[1], id.part[3]) : NULL;
+    size_t kept = action ? apply_keys(host, action, keys, count, flags) : 0;
+    sd_bus_message *reply = NULL;
+    r = sd_bus_message_new_method_return(m, &reply);
+    if (r >= 0) r = legacy ? append_ints(reply, keys, kept) : append_sequences(reply, keys, kept);
+    if (r >= 0) r = sd_bus_send(NULL, reply, NULL);
+    sd_bus_message_unref(reply);
+    free_action_id(&id);
+    free(keys);
+    return r < 0 ? r : 1;
+}
+
+static int method_set_shortcut(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    return set_shortcut(m, userdata, true);
+}
+
+static int method_set_shortcut_keys(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    return set_shortcut(m, userdata, false);
+}
+
+static int set_foreign(sd_bus_message *m, void *userdata, bool legacy) {
+    struct kglobalaccel_host *host = userdata;
+    struct action_id id;
+    int *keys = NULL;
+    size_t count = 0;
+    if (read_action_id(m, &id) < 0) return bad_arguments(m);
+    if ((legacy ? read_ints(m, &keys, &count) : read_sequences(m, &keys, &count)) < 0) {
+        free_action_id(&id);
+        return bad_arguments(m);
+    }
+    struct component *component = find_component(host, id.part[0]);
+    struct action *action = component ? find_action(component, id.part[1]) : NULL;
+    if (action) apply_keys(host, action, keys, count, 0);
+    free_action_id(&id);
+    free(keys);
+    return reply_ok(m);
+}
+
+static int method_set_foreign(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    return set_foreign(m, userdata, true);
+}
+
+static int method_set_foreign_keys(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    return set_foreign(m, userdata, false);
+}
+
+// Shared body of the four getters: which list, and in which wire form.
+static int get_keys(sd_bus_message *m, void *userdata, bool defaults, bool legacy) {
+    struct kglobalaccel_host *host = userdata;
+    struct action_id id;
+    if (read_action_id(m, &id) < 0) return bad_arguments(m);
+    const struct component *component = find_component(host, id.part[0]);
+    const struct action *action = component ? find_action(component, id.part[1]) : NULL;
+    const int *keys = action ? (defaults ? action->defaults : action->keys) : NULL;
+    const size_t count = action ? (defaults ? action->default_count : action->key_count) : 0;
+    sd_bus_message *reply = NULL;
+    int r = sd_bus_message_new_method_return(m, &reply);
+    if (r >= 0) r = legacy ? append_ints(reply, keys, count) : append_sequences(reply, keys, count);
+    if (r >= 0) r = sd_bus_send(NULL, reply, NULL);
+    sd_bus_message_unref(reply);
+    free_action_id(&id);
+    return r < 0 ? r : 1;
+}
+
+static int method_shortcut(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    return get_keys(m, userdata, false, true);
+}
+
+static int method_shortcut_keys(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    return get_keys(m, userdata, false, false);
+}
+
+static int method_default_shortcut(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    return get_keys(m, userdata, true, true);
+}
+
+static int method_default_shortcut_keys(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    return get_keys(m, userdata, true, false);
+}
+
+static int method_get_component(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    const char *name;
+    if (sd_bus_message_read(m, "s", &name) < 0) return bad_arguments(m);
+    const struct component *component = find_component(userdata, name);
+    if (!component) {
+        return sd_bus_reply_method_errorf(m, "org.kde.kglobalaccel.NoSuchComponent",
+            "The component '%s' doesn't exist.", name);
+    }
+    return sd_bus_reply_method_return(m, "o", component->path) < 0 ? -EIO : 1;
+}
+
+static int method_all_components(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    const struct kglobalaccel_host *host = userdata;
+    sd_bus_message *reply = NULL;
+    int r = sd_bus_message_new_method_return(m, &reply);
+    if (r >= 0) r = sd_bus_message_open_container(reply, 'a', "o");
+    for (size_t i = 0; r >= 0 && i < host->component_count; i++) {
+        r = sd_bus_message_append_basic(reply, 'o', host->components[i]->path);
+    }
+    if (r >= 0) r = sd_bus_message_close_container(reply);
+    if (r >= 0) r = sd_bus_send(NULL, reply, NULL);
+    sd_bus_message_unref(reply);
+    return r < 0 ? r : 1;
+}
+
+// The first action of every component stands for the component ("main
+// components"), the same shape the interface returns.
+static int method_all_main_components(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    const struct kglobalaccel_host *host = userdata;
+    sd_bus_message *reply = NULL;
+    int r = sd_bus_message_new_method_return(m, &reply);
+    if (r >= 0) r = sd_bus_message_open_container(reply, 'a', "as");
+    for (size_t i = 0; r >= 0 && i < host->component_count; i++) {
+        const struct component *component = host->components[i];
+        const char *parts[4] = {component->unique, "", component->friendly, ""};
+        r = sd_bus_message_open_container(reply, 'a', "s");
+        for (size_t j = 0; r >= 0 && j < 4; j++) r = sd_bus_message_append_basic(reply, 's', parts[j]);
+        if (r >= 0) r = sd_bus_message_close_container(reply);
+    }
+    if (r >= 0) r = sd_bus_message_close_container(reply);
+    if (r >= 0) r = sd_bus_send(NULL, reply, NULL);
+    sd_bus_message_unref(reply);
+    return r < 0 ? r : 1;
+}
+
+static int method_all_actions(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct action_id id;
+    if (read_action_id(m, &id) < 0) return bad_arguments(m);
+    const struct component *component = find_component(userdata, id.part[0]);
+    sd_bus_message *reply = NULL;
+    int r = sd_bus_message_new_method_return(m, &reply);
+    if (r >= 0) r = sd_bus_message_open_container(reply, 'a', "as");
+    for (size_t i = 0; r >= 0 && component && i < component->action_count; i++) {
+        r = append_action_id(reply, component, component->actions[i]);
+    }
+    if (r >= 0) r = sd_bus_message_close_container(reply);
+    if (r >= 0) r = sd_bus_send(NULL, reply, NULL);
+    sd_bus_message_unref(reply);
+    free_action_id(&id);
+    return r < 0 ? r : 1;
+}
+
+static int reply_owner_of_key(sd_bus_message *m, const struct kglobalaccel_host *host, int key) {
+    const struct component *owner = NULL;
+    const struct action *owned = NULL;
+    for (size_t c = 0; key && !owned && c < host->component_count; c++) {
+        const struct component *component = host->components[c];
+        for (size_t a = 0; !owned && a < component->action_count; a++) {
+            const struct action *action = component->actions[a];
+            for (size_t k = 0; !action->inactive && k < action->key_count; k++) {
+                if (action->keys[k] == key) {
+                    owner = component;
+                    owned = action;
+                    break;
+                }
+            }
+        }
+    }
+    // Keys are exclusive, so at most one action answers; none gives an empty list.
+    sd_bus_message *reply = NULL;
+    int r = sd_bus_message_new_method_return(m, &reply);
+    if (r >= 0 && owned) {
+        r = append_action_id(reply, owner, owned);
+    } else if (r >= 0) {
+        r = sd_bus_message_open_container(reply, 'a', "s");
+        if (r >= 0) r = sd_bus_message_close_container(reply);
+    }
+    if (r >= 0) r = sd_bus_send(NULL, reply, NULL);
+    sd_bus_message_unref(reply);
+    return r < 0 ? r : 1;
+}
+
+static int method_action(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    int key;
+    if (sd_bus_message_read(m, "i", &key) < 0) return bad_arguments(m);
+    return reply_owner_of_key(m, userdata, key);
+}
+
+static int method_action_list(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    int key;
+    if (read_sequence(m, &key) < 0) return bad_arguments(m);
+    return reply_owner_of_key(m, userdata, key);
+}
+
+static bool available_for(const struct kglobalaccel_host *host, int key, const char *component_name) {
+    for (size_t c = 0; c < host->component_count; c++) {
+        const struct component *component = host->components[c];
+        if (!strcmp(component->unique, component_name)) continue;
+        for (size_t a = 0; a < component->action_count; a++) {
+            const struct action *action = component->actions[a];
+            for (size_t k = 0; !action->inactive && k < action->key_count; k++) {
+                if (action->keys[k] == key) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int method_is_available(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    int key;
+    const char *component;
+    if (sd_bus_message_read(m, "is", &key, &component) < 0) return bad_arguments(m);
+    return sd_bus_reply_method_return(m, "b", (int)available_for(userdata, key, component)) < 0 ? -EIO : 1;
+}
+
+static int method_sequence_available(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    int key;
+    const char *component;
+    if (read_sequence(m, &key) < 0 || sd_bus_message_read(m, "s", &component) < 0) return bad_arguments(m);
+    return sd_bus_reply_method_return(m, "b", (int)available_for(userdata, key, component)) < 0 ? -EIO : 1;
+}
+
+static int method_set_inactive(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct action_id id;
+    if (read_action_id(m, &id) < 0) return reply_ok(m);
+    struct component *component = find_component(userdata, id.part[0]);
+    struct action *action = component ? find_action(component, id.part[1]) : NULL;
+    if (action) action->inactive = true;
+    free_action_id(&id);
+    return reply_ok(m);
+}
+
+static int method_block(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kglobalaccel_host *host = userdata;
+    int blocked;
+    if (sd_bus_message_read(m, "b", &blocked) < 0) return bad_arguments(m);
+    host->blocked = blocked;
+    return reply_ok(m);
+}
+
+// Contexts are not modelled: every action lives in the default context.
+static int method_activate_context(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)userdata;
+    (void)error;
+    return reply_ok(m);
+}
+
+static const sd_bus_vtable host_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("doRegister", "as", "", method_register, 0),
+    SD_BUS_METHOD("unRegister", "as", "", method_unregister_id, 0),
+    SD_BUS_METHOD("unregister", "ss", "b", method_unregister_pair, 0),
+    SD_BUS_METHOD("setShortcut", "asaiu", "ai", method_set_shortcut, 0),
+    SD_BUS_METHOD("setShortcutKeys", "asa(ai)u", "a(ai)", method_set_shortcut_keys, 0),
+    SD_BUS_METHOD("setForeignShortcut", "asai", "", method_set_foreign, 0),
+    SD_BUS_METHOD("setForeignShortcutKeys", "asa(ai)", "", method_set_foreign_keys, 0),
+    SD_BUS_METHOD("shortcut", "as", "ai", method_shortcut, 0),
+    SD_BUS_METHOD("shortcutKeys", "as", "a(ai)", method_shortcut_keys, 0),
+    SD_BUS_METHOD("defaultShortcut", "as", "ai", method_default_shortcut, 0),
+    SD_BUS_METHOD("defaultShortcutKeys", "as", "a(ai)", method_default_shortcut_keys, 0),
+    SD_BUS_METHOD("getComponent", "s", "o", method_get_component, 0),
+    SD_BUS_METHOD("allComponents", "", "ao", method_all_components, 0),
+    SD_BUS_METHOD("allMainComponents", "", "aas", method_all_main_components, 0),
+    SD_BUS_METHOD("allActionsForComponent", "as", "aas", method_all_actions, 0),
+    SD_BUS_METHOD("action", "i", "as", method_action, 0),
+    SD_BUS_METHOD("actionList", "(ai)", "as", method_action_list, 0),
+    SD_BUS_METHOD("isGlobalShortcutAvailable", "is", "b", method_is_available, 0),
+    SD_BUS_METHOD("globalShortcutAvailable", "(ai)s", "b", method_sequence_available, 0),
+    SD_BUS_METHOD("setInactive", "as", "", method_set_inactive, 0),
+    SD_BUS_METHOD("blockGlobalShortcuts", "b", "", method_block, 0),
+    SD_BUS_METHOD("activateGlobalShortcutContext", "ss", "", method_activate_context, 0),
+    SD_BUS_SIGNAL("yourShortcutGotChanged", "asai", 0),
+    SD_BUS_SIGNAL("yourShortcutsChanged", "asa(ai)", 0),
+    SD_BUS_VTABLE_END,
+};
+
+static int bus_ready(int fd, uint32_t mask, void *data) {
+    (void)fd;
+    (void)mask;
+    struct kglobalaccel_host *host = data;
+    while (sd_event_run(host->event, 0) > 0) {
+    }
+    return 0;
+}
+
+struct kglobalaccel_host *kglobalaccel_host_create_on_bus(struct wl_event_loop *loop, void *sd_bus_handle,
+        const struct kglobalaccel_host_callbacks *callbacks) {
+    struct kglobalaccel_host *host = calloc(1, sizeof(*host));
+    if (!host) return NULL;
+    host->loop = loop;
+    host->bus = sd_bus_ref(sd_bus_handle);
+    if (callbacks) host->callbacks = *callbacks;
+    if (sd_event_new(&host->event) < 0 || sd_bus_attach_event(host->bus, host->event, 0) < 0
+            || sd_bus_add_object_vtable(host->bus, &host->slot, KGA_PATH, KGA_INTERFACE, host_vtable, host) < 0) {
+        kglobalaccel_host_destroy(host);
+        return NULL;
+    }
+    host->source = wl_event_loop_add_fd(loop, sd_event_get_fd(host->event), WL_EVENT_READABLE, bus_ready, host);
+    if (!host->source) {
+        kglobalaccel_host_destroy(host);
+        return NULL;
+    }
+    bus_ready(-1, 0, host);
+    return host;
+}
+
+struct kglobalaccel_host *kglobalaccel_host_create(struct wl_event_loop *loop,
+        const struct kglobalaccel_host_callbacks *callbacks) {
+    sd_bus *bus = NULL;
+    int r = sd_bus_open_user(&bus);
+    if (r < 0) {
+        wlr_log(WLR_INFO, "No session bus for the global shortcut host: %s", strerror(-r));
+        return NULL;
+    }
+    struct kglobalaccel_host *host = kglobalaccel_host_create_on_bus(loop, bus, callbacks);
+    if (!host) {
+        sd_bus_flush_close_unref(bus);
+        return NULL;
+    }
+    // The host holds its own reference; the request can only be made once the
+    // event loop is attached so the answer is processed.
+    r = sd_bus_request_name(host->bus, KGA_SERVICE, 0);
+    sd_bus_unref(bus);
+    if (r < 0) {
+        wlr_log(WLR_INFO, "Not serving " KGA_SERVICE " (%s); another process may own it", strerror(-r));
+        kglobalaccel_host_destroy(host);
+        return NULL;
+    }
+    wlr_log(WLR_INFO, "Serving " KGA_SERVICE " on the session bus");
+    return host;
+}
+
+void kglobalaccel_host_destroy(struct kglobalaccel_host *host) {
+    if (!host) return;
+    if (host->source) wl_event_source_remove(host->source);
+    for (size_t i = 0; i < MAX_PRESSED; i++) clear_pressed(&host->pressed[i]);
+    sd_bus_slot_unref(host->slot);
+    for (size_t i = 0; i < host->component_count; i++) free_component(host->components[i]);
+    free(host->components);
+    if (host->bus) {
+        sd_bus_detach_event(host->bus);
+        sd_bus_flush_close_unref(host->bus);
+    }
+    sd_event_unref(host->event);
+    free(host);
+}
+
+bool kglobalaccel_host_active(const struct kglobalaccel_host *host) {
+    if (!host || host->blocked) return false;
+    for (size_t c = 0; c < host->component_count; c++) {
+        for (size_t a = 0; a < host->components[c]->action_count; a++) {
+            const struct action *action = host->components[c]->actions[a];
+            if (!action->inactive && action->key_count) return true;
+        }
+    }
+    for (size_t i = 0; i < MAX_PRESSED; i++) {
+        if (host->pressed[i].component) return true;
+    }
+    return false;
+}
+
+static void emit(struct kglobalaccel_host *host, const char *path, const char *signal, const char *component,
+        const char *action, uint32_t time_msec) {
+    const int64_t time = time_msec;
+    if (sd_bus_emit_signal(host->bus, path, KGA_COMPONENT_INTERFACE, signal, "ssx", component, action, time) < 0) {
+        wlr_log(WLR_DEBUG, "Could not emit %s for %s/%s", signal, component, action);
+    }
+}
+
+bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, uint32_t keycode,
+        uint32_t keysym, uint32_t modifiers, bool pressed) {
+    if (!host) return false;
+    if (!pressed) {
+        for (size_t i = 0; i < MAX_PRESSED; i++) {
+            struct pressed *entry = &host->pressed[i];
+            if (entry->component && entry->keycode == keycode) {
+                emit(host, entry->path, "globalShortcutReleased", entry->component, entry->action, time_msec);
+                clear_pressed(entry);
+                return true;
+            }
+        }
+        return false;
+    }
+    if (host->blocked || (host->callbacks.locked && host->callbacks.locked(host->callbacks.data))) {
+        return false;
+    }
+    const int combined = kglobalaccel_qt_combined(keysym, modifiers);
+    if (!combined) return false;
+    for (size_t c = 0; c < host->component_count; c++) {
+        struct component *component = host->components[c];
+        for (size_t a = 0; a < component->action_count; a++) {
+            struct action *action = component->actions[a];
+            for (size_t k = 0; !action->inactive && k < action->key_count; k++) {
+                if (action->keys[k] != combined) continue;
+                struct pressed *slot = NULL;
+                for (size_t i = 0; i < MAX_PRESSED && !slot; i++) {
+                    if (!host->pressed[i].component || host->pressed[i].keycode == keycode) slot = &host->pressed[i];
+                }
+                if (slot) {
+                    clear_pressed(slot);
+                    slot->keycode = keycode;
+                    slot->component = strdup(component->unique);
+                    slot->action = strdup(action->unique);
+                    slot->path = strdup(component->path);
+                    if (!slot->component || !slot->action || !slot->path) clear_pressed(slot);
+                }
+                emit(host, component->path, "globalShortcutPressed", component->unique, action->unique, time_msec);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+#else // !MYTOP_HAVE_LOGIND
+
+struct kglobalaccel_host *kglobalaccel_host_create(struct wl_event_loop *loop,
+        const struct kglobalaccel_host_callbacks *callbacks) {
+    (void)loop;
+    (void)callbacks;
+    return NULL;
+}
+
+struct kglobalaccel_host *kglobalaccel_host_create_on_bus(struct wl_event_loop *loop, void *sd_bus_handle,
+        const struct kglobalaccel_host_callbacks *callbacks) {
+    (void)loop;
+    (void)sd_bus_handle;
+    (void)callbacks;
+    return NULL;
+}
+
+void kglobalaccel_host_destroy(struct kglobalaccel_host *host) {
+    (void)host;
+}
+
+bool kglobalaccel_host_active(const struct kglobalaccel_host *host) {
+    (void)host;
+    return false;
+}
+
+bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, uint32_t keycode,
+        uint32_t keysym, uint32_t modifiers, bool pressed) {
+    (void)host;
+    (void)time_msec;
+    (void)keycode;
+    (void)keysym;
+    (void)modifiers;
+    (void)pressed;
+    return false;
+}
+
+#endif

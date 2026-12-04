@@ -1,0 +1,53 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <wayland-server-core.h>
+
+// Serves org.kde.kglobalaccel on the session bus from inside the compositor
+// (audit item G2, D-Bus half). KDE applications and the shell register
+// global shortcuts over this interface; the compositor sees every key, so a
+// registered key is matched here and announced to its component as a D-Bus
+// signal instead of being delivered to a window.
+//
+// Limits, stated plainly: registrations are not persisted, key chords of more
+// than one key are not matched, and any process on the user's session bus can
+// register. The bus cannot tell clients apart; confining a plugin's bus access
+// is the job of the D-Bus filter that does not exist yet.
+
+#define KGLOBALACCEL_MOD_SHIFT 1u
+#define KGLOBALACCEL_MOD_CTRL 2u
+#define KGLOBALACCEL_MOD_ALT 4u
+#define KGLOBALACCEL_MOD_LOGO 8u
+
+struct kglobalaccel_host_callbacks {
+    void *data;
+    // True while shortcuts must not fire, for example under a session lock.
+    bool (*locked)(void *data);
+};
+
+struct kglobalaccel_host;
+
+// Qt key code for an X keysym, without modifier bits; 0 when unsupported.
+int kglobalaccel_qt_key_from_keysym(uint32_t keysym);
+// Qt combined key (key plus modifier bits) for a keysym and a KGLOBALACCEL_MOD_* mask.
+int kglobalaccel_qt_combined(uint32_t keysym, uint32_t modifiers);
+
+// Connects to the user bus and claims the name. Returns NULL when there is no
+// bus, the name is taken, or the build has no libsystemd; the caller carries on
+// without shortcuts.
+struct kglobalaccel_host *kglobalaccel_host_create(struct wl_event_loop *loop,
+    const struct kglobalaccel_host_callbacks *callbacks);
+// The same on a bus the caller already holds (a direct peer connection in the
+// tests). Does not request the well-known name.
+struct kglobalaccel_host *kglobalaccel_host_create_on_bus(struct wl_event_loop *loop, void *sd_bus_handle,
+    const struct kglobalaccel_host_callbacks *callbacks);
+void kglobalaccel_host_destroy(struct kglobalaccel_host *host);
+
+// True when at least one action holds a key, so the caller can skip key work.
+bool kglobalaccel_host_active(const struct kglobalaccel_host *host);
+
+// Call after the compositor's own accelerators declined the key. Returns true
+// when the key belongs to a registered shortcut and must not reach any client.
+bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, uint32_t keycode,
+    uint32_t keysym, uint32_t modifiers, bool pressed);

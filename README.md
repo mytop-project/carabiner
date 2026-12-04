@@ -262,6 +262,27 @@ capture client disconnects. To share again, return to the window, focus it,
 and press **Super+Shift+S**.
 Unsupported frames close the grant before another capture is sent.
 
+#### Global shortcuts on the session bus
+
+In a private desktop session the compositor also owns `org.kde.kglobalaccel`
+on the user's session bus (object `/kglobalaccel`), so KDE applications and
+the shell can register global shortcuts without a separate daemon. It serves
+`doRegister`, `unRegister`, `setShortcut`/`setShortcutKeys`, `shortcut`,
+`defaultShortcut`, `getComponent`, `allComponents` and the availability and
+lookup calls. A registered key is taken after the compositor's own
+accelerators declined it, announced as `globalShortcutPressed` and
+`globalShortcutReleased` on `/component/<name>`, and is not delivered to any
+window. Nothing fires while the session is locked; a release that follows a
+press is still announced.
+
+Limits: registrations are kept only while the compositor runs, key chords of
+more than one key are ignored, contexts are not modelled, and
+`yourShortcutsChanged` is never emitted. The bus cannot tell its clients
+apart, so any process of the same user on the session bus can register a
+shortcut; confining a plugin's bus access needs the D-Bus filter, which does
+not exist yet. If the bus is missing or the name is already owned (a stock
+KDE session running at the same time) the service is simply not offered.
+
 ### Portal output capture prerequisite
 
 A session supervisor can pass an absolute `--portal-capture-launcher PATH`

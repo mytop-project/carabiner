@@ -73,6 +73,7 @@
 #include "output_config.h"
 #include "output_management.h"
 #include "global_shortcuts.h"
+#include "kglobalaccel_host.h"
 #include "form_factor.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -215,6 +216,7 @@ struct server {
     struct output_order *output_order;
     struct output_management *output_management;
     struct global_shortcuts *global_shortcuts;
+    struct kglobalaccel_host *kglobalaccel;
     struct form_factor *form_factor;
     struct wl_global *data_control_global, *ext_data_control_global;
     struct virtual_keyboard *virtual_keyboard;
@@ -4521,7 +4523,9 @@ static bool super_launcher_released(struct device *device, const struct wlr_keyb
 static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyboard,
         const struct wlr_keyboard_key_event *event) {
     struct server *server = device->server;
-    if (!global_shortcuts_has_host(server->global_shortcuts) || !keyboard->keymap || !keyboard->xkb_state) {
+    const bool protocol_host = global_shortcuts_has_host(server->global_shortcuts);
+    const bool bus_host = kglobalaccel_host_active(server->kglobalaccel);
+    if ((!protocol_host && !bus_host) || !keyboard->keymap || !keyboard->xkb_state) {
         return false;
     }
     const xkb_keycode_t code = event->keycode + 8;
@@ -4535,8 +4539,14 @@ static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyb
     if (held & WLR_MODIFIER_CTRL) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_CTRL;
     if (held & WLR_MODIFIER_ALT) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_ALT;
     if (held & WLR_MODIFIER_LOGO) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_LOGO;
-    return global_shortcuts_key(server->global_shortcuts, event->time_msec, event->keycode, keysym, modifiers,
-        event->state == WL_KEYBOARD_KEY_STATE_PRESSED);
+    const bool pressed = event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
+    if (protocol_host && global_shortcuts_key(server->global_shortcuts, event->time_msec, event->keycode, keysym,
+            modifiers, pressed)) {
+        return true;
+    }
+    // The bus host uses the same modifier bit values as the protocol.
+    return bus_host && kglobalaccel_host_key(server->kglobalaccel, event->time_msec, event->keycode, keysym,
+        modifiers, pressed);
 }
 
 static void keyboard_key(struct wl_listener *listener, void *data) {
@@ -6254,6 +6264,13 @@ int main(int argc, char *argv[]) {
         if (!server.global_shortcuts) {
             goto cleanup;
         }
+        // Optional: without a session bus or with the name taken the session
+        // simply has no D-Bus shortcut service.
+        const struct kglobalaccel_host_callbacks accel_callbacks = {
+            .data = &server,
+            .locked = global_shortcuts_locked,
+        };
+        server.kglobalaccel = kglobalaccel_host_create(wl_display_get_event_loop(server.display), &accel_callbacks);
         struct wlr_data_control_manager_v1 *data_control = wlr_data_control_manager_v1_create(server.display);
         struct wlr_ext_data_control_manager_v1 *ext_data_control =
             wlr_ext_data_control_manager_v1_create(server.display, 1);
@@ -6535,6 +6552,8 @@ cleanup:
     // Input devices are destroyed later and still call into the form factor.
     form_factor_destroy(server.form_factor);
     server.form_factor = NULL;
+    kglobalaccel_host_destroy(server.kglobalaccel);
+    server.kglobalaccel = NULL;
     global_shortcuts_destroy(server.global_shortcuts);
     server.global_shortcuts = NULL;
     output_management_destroy(server.output_management);
