@@ -6,6 +6,7 @@
 // answers with an error. Include only where libsystemd is available.
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,9 +24,12 @@ struct bus_call_log {
 static inline int bus_call_log_filter(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     (void)error;
     struct bus_call_log *log = userdata;
+    uint8_t type = 0;
+    if (sd_bus_message_get_type(m, &type) < 0 || type != SD_BUS_MESSAGE_METHOD_CALL) {
+        return 0;
+    }
     const char *destination = sd_bus_message_get_destination(m);
-    if (sd_bus_message_get_type(m) != SD_BUS_MESSAGE_METHOD_CALL || !destination
-            || strcmp(destination, log->service)) {
+    if (!destination || strcmp(destination, log->service)) {
         return 0;
     }
     const char *path = sd_bus_message_get_path(m);
