@@ -3,6 +3,11 @@ on:
   push:
     branches: [unstable, "review/**"]
   workflow_dispatch:
+    inputs:
+      lavender_management_a4:
+        description: Build the pinned Fedora 45 Lavender management test artifacts (develop only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,9 +18,14 @@ concurrency:
 
 jobs:
   sources:
+    env:
+      A4_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.lavender_management_a4 }}
     if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
     runs-on: ubuntu-24.04
     outputs:
+      a4: ${{ steps.revisions.outputs.a4 }}
+      fedora: ${{ steps.revisions.outputs.fedora }}
+      controls: ${{ steps.revisions.outputs.controls }}
       containers: ${{ steps.revisions.outputs.containers }}
       lavender: ${{ steps.revisions.outputs.lavender }}
       windowcast: ${{ steps.revisions.outputs.windowcast }}
@@ -25,6 +35,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ $A4_REQUESTED == true ]]; then
+            if [[ $GITHUB_REF != refs/heads/develop ]]; then
+              echo 'A4 test artifacts require a manual dispatch from develop.' >&2
+              exit 1
+            fi
+            cat >> "$GITHUB_OUTPUT" <<'PINS'
+          a4=true
+          fedora=[45]
+          containers=8236829e13c410e81a4cfede67da08e728b26ffc
+          controls=768b59036c02c084b430ba7c110e564d5aec1109
+          lavender=c57df4f1d91ba25f110c4faf62e90cadc3da590a
+          windowcast=4ad23580fe87c0cef6f4ab2888113f46bd6564c3
+          PINS
+            exit 0
+          fi
+          echo 'fedora=[44,45]' >> "$GITHUB_OUTPUT"
           if [[ $GITHUB_REF == refs/heads/review/* || $GITHUB_REF == refs/heads/develop ]]; then
             source_ref=$GITHUB_REF
           else
@@ -48,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fedora: [44, 45]
+        fedora: ${{ fromJSON(needs.sources.outputs.fedora) }}
     container: fedora:${{ matrix.fedora }}
     steps:
       - name: Install Fedora build dependencies
@@ -82,8 +108,24 @@ jobs:
           path: windowcast
           sparse-checkout: |
             packaging/linux
+      - name: Check out pinned A4 controls
+        if: needs.sources.outputs.a4 == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: mytop-project/mytop-containers
+          ref: ${{ needs.sources.outputs.controls }}
+          persist-credentials: false
+          path: controls
+      - name: Install A4 build dependencies
+        if: needs.sources.outputs.a4 == 'true'
+        run: |
+          dnf -y install cmake gcc-c++ 'pkgconfig(Qt6Core)' 'pkgconfig(Qt6Gui)' \
+            'pkgconfig(Qt6Network)' 'pkgconfig(Qt6Qml)' 'pkgconfig(Qt6Quick)' \
+            'pkgconfig(Qt6QuickControls2)' 'pkgconfig(Qt6Test)'
       - name: Build the native session RPMs
         env:
+          BUILD_A4: ${{ needs.sources.outputs.a4 }}
+          CONTROLS_REVISION: ${{ needs.sources.outputs.controls }}
           CONTAINERS_REVISION: ${{ needs.sources.outputs.containers }}
           LAVENDER_REVISION: ${{ needs.sources.outputs.lavender }}
           WINDOWCAST_REVISION: ${{ needs.sources.outputs.windowcast }}
@@ -134,8 +176,28 @@ jobs:
           fi
           printf 'mytop-compositor %s\nmytop-containers %s\nlavender-session %s\nwindowcast %s\n' "$GITHUB_SHA" \
             "$CONTAINERS_REVISION" "$LAVENDER_REVISION" "$WINDOWCAST_REVISION" > repository/source-revisions.txt
+          if test "$BUILD_A4" = true; then
+            test "$(rpm -E '%fedora')" = 45
+            test "$(git -C controls rev-parse HEAD)" = "$CONTROLS_REVISION"
+            git -C controls archive --prefix=lavender-containers-0.1.0/ \
+              -o "$top/SOURCES/lavender-containers-0.1.0.tar.gz" HEAD LICENSE lavender-containers
+            rpmbuild -bb --define "_topdir $top" \
+              controls/packaging/lavender-containers/lavender-containers.spec
+            cp "$top"/RPMS/*/lavender-containers-0.1.0-*.rpm repository/
+            printf 'lavender-containers %s\n' "$CONTROLS_REVISION" >> repository/source-revisions.txt
+            # Workspace is built separately. Record the fixture RPM receipt.
+            cat >> repository/source-revisions.txt <<'WORKSPACE'
+          lavender-workspace 8e959ca1a6f7b05462c6985505b6198271b92fd0
+          lavender-workspace-run 47166277713
+          lavender-workspace-artifact 15758421051
+          lavender-workspace-rpm-sha256 cf124d6baad8e2da7e86926a6325a641056cae6155847a297a74c54ac7b5b32e
+          WORKSPACE
+            (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
+          fi
           createrepo_c repository
       - name: Check install and session registration
+        env:
+          BUILD_A4: ${{ needs.sources.outputs.a4 }}
         run: |
           set -eu
           if test "$(rpm -E '%fedora')" = 45; then
@@ -146,6 +208,14 @@ jobs:
             rpm -qa --qf '%{NAME}\n' | grep -E '^(plasma-|libplasma|libkworkspace|kwin|kf6-)' | sort > stock-names
             rpm -Va $(cat stock-names) > verify-before || true
             rpm -q $(cat stock-names) --qf '[%{FILENAMES}\n]' | sort -u > stock-files
+            if test "$BUILD_A4" = true; then
+              rpm -qpl repository/lavender-containers-0.1.0-*.rpm | sort -u > a4-files
+              test -s a4-files
+              if grep -v '^/usr/lib/lavender/' a4-files || comm -12 stock-files a4-files | grep .; then
+                echo 'A4 must install only private Lavender paths with no stock ownership overlap.' >&2
+                exit 1
+              fi
+            fi
             rpm -q $(cat stock-names) --provides | sed 's/ .*//' | sort -u > stock-provides
             stub=$(mktemp -d)
             mkdir -p "$stub/SPECS"
@@ -233,7 +303,7 @@ jobs:
           XDG_RUNTIME_DIR="$runtime" mytop-container-agent managed-container "$socket" | jq -e 'has("id") and .id == null'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: mytop-fedora-${{ matrix.fedora }}-x86_64-unstable
+          name: ${{ needs.sources.outputs.a4 == 'true' && 'lavender-management-a4-fedora-45-x86_64' || format('mytop-fedora-{0}-x86_64-unstable', matrix.fedora) }}
           path: repository/
           if-no-files-found: error
   publish:
