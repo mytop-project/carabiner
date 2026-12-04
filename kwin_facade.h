@@ -1,0 +1,39 @@
+#pragma once
+
+#include <stdbool.h>
+#include <wayland-server-core.h>
+
+// The few org.kde.KWin objects the Plasma shell queries at startup (audit
+// section 2 and item G3), answered by the compositor from state it really
+// has. Everything else KWin offers on this name is deliberately absent:
+//
+//   /KWin  org.kde.KWin  activeOutputName(), supportInformation()
+//   /org/kde/KWin  org.kde.KWin.TabletModeManager  tabletModeAvailable,
+//                  tabletMode and their change signals
+//
+// Owning the name makes the compositor look like KWin to programs that only
+// test for the name. Those programs may then call interfaces that are not
+// here (window effects, ScreenShot2, input devices) and get an error reply
+// instead of finding no service. The README lists what is missing.
+
+struct kwin_facade_callbacks {
+    void *data;
+    // Name of the output with the pointer, or NULL when there is none. The
+    // string must stay valid until the callback returns.
+    const char *(*active_output_name)(void *data);
+    bool (*tablet_mode_available)(void *data);
+    bool (*tablet_mode)(void *data);
+};
+
+struct kwin_facade;
+
+// Connects to the user bus and claims org.kde.KWin. Returns NULL when there is
+// no bus, the name is taken (a stock KDE session), or libsystemd is missing.
+struct kwin_facade *kwin_facade_create(struct wl_event_loop *loop, const struct kwin_facade_callbacks *callbacks);
+// The same on a bus the caller holds; does not request the name.
+struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *sd_bus_handle,
+    const struct kwin_facade_callbacks *callbacks);
+void kwin_facade_destroy(struct kwin_facade *facade);
+
+// Call when the tablet-mode answers may have changed; announces only real changes.
+void kwin_facade_tablet_mode_changed(struct kwin_facade *facade);

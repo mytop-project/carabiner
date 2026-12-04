@@ -190,7 +190,7 @@ executable(
   'mytop-compositor',
   ['main.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'output_order.c', 'output_management.c',
-   'global_shortcuts.c', 'kglobalaccel_host.c', 'form_factor.c', 'virtual_keyboard.c',
+   'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'virtual_keyboard.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
@@ -256,4 +256,15 @@ if systemd.found()
     include_directories: include_directories('.'),
   )
   test('kglobalaccel-host', kglobalaccel_host_test, timeout: 60)
+endif
+
+if systemd.found()
+  kwin_facade_test = executable(
+    'test-kwin-facade',
+    ['tests/test_kwin_facade.c', 'kwin_facade.c'],
+    dependencies: [wayland_server, wlroots, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-facade', kwin_facade_test, timeout: 60)
 endif

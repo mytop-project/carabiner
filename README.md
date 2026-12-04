@@ -283,6 +283,21 @@ shortcut; confining a plugin's bus access needs the D-Bus filter, which does
 not exist yet. If the bus is missing or the name is already owned (a stock
 KDE session running at the same time) the service is simply not offered.
 
+#### A partial `org.kde.KWin` on the session bus
+
+The compositor also claims `org.kde.KWin` in a private desktop session and
+answers only what the shell asks at startup: `/KWin` `activeOutputName` (the
+output with the pointer; an error when there is none) and `supportInformation`,
+and `/org/kde/KWin` `org.kde.KWin.TabletModeManager` (`tabletModeAvailable`,
+`tabletMode` and their change signals), fed by the form-factor state above.
+
+Owning the name makes the compositor look like KWin to programs that only test
+for the name. Everything else KWin offers there is absent and returns an error
+reply: window effects, `ScreenShot2`, `VirtualKeyboard`, the input-device and
+virtual-desktop interfaces, `showDesktop`, `Session`, `NightLight`. A program
+that skips a feature when the name is missing will now try it and fail instead.
+As with the shortcut service, the name is not claimed when it is already owned.
+
 ### Portal output capture prerequisite
 
 A session supervisor can pass an absolute `--portal-capture-launcher PATH`

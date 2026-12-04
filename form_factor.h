@@ -26,6 +26,8 @@ struct form_factor_host {
     struct wl_client *(*authorized_client)(void *data);
     // Called when the effective profile changes.
     void (*profile_changed)(void *data, enum form_factor_profile profile);
+    // Called when availability or engagement of tablet mode changes.
+    void (*state_changed)(void *data);
     // Debounce for input changes in milliseconds. Zero means 500.
     int debounce_ms;
 };

@@ -74,6 +74,7 @@
 #include "output_management.h"
 #include "global_shortcuts.h"
 #include "kglobalaccel_host.h"
+#include "kwin_facade.h"
 #include "form_factor.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -217,6 +218,7 @@ struct server {
     struct output_management *output_management;
     struct global_shortcuts *global_shortcuts;
     struct kglobalaccel_host *kglobalaccel;
+    struct kwin_facade *kwin_facade;
     struct form_factor *form_factor;
     struct wl_global *data_control_global, *ext_data_control_global;
     struct virtual_keyboard *virtual_keyboard;
@@ -6102,6 +6104,28 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
         && (!server->panel_style || server->panel_config);
 }
 
+static const char *facade_active_output_name(void *data) {
+    struct server *server = data;
+    if (!server->cursor || !server->layout) return NULL;
+    const struct output *output = nearest_output(server, server->cursor->x, server->cursor->y, false);
+    return output && output->handle ? output->handle->name : NULL;
+}
+
+static bool facade_tablet_mode_available(void *data) {
+    const struct server *server = data;
+    return server->form_factor && form_factor_available(server->form_factor);
+}
+
+static bool facade_tablet_mode(void *data) {
+    const struct server *server = data;
+    return server->form_factor && form_factor_engaged(server->form_factor);
+}
+
+static void form_factor_state_changed(void *data) {
+    struct server *server = data;
+    kwin_facade_tablet_mode_changed(server->kwin_facade);
+}
+
 int main(int argc, char *argv[]) {
     struct server server = {.compartment_socket = -1};
     int lock_fd = -1;
@@ -6290,11 +6314,20 @@ int main(int argc, char *argv[]) {
         const struct form_factor_host form_factor_host = {
             .data = &server,
             .authorized_client = private_shell_client,
+            .state_changed = form_factor_state_changed,
         };
         server.form_factor = form_factor_create(server.display, &form_factor_host);
         if (!server.form_factor) {
             goto cleanup;
         }
+        // Optional, like the shortcut service: no bus or a taken name means no facade.
+        const struct kwin_facade_callbacks facade_callbacks = {
+            .data = &server,
+            .active_output_name = facade_active_output_name,
+            .tablet_mode_available = facade_tablet_mode_available,
+            .tablet_mode = facade_tablet_mode,
+        };
+        server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
     }
     for (size_t i = 0; i < server.share_count; i++) {
         struct window_share *share = &server.shares[i];
@@ -6549,6 +6582,8 @@ cleanup:
     }
     virtual_keyboard_destroy(server.virtual_keyboard);
     server.virtual_keyboard = NULL;
+    kwin_facade_destroy(server.kwin_facade);
+    server.kwin_facade = NULL;
     // Input devices are destroyed later and still call into the form factor.
     form_factor_destroy(server.form_factor);
     server.form_factor = NULL;

@@ -70,6 +70,9 @@ static void recompute(struct form_factor *form_factor) {
             send_state(form_factor, resource);
         }
     }
+    if (changed && form_factor->host.state_changed) {
+        form_factor->host.state_changed(form_factor->host.data);
+    }
     if (profile_changed && form_factor->host.profile_changed) {
         form_factor->host.profile_changed(form_factor->host.data, profile);
     }
