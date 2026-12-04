@@ -4524,6 +4524,17 @@ static bool super_launcher_released(struct device *device, const struct wlr_keyb
     return false;
 }
 
+// MYTOP_KEY_TRACE=1 logs every key event the backend delivers. It records what
+// is typed, so it is off unless asked for and is meant for diagnosis only.
+static bool key_trace_enabled(void) {
+    static int state = -1;
+    if (state < 0) {
+        const char *value = getenv("MYTOP_KEY_TRACE");
+        state = value && *value && strcmp(value, "0") ? 1 : 0;
+    }
+    return state;
+}
+
 // Hands a key to the global shortcut host when it holds a grab for it. Runs
 // after the compositor's own accelerators, so those cannot be taken over.
 static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyboard,
@@ -4532,6 +4543,10 @@ static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyb
     const bool protocol_host = global_shortcuts_has_host(server->global_shortcuts);
     const bool bus_host = kglobalaccel_host_active(server->kglobalaccel);
     if ((!protocol_host && !bus_host) || !keyboard->keymap || !keyboard->xkb_state) {
+        if (key_trace_enabled()) {
+            wlr_log(WLR_INFO, "Key trace: keycode %u not offered to shortcut hosts (protocol host %d, bus host %d, "
+                "keymap %d)", event->keycode, protocol_host, bus_host, keyboard->keymap != NULL);
+        }
         return false;
     }
     const xkb_keycode_t code = event->keycode + 8;
@@ -4560,6 +4575,11 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     note_input_activity(device->server);
     struct wlr_keyboard_key_event *event = data;
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+    if (key_trace_enabled()) {
+        wlr_log(WLR_INFO, "Key trace: keycode %u %s modifiers 0x%x locked=%d", event->keycode,
+            event->state == WL_KEYBOARD_KEY_STATE_PRESSED ? "pressed" : "released",
+            wlr_keyboard_get_modifiers(keyboard), device->server->locked);
+    }
     // Shortcuts can change focus, so the new client needs this keyboard's state.
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     const bool launch = super_launcher_released(device, event);
@@ -6311,6 +6331,7 @@ int main(int argc, char *argv[]) {
             .locked = global_shortcuts_locked,
         };
         server.kglobalaccel = kglobalaccel_host_create(wl_display_get_event_loop(server.display), &accel_callbacks);
+        kglobalaccel_host_set_trace(server.kglobalaccel, key_trace_enabled());
         struct wlr_data_control_manager_v1 *data_control = wlr_data_control_manager_v1_create(server.display);
         struct wlr_ext_data_control_manager_v1 *ext_data_control =
             wlr_ext_data_control_manager_v1_create(server.display, 1);

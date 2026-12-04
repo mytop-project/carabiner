@@ -116,7 +116,7 @@ struct kglobalaccel_host {
     struct component **components;
     size_t component_count, total_actions;
     struct pressed pressed[MAX_PRESSED];
-    bool blocked;
+    bool blocked, trace;
     struct bus_call_log call_log;
     sd_bus_slot *call_log_slot;
 };
@@ -893,6 +893,10 @@ void kglobalaccel_host_destroy(struct kglobalaccel_host *host) {
     free(host);
 }
 
+void kglobalaccel_host_set_trace(struct kglobalaccel_host *host, bool trace) {
+    if (host) host->trace = trace;
+}
+
 bool kglobalaccel_host_active(const struct kglobalaccel_host *host) {
     if (!host || host->blocked) return false;
     for (size_t c = 0; c < host->component_count; c++) {
@@ -918,6 +922,11 @@ static void emit(struct kglobalaccel_host *host, const char *path, const char *s
 bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, uint32_t keycode,
         uint32_t keysym, uint32_t modifiers, bool pressed) {
     if (!host) return false;
+    if (host->trace) {
+        wlr_log(WLR_INFO, "Shortcut host: key %u keysym 0x%x modifiers 0x%x %s qt 0x%x blocked=%d locked=%d",
+            keycode, keysym, modifiers, pressed ? "pressed" : "released", kglobalaccel_qt_combined(keysym, modifiers),
+            host->blocked, host->callbacks.locked ? host->callbacks.locked(host->callbacks.data) : 0);
+    }
     if (!pressed) {
         for (size_t i = 0; i < MAX_PRESSED; i++) {
             struct pressed *entry = &host->pressed[i];
@@ -933,7 +942,10 @@ bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, u
         return false;
     }
     const int combined = kglobalaccel_qt_combined(keysym, modifiers);
-    if (!combined) return false;
+    if (!combined) {
+        if (host->trace) wlr_log(WLR_INFO, "Shortcut host: keysym 0x%x has no Qt key code", keysym);
+        return false;
+    }
     for (size_t c = 0; c < host->component_count; c++) {
         struct component *component = host->components[c];
         for (size_t a = 0; a < component->action_count; a++) {
@@ -957,10 +969,16 @@ bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, u
             }
         }
     }
+    if (host->trace) wlr_log(WLR_INFO, "Shortcut host: no action holds Qt key 0x%x", combined);
     return false;
 }
 
 #else // !MYTOP_HAVE_LOGIND
+
+void kglobalaccel_host_set_trace(struct kglobalaccel_host *host, bool trace) {
+    (void)host;
+    (void)trace;
+}
 
 struct kglobalaccel_host *kglobalaccel_host_create(struct wl_event_loop *loop,
         const struct kglobalaccel_host_callbacks *callbacks) {

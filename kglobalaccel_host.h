@@ -44,6 +44,10 @@ struct kglobalaccel_host *kglobalaccel_host_create_on_bus(struct wl_event_loop *
     const struct kglobalaccel_host_callbacks *callbacks);
 void kglobalaccel_host_destroy(struct kglobalaccel_host *host);
 
+// When on, every key the host is asked about is logged with its Qt code and
+// the outcome. Keys typed are recorded, so this is only for diagnosis.
+void kglobalaccel_host_set_trace(struct kglobalaccel_host *host, bool trace);
+
 // True when at least one action holds a key, so the caller can skip key work.
 bool kglobalaccel_host_active(const struct kglobalaccel_host *host);
 
