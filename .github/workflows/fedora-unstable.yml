@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ $GITHUB_REF == refs/heads/review/* ]]; then
+          if [[ $GITHUB_REF == refs/heads/review/* || $GITHUB_REF == refs/heads/develop ]]; then
             source_ref=$GITHUB_REF
           else
             source_ref=refs/heads/unstable
