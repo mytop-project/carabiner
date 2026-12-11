@@ -12,6 +12,7 @@
 #include <wlr/types/wlr_xdg_shell.h>
 
 #include "ext-image-capture-source-v1-server-protocol.h"
+#include "mytop-window-control-v1-server-protocol.h"
 
 // Limit one primary buffer to 4K and one frame readback per timer interval.
 enum { MAX_CAPTURE_WIDTH = 3840, MAX_CAPTURE_HEIGHT = 2160, CAPTURE_INTERVAL_MS = 34 };
@@ -21,6 +22,7 @@ struct window_capture {
     struct wlr_ext_foreign_toplevel_list_v1 *list;
     struct wlr_ext_image_copy_capture_manager_v1 *copy;
     struct wl_global *manager;
+    struct wl_global *control_manager;
     struct wl_event_source *timer;
     struct wl_client *client;
     struct wl_listener client_destroy;
@@ -30,6 +32,11 @@ struct window_capture {
     bool source_live, source_issued, pending, copied, revoke_pending;
     unsigned sessions;
     struct timespec timestamp;
+    // The second grant: input for the shared window, and the share's one
+    // control object, if its client asked for it.
+    bool control_granted, control_requested;
+    struct wl_resource *control;
+    const struct window_control_ops *control_ops;
     void (*ended)(void *data);
     void *data;
 };
@@ -201,9 +208,163 @@ static void bind_manager(struct wl_client *client, void *data, uint32_t version,
     wl_resource_set_implementation(resource, &manager_ops, capture, NULL);
 }
 
+// Remote control. Input is accepted only from the share's own client while
+// both grants hold; the compositor decides whether it can be delivered.
+static bool control_live(struct window_capture *capture, struct wl_resource *resource) {
+    return capture && capture->control == resource && capture->control_granted && capture->client
+        && capture->source_live && !capture->revoke_pending && capture->target;
+}
+
+static void release_control_input(struct window_capture *capture) {
+    if (capture->control_ops && capture->control_ops->release_all) {
+        capture->control_ops->release_all(capture->data);
+    }
+}
+
+static void control_pointer_motion(struct wl_client *client, struct wl_resource *resource,
+        wl_fixed_t x, wl_fixed_t y) {
+    (void)client;
+    struct window_capture *capture = wl_resource_get_user_data(resource);
+    if (!control_live(capture, resource)) {
+        return;
+    }
+    struct wlr_texture *texture = primary_texture(capture->target);
+    if (!texture) {
+        return;
+    }
+    // A captured frame is the whole primary buffer, which covers the surface.
+    const struct wlr_surface_state *state = &capture->target->base->surface->current;
+    double fx = wl_fixed_to_double(x), fy = wl_fixed_to_double(y);
+    if (fx < 0 || fy < 0 || fx >= texture->width || fy >= texture->height) {
+        return;
+    }
+    capture->control_ops->pointer_motion(capture->data,
+        fx * state->width / texture->width, fy * state->height / texture->height);
+}
+
+static void control_pointer_button(struct wl_client *client, struct wl_resource *resource,
+        uint32_t button, uint32_t state) {
+    (void)client;
+    struct window_capture *capture = wl_resource_get_user_data(resource);
+    if (control_live(capture, resource) && state <= MYTOP_WINDOW_CONTROL_V1_STATE_PRESSED) {
+        capture->control_ops->pointer_button(capture->data, button,
+            state == MYTOP_WINDOW_CONTROL_V1_STATE_PRESSED);
+    }
+}
+
+static void control_pointer_axis(struct wl_client *client, struct wl_resource *resource,
+        uint32_t axis, wl_fixed_t notches) {
+    (void)client;
+    struct window_capture *capture = wl_resource_get_user_data(resource);
+    if (control_live(capture, resource) && axis <= MYTOP_WINDOW_CONTROL_V1_AXIS_HORIZONTAL) {
+        capture->control_ops->pointer_axis(capture->data, axis == MYTOP_WINDOW_CONTROL_V1_AXIS_HORIZONTAL,
+            wl_fixed_to_double(notches));
+    }
+}
+
+static void control_key(struct wl_client *client, struct wl_resource *resource, uint32_t key, uint32_t state) {
+    (void)client;
+    struct window_capture *capture = wl_resource_get_user_data(resource);
+    if (control_live(capture, resource) && state <= MYTOP_WINDOW_CONTROL_V1_STATE_PRESSED) {
+        capture->control_ops->key(capture->data, key, state == MYTOP_WINDOW_CONTROL_V1_STATE_PRESSED);
+    }
+}
+
+static void control_destroy(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct mytop_window_control_v1_interface control_ops = {
+    .destroy = control_destroy,
+    .pointer_motion = control_pointer_motion,
+    .pointer_button = control_pointer_button,
+    .pointer_axis = control_pointer_axis,
+    .key = control_key,
+};
+
+static void control_resource_destroyed(struct wl_resource *resource) {
+    struct window_capture *capture = wl_resource_get_user_data(resource);
+    if (capture && capture->control == resource) {
+        capture->control = NULL;
+        release_control_input(capture);
+    }
+}
+
+static void get_control(struct wl_client *client, struct wl_resource *manager, uint32_t id) {
+    struct window_capture *capture = wl_resource_get_user_data(manager);
+    if (capture->control_requested) {
+        wl_resource_post_error(manager, MYTOP_WINDOW_CONTROL_MANAGER_V1_ERROR_ALREADY_REQUESTED,
+            "This share already has a control object");
+        return;
+    }
+    struct wl_resource *resource = wl_resource_create(client, &mytop_window_control_v1_interface,
+        wl_resource_get_version(manager), id);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    capture->control_requested = true;
+    capture->control = resource;
+    wl_resource_set_implementation(resource, &control_ops, capture, control_resource_destroyed);
+    if (capture->control_granted) {
+        mytop_window_control_v1_send_granted(resource);
+    }
+}
+
+static void destroy_control_manager(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct mytop_window_control_manager_v1_interface control_manager_ops = {
+    .destroy = destroy_control_manager,
+    .get_control = get_control,
+};
+
+static void bind_control_manager(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct window_capture *capture = data;
+    if (client != capture->client) {
+        wl_client_post_implementation_error(client, "Window control requires a private grant");
+        return;
+    }
+    struct wl_resource *resource = wl_resource_create(client,
+        &mytop_window_control_manager_v1_interface, version, id);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &control_manager_ops, capture, NULL);
+}
+
+void window_capture_set_control(struct window_capture *capture, bool granted) {
+    if (!capture || capture->control_granted == granted || (granted && !capture->client)) {
+        return;
+    }
+    capture->control_granted = granted;
+    if (!granted) {
+        release_control_input(capture);
+    }
+    if (capture->control) {
+        if (granted) {
+            mytop_window_control_v1_send_granted(capture->control);
+        } else {
+            mytop_window_control_v1_send_revoked(capture->control);
+        }
+    }
+}
+
+bool window_capture_control_granted(const struct window_capture *capture) {
+    return capture && capture->control_granted;
+}
+
 void window_capture_revoke(struct window_capture *capture) {
     if (!capture) {
         return;
+    }
+    if (capture->control_granted) {
+        capture->control_granted = false;
+        release_control_input(capture);
     }
     capture->target = NULL;
     capture->pending = false;
@@ -244,6 +405,8 @@ bool window_capture_grant(struct window_capture *capture, struct wlr_xdg_topleve
     capture->source_live = true;
     capture->source_issued = false;
     capture->sessions = 0;
+    capture->control_granted = false;
+    capture->control_requested = false;
     capture->source.width = texture->width;
     capture->source.height = texture->height;
     capture->source.shm_formats = malloc(sizeof(uint32_t));
@@ -276,21 +439,31 @@ failure:
 }
 
 struct window_capture *window_capture_create(struct wl_display *display,
-        void (*ended)(void *data), void *data) {
+        void (*ended)(void *data), const struct window_control_ops *control, void *data) {
     struct window_capture *capture = calloc(1, sizeof(*capture));
     if (!capture) {
         return NULL;
     }
     capture->display = display;
     capture->ended = ended;
+    capture->control_ops = control;
     capture->data = data;
     capture->timer = wl_event_loop_add_timer(wl_display_get_event_loop(display), emit_frame, capture);
     capture->list = wlr_ext_foreign_toplevel_list_v1_create(display, 1);
     capture->copy = wlr_ext_image_copy_capture_manager_v1_create(display, 1);
     capture->manager = wl_global_create(display, &ext_foreign_toplevel_image_capture_source_manager_v1_interface,
         1, capture, bind_manager);
-    if (!capture->timer || !capture->list || !capture->copy || !capture->manager) {
+    if (control && control->pointer_motion && control->pointer_button && control->pointer_axis
+            && control->key && control->release_all) {
+        capture->control_manager = wl_global_create(display, &mytop_window_control_manager_v1_interface,
+            1, capture, bind_control_manager);
+    }
+    if (!capture->timer || !capture->list || !capture->copy || !capture->manager
+            || (control && !capture->control_manager)) {
         // The caller aborts before opening a display socket. wlroots owns its globals.
+        if (capture->control_manager) {
+            wl_global_destroy(capture->control_manager);
+        }
         if (capture->manager) {
             wl_global_destroy(capture->manager);
         }
@@ -306,6 +479,9 @@ struct window_capture *window_capture_create(struct wl_display *display,
 void window_capture_destroy(struct window_capture *capture) {
     if (capture) {
         window_capture_revoke(capture);
+        if (capture->control_manager) {
+            wl_global_destroy(capture->control_manager);
+        }
         wl_global_destroy(capture->manager);
         wl_event_source_remove(capture->timer);
         free(capture);
@@ -314,7 +490,8 @@ void window_capture_destroy(struct window_capture *capture) {
 
 bool window_capture_controls_global(const struct window_capture *capture, const struct wl_global *global) {
     return capture && (global == capture->manager || global == capture->list->global
-        || global == capture->copy->global);
+        || global == capture->copy->global
+        || (capture->control_manager && global == capture->control_manager));
 }
 
 bool window_capture_is_client(const struct window_capture *capture, const struct wl_client *client) {

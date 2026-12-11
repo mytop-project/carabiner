@@ -251,8 +251,19 @@ A red border marks the window with an active capture grant and stays out of
 the video. The production Droidtop Agent logs separately when its listener
 is ready for trusted devices.
 The dedicated connection can discover only the selected window and can
-bind only its capture protocols and SHM. It gets no output listing,
-desktop capture, seat, clipboard, or remote-input authority.
+bind only its capture protocols, SHM and `mytop_window_control_manager_v1`.
+It gets no output listing, desktop capture, seat or clipboard.
+
+Control is a second grant. With the shared window focused, press
+**Super+Shift+C** to let the viewer drive it, and again to take control back.
+The border turns amber while control is granted. Remote pointer, wheel and
+key input (`mytop-window-control-v1.xml`) goes to the shared window only, in
+the captured frame's pixels, and never reaches the compositor's shortcuts,
+the desktop or another window. A remote click or key raises and focuses the
+shared window. Input is dropped while the session is locked, while a system
+surface holds exclusive focus, and during a local move, resize or drag.
+Taking control back, or ending the share, releases every key and button the
+viewer held. A new share always starts without control.
 
 The grant reads one unchanged-size primary surface up to 3840×2160, with
 no sub-surfaces, popups, viewport crops or transforms. Sharing stops if you

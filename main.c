@@ -25,6 +25,7 @@
 #include <wlr/backend/libinput.h>
 #endif
 #include <wlr/config.h>
+#include <wlr/interfaces/wlr_keyboard.h>
 #if WLR_HAS_XWAYLAND
 #include <wlr/xwayland/server.h>
 #include <wlr/xwayland/shell.h>
@@ -114,7 +115,7 @@ enum shortcut_key {
     NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17, ALT_CLOSE_KEY = 1 << 18,
     RUNNER_KEY = 1 << 19, LAVENDER_LOCK_KEY = 1 << 20,
     VOLUME_UP_KEY = 1 << 21, VOLUME_DOWN_KEY = 1 << 22, MUTE_KEY = 1 << 23, MIC_MUTE_KEY = 1 << 24,
-    RUNNER_F2_KEY = 1 << 25,
+    RUNNER_F2_KEY = 1 << 25, CONTROL_KEY = 1 << 26,
 };
 
 #define WORKSPACE_COUNT 5
@@ -140,6 +141,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_F4: return ALT_CLOSE_KEY;
     case KEY_M: return MINIMIZE_KEY;
     case KEY_S: return CAPTURE_KEY;
+    case KEY_C: return CONTROL_KEY;
     case KEY_P: return PANEL_KEY;
     case KEY_UP: return MAXIMIZE_KEY;
     case KEY_RIGHT: return NEXT_DISPLAY_KEY;
@@ -179,6 +181,15 @@ struct window_share {
     struct wlr_scene_rect *edges[4];
     pid_t pid;
     struct wl_event_source *stop_timer;
+    // Remote control of the shared window: a second grant, its own keyboard
+    // (so remote modifiers never mix with the local ones), and the buttons
+    // the remote side holds down.
+    bool control;
+    bool remote_keyboard_ready;
+    struct wlr_keyboard remote_keyboard;
+    double remote_x, remote_y;
+    uint32_t remote_buttons[8];
+    size_t remote_button_count;
 };
 
 struct server {
@@ -2478,12 +2489,16 @@ fail:
     return false;
 }
 
+// Red while a window is shared to view; amber while it may also be controlled.
+static const float view_indicator_color[4] = {0.95f, 0.12f, 0.20f, 1.0f};
+static const float control_indicator_color[4] = {1.0f, 0.62f, 0.0f, 1.0f};
+
 static bool show_capture_indicator(struct window_share *share, struct window *window) {
     struct wlr_scene_tree *indicator = wlr_scene_tree_create(share->server->layers[CAPTURE_INDICATOR]);
     if (!indicator) {
         return false;
     }
-    const float color[4] = {0.95f, 0.12f, 0.20f, 1.0f};
+    const float *color = view_indicator_color;
     for (size_t i = 0; i < sizeof(share->edges) / sizeof(share->edges[0]); i++) {
         share->edges[i] = wlr_scene_rect_create(indicator, 0, 0, color);
         if (!share->edges[i]) {
@@ -2511,8 +2526,12 @@ static int force_stop_capture_client(void *data) {
     return 0;
 }
 
+static void set_share_control(struct window_share *share, bool control);
+
 static void stop_capture(struct window_share *share) {
     bool active = share->window != NULL;
+    // Release what the remote side holds while the window can still be told.
+    set_share_control(share, false);
     share->window = NULL;
     if (share->indicator) {
         wlr_scene_node_destroy(&share->indicator->node);
@@ -2536,6 +2555,243 @@ static void stop_capture(struct window_share *share) {
 
 static void capture_ended(void *data) {
     stop_capture(data);
+}
+
+static uint32_t monotonic_msec(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)((uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000);
+}
+
+// Remote input reaches the shared window only, and only while nothing at the
+// computer outranks it: a lock, an exclusive system surface, a window being
+// moved, or a grab such as a drag.
+static bool share_takes_pointer(struct window_share *share) {
+    struct server *server = share->server;
+    struct window *window = share->window;
+    return share->control && window && window->surface && window->surface->mapped && !server->locked
+        && window_visible(window) && !exclusive_layer(server) && !server->grabbed_window
+        && !wlr_seat_pointer_has_grab(server->seat);
+}
+
+static void remote_pointer_enter(struct window_share *share) {
+    struct wlr_seat *seat = share->server->seat;
+    if (seat->pointer_state.focused_surface != share->window->surface) {
+        wlr_seat_pointer_notify_enter(seat, share->window->surface, share->remote_x, share->remote_y);
+    }
+}
+
+static void control_pointer_motion(void *data, double sx, double sy) {
+    struct window_share *share = data;
+    if (!share_takes_pointer(share)) {
+        return;
+    }
+    share->remote_x = sx;
+    share->remote_y = sy;
+    struct wlr_seat *seat = share->server->seat;
+    remote_pointer_enter(share);
+    wlr_seat_pointer_notify_motion(seat, monotonic_msec(), sx, sy);
+    wlr_seat_pointer_notify_frame(seat);
+}
+
+static bool remote_button_held(struct window_share *share, uint32_t button, bool remove) {
+    for (size_t i = 0; i < share->remote_button_count; i++) {
+        if (share->remote_buttons[i] == button) {
+            if (remove) {
+                share->remote_buttons[i] = share->remote_buttons[--share->remote_button_count];
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void control_pointer_button(void *data, uint32_t button, bool pressed) {
+    struct window_share *share = data;
+    struct server *server = share->server;
+    if (pressed) {
+        const size_t capacity = sizeof(share->remote_buttons) / sizeof(share->remote_buttons[0]);
+        if (!share_takes_pointer(share) || remote_button_held(share, button, false)
+                || share->remote_button_count == capacity) {
+            return;
+        }
+        if (keyboard_focused_window(server) != share->window) {
+            focus_window(server, share->window);
+        }
+        share->remote_buttons[share->remote_button_count++] = button;
+    } else if (!remote_button_held(share, button, true) || !share->window
+            || server->seat->pointer_state.focused_surface != share->window->surface) {
+        // Nothing to release, or the pointer has since left the window and the
+        // seat ended the press for it.
+        return;
+    }
+    remote_pointer_enter(share);
+    wlr_seat_pointer_notify_button(server->seat, monotonic_msec(), button,
+        pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+    wlr_seat_pointer_notify_frame(server->seat);
+}
+
+static void control_pointer_axis(void *data, bool horizontal, double notches) {
+    struct window_share *share = data;
+    if (!share_takes_pointer(share) || !(notches >= -100.0 && notches <= 100.0)) {
+        return;
+    }
+    struct wlr_seat *seat = share->server->seat;
+    remote_pointer_enter(share);
+    // A wheel notch is 15 surface pixels and 120 high-resolution steps.
+    wlr_seat_pointer_notify_axis(seat, monotonic_msec(),
+        horizontal ? WL_POINTER_AXIS_HORIZONTAL_SCROLL : WL_POINTER_AXIS_VERTICAL_SCROLL,
+        notches * 15.0, (int32_t)(notches * 120.0 + (notches < 0 ? -0.5 : 0.5)), WL_POINTER_AXIS_SOURCE_WHEEL,
+        WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
+    wlr_seat_pointer_notify_frame(seat);
+}
+
+static bool remote_keyboard_focused(struct window_share *share) {
+    struct wlr_surface *focus = share->server->seat->keyboard_state.focused_surface;
+    return share->window && focus && wlr_surface_get_root_surface(focus) == share->window->surface;
+}
+
+static bool remote_key_held(const struct wlr_keyboard *keyboard, uint32_t key) {
+    for (size_t i = 0; i < keyboard->num_keycodes; i++) {
+        if (keyboard->keycodes[i] == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Remote keys go straight to the window and never through the compositor's
+// shortcuts, so a viewer cannot end, widen or move the share.
+static void send_remote_key(struct window_share *share, uint32_t key, bool pressed) {
+    struct wlr_seat *seat = share->server->seat;
+    const uint32_t time = monotonic_msec();
+    const enum wl_keyboard_key_state state = pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
+        : WL_KEYBOARD_KEY_STATE_RELEASED;
+    wlr_seat_set_keyboard(seat, &share->remote_keyboard);
+    struct wlr_keyboard_key_event event = {
+        .time_msec = time, .keycode = key, .update_state = true, .state = state,
+    };
+    wlr_keyboard_notify_key(&share->remote_keyboard, &event);
+    wlr_seat_keyboard_notify_key(seat, time, key, state);
+    wlr_seat_keyboard_notify_modifiers(seat, &share->remote_keyboard.modifiers);
+}
+
+static void control_key(void *data, uint32_t key, bool pressed) {
+    struct window_share *share = data;
+    struct server *server = share->server;
+    if (!share->remote_keyboard_ready || key > 0x2ff) {
+        return;
+    }
+    if (!pressed) {
+        if (remote_key_held(&share->remote_keyboard, key) && remote_keyboard_focused(share)) {
+            send_remote_key(share, key, false);
+        }
+        return;
+    }
+    if (!share->control || !share->window || server->locked || !window_visible(share->window)
+            || remote_key_held(&share->remote_keyboard, key)) {
+        return;
+    }
+    if (keyboard_focused_window(server) != share->window) {
+        focus_window(server, share->window);
+    }
+    // An exclusive system surface keeps the keyboard even after focus_window.
+    if (remote_keyboard_focused(share)) {
+        send_remote_key(share, key, true);
+    }
+}
+
+static void control_release_all(void *data) {
+    struct window_share *share = data;
+    struct wlr_seat *seat = share->server->seat;
+    const bool pointer_here = share->window && seat->pointer_state.focused_surface == share->window->surface;
+    while (share->remote_button_count) {
+        const uint32_t button = share->remote_buttons[--share->remote_button_count];
+        if (pointer_here) {
+            wlr_seat_pointer_notify_button(seat, monotonic_msec(), button, WL_POINTER_BUTTON_STATE_RELEASED);
+            wlr_seat_pointer_notify_frame(seat);
+        }
+    }
+    if (!share->remote_keyboard_ready) {
+        return;
+    }
+    const bool keyboard_here = remote_keyboard_focused(share);
+    while (share->remote_keyboard.num_keycodes) {
+        const uint32_t key = share->remote_keyboard.keycodes[share->remote_keyboard.num_keycodes - 1];
+        if (keyboard_here) {
+            send_remote_key(share, key, false);
+        } else {
+            struct wlr_keyboard_key_event event = {
+                .time_msec = monotonic_msec(), .keycode = key, .update_state = true,
+                .state = WL_KEYBOARD_KEY_STATE_RELEASED,
+            };
+            wlr_keyboard_notify_key(&share->remote_keyboard, &event);
+        }
+    }
+}
+
+static const struct window_control_ops share_control_ops = {
+    .pointer_motion = control_pointer_motion,
+    .pointer_button = control_pointer_button,
+    .pointer_axis = control_pointer_axis,
+    .key = control_key,
+    .release_all = control_release_all,
+};
+
+static const struct wlr_keyboard_impl remote_keyboard_impl = {
+    .name = "windowcast-remote-keyboard",
+};
+
+static bool prepare_remote_keyboard(struct window_share *share) {
+    if (share->remote_keyboard_ready) {
+        return true;
+    }
+    wlr_keyboard_init(&share->remote_keyboard, &remote_keyboard_impl, "Windowcast remote keyboard");
+    struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    struct xkb_keymap *keymap = context
+        ? xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+    const bool configured = keymap && wlr_keyboard_set_keymap(&share->remote_keyboard, keymap);
+    xkb_keymap_unref(keymap);
+    xkb_context_unref(context);
+    if (!configured) {
+        wlr_keyboard_finish(&share->remote_keyboard);
+        return false;
+    }
+    share->remote_keyboard_ready = true;
+    return true;
+}
+
+static void set_share_control(struct window_share *share, bool control) {
+    if (control && (!share->window || !prepare_remote_keyboard(share))) {
+        return;
+    }
+    if (share->control == control) {
+        return;
+    }
+    // Release first, while input is still allowed to reach the window.
+    if (!control) {
+        control_release_all(share);
+    }
+    share->control = control;
+    window_capture_set_control(share->capture, control);
+    const float *color = control ? control_indicator_color : view_indicator_color;
+    for (size_t i = 0; share->indicator && i < sizeof(share->edges) / sizeof(share->edges[0]); i++) {
+        wlr_scene_rect_set_color(share->edges[i], color);
+    }
+    wlr_log(WLR_INFO, control
+        ? "Remote control granted for the shared window; press Super+Shift+C to take it back"
+        : "Remote control of the shared window ended");
+}
+
+// Super+Shift+C: control is granted only for a window that is already shared,
+// and only by the person at the computer.
+static void toggle_control(struct server *server) {
+    struct window_share *share = share_for_window(server, keyboard_focused_window(server));
+    if (!share) {
+        wlr_log(WLR_INFO, "Share the focused window with Super+Shift+S before granting control");
+        return;
+    }
+    set_share_control(share, !share->control);
 }
 
 static void start_window_share(struct server *server, struct window *target) {
@@ -4328,6 +4584,12 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             && (!server->focused_layer || any_active_share(server))) {
         device->swallowed_shortcuts |= shortcut;
         toggle_capture(server);
+        return true;
+    }
+    if (shortcut == CONTROL_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT)
+            && server->share_count > 0 && !server->locked && any_active_share(server)) {
+        device->swallowed_shortcuts |= shortcut;
+        toggle_control(server);
         return true;
     }
     if (shortcut == EXIT_KEY && modifiers == WLR_MODIFIER_LOGO
@@ -6369,7 +6631,7 @@ int main(int argc, char *argv[]) {
     for (size_t i = 0; i < server.share_count; i++) {
         struct window_share *share = &server.shares[i];
         share->server = &server;
-        share->capture = window_capture_create(server.display, capture_ended, share);
+        share->capture = window_capture_create(server.display, capture_ended, &share_control_ops, share);
         if (!share->capture) {
             goto cleanup;
         }
@@ -6588,6 +6850,9 @@ cleanup:
     }
     for (size_t i = 0; i < server.share_count; i++) {
         window_capture_destroy(server.shares[i].capture);
+        if (server.shares[i].remote_keyboard_ready) {
+            wlr_keyboard_finish(&server.shares[i].remote_keyboard);
+        }
     }
     workspace_server_destroy(server.workspaces);
     if (listening) {

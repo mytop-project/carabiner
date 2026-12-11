@@ -166,7 +166,7 @@ private_server_headers = []
 private_client_headers = []
 private_code = []
 foreach name : ['mytop-global-shortcuts-v1', 'mytop-form-factor-v1',
-                'mytop-virtual-keyboard-v1']
+                'mytop-virtual-keyboard-v1', 'mytop-window-control-v1']
   private_server_headers += custom_target(
     name + '-server-header',
     input: name + '.xml',
