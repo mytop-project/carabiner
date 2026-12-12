@@ -29,7 +29,18 @@ jobs:
       containers: ${{ steps.revisions.outputs.containers }}
       lavender: ${{ steps.revisions.outputs.lavender }}
       windowcast: ${{ steps.revisions.outputs.windowcast }}
+      qt: ${{ steps.revisions.outputs.qt }}
+      workspace: ${{ steps.revisions.outputs.workspace }}
+      workspace_run: ${{ steps.revisions.outputs.workspace_run }}
+      workspace_artifact: ${{ steps.revisions.outputs.workspace_artifact }}
+      workspace_sha: ${{ steps.revisions.outputs.workspace_sha }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: lockstep
+          sparse-checkout: packaging/lavender-lockstep.env
       - name: Resolve Unstable source revisions
         id: revisions
         shell: bash
@@ -40,14 +51,20 @@ jobs:
               echo 'A4 test artifacts require a manual dispatch from develop.' >&2
               exit 1
             fi
-            cat >> "$GITHUB_OUTPUT" <<'PINS'
-          a4=true
-          fedora=[45]
-          containers=79de1bbcd05c600a40ee5ddded1f46fc63abf891
-          controls=79de1bbcd05c600a40ee5ddded1f46fc63abf891
-          lavender=c57df4f1d91ba25f110c4faf62e90cadc3da590a
-          windowcast=4ad23580fe87c0cef6f4ab2888113f46bd6564c3
-          PINS
+            set -a; . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"; set +a
+            {
+              echo "a4=true"
+              echo "fedora=[$LAVENDER_FEDORA]"
+              echo "qt=$LAVENDER_QT_SERIES"
+              echo "containers=$LAVENDER_CONTAINERS_REV"
+              echo "controls=$LAVENDER_CONTROLS_REV"
+              echo "lavender=$LAVENDER_SESSION_REV"
+              echo "windowcast=$LAVENDER_WINDOWCAST_REV"
+              echo "workspace=$LAVENDER_WORKSPACE_REV"
+              echo "workspace_run=$LAVENDER_WORKSPACE_RUN"
+              echo "workspace_artifact=$LAVENDER_WORKSPACE_ARTIFACT"
+              echo "workspace_sha=$LAVENDER_WORKSPACE_RPM_SHA256"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo 'fedora=[44,45]' >> "$GITHUB_OUTPUT"
@@ -118,7 +135,11 @@ jobs:
           path: controls
       - name: Install A4 build dependencies
         if: needs.sources.outputs.a4 == 'true'
+        env:
+          QT_SERIES: ${{ needs.sources.outputs.qt }}
         run: |
+          # Qt first, at the lockstep series, so nothing below can pull a newer one.
+          dnf -y install "qt6-qtbase-devel-$QT_SERIES.*" "qt6-qtdeclarative-devel-$QT_SERIES.*"
           dnf -y install cmake gcc-c++ 'pkgconfig(Qt6Core)' 'pkgconfig(Qt6Gui)' \
             'pkgconfig(Qt6Network)' 'pkgconfig(Qt6Qml)' 'pkgconfig(Qt6Quick)' \
             'pkgconfig(Qt6QuickControls2)' 'pkgconfig(Qt6Test)' \
@@ -130,6 +151,11 @@ jobs:
           CONTAINERS_REVISION: ${{ needs.sources.outputs.containers }}
           LAVENDER_REVISION: ${{ needs.sources.outputs.lavender }}
           WINDOWCAST_REVISION: ${{ needs.sources.outputs.windowcast }}
+          QT_SERIES: ${{ needs.sources.outputs.qt }}
+          WORKSPACE_REVISION: ${{ needs.sources.outputs.workspace }}
+          WORKSPACE_RUN: ${{ needs.sources.outputs.workspace_run }}
+          WORKSPACE_ARTIFACT: ${{ needs.sources.outputs.workspace_artifact }}
+          WORKSPACE_SHA: ${{ needs.sources.outputs.workspace_sha }}
         run: |
           set -eu
           test "$(git -C compositor rev-parse HEAD)" = "$GITHUB_SHA"
@@ -194,12 +220,17 @@ jobs:
             cp "$top"/RPMS/*/lavender-containers-0.1.0-*.rpm repository/
             printf 'lavender-containers %s\n' "$CONTROLS_REVISION" >> repository/source-revisions.txt
             # Workspace is built separately. Record the fixture RPM receipt.
-            cat >> repository/source-revisions.txt <<'WORKSPACE'
-          lavender-workspace 8e959ca1a6f7b05462c6985505b6198271b92fd0
-          lavender-workspace-run 47166277713
-          lavender-workspace-artifact 15758421051
-          lavender-workspace-rpm-sha256 cf124d6baad8e2da7e86926a6325a641056cae6155847a297a74c54ac7b5b32e
-          WORKSPACE
+            printf 'lavender-workspace %s\nlavender-workspace-run %s\nlavender-workspace-artifact %s\nlavender-workspace-rpm-sha256 %s\nqt-series %s\n' \
+              "$WORKSPACE_REVISION" "$WORKSPACE_RUN" "$WORKSPACE_ARTIFACT" "$WORKSPACE_SHA" "$QT_SERIES" >> repository/source-revisions.txt
+            # Lockstep guard: every RPM built here must need exactly the lockstep Qt series.
+            for rpm in repository/*.rpm; do
+              for tag in $(rpm -qp --requires "$rpm" | grep -oE 'Qt_6\.[0-9]+' | sort -u); do
+                if test "$tag" != "Qt_$QT_SERIES"; then
+                  printf 'Lockstep drift: %s needs %s, lockstep Qt is %s\n' "$rpm" "$tag" "$QT_SERIES" >&2
+                  exit 1
+                fi
+              done
+            done
             (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           fi
           createrepo_c repository
