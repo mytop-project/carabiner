@@ -43,8 +43,8 @@ jobs:
             cat >> "$GITHUB_OUTPUT" <<'PINS'
           a4=true
           fedora=[45]
-          containers=728121fbda289833bea8cbad8da8d37765dcf303
-          controls=728121fbda289833bea8cbad8da8d37765dcf303
+          containers=2c3db16793b94f048d780ec1fb5d4d5eed8f26a6
+          controls=2c3db16793b94f048d780ec1fb5d4d5eed8f26a6
           lavender=c57df4f1d91ba25f110c4faf62e90cadc3da590a
           windowcast=4ad23580fe87c0cef6f4ab2888113f46bd6564c3
           PINS
@@ -158,20 +158,27 @@ jobs:
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
             --define "with_lavender_session $lavender_session" \
             compositor/packaging/mytop-desktop.spec
+          # mytop-containers 2c3db16 renamed the daemon from mytop-container-agent to rainbow-virtd. Branches
+          # from before the rename still carry the old spec, so the name follows the revision being built.
+          agent=rainbow-virtd
+          if ! test -f "containers/packaging/$agent.spec"; then
+            agent=mytop-container-agent
+          fi
+          echo "agent=$agent" >> "$GITHUB_ENV"
           (cd containers && ./gradlew --no-daemon :container-agent:installDist)
-          dist=containers/container-agent/build/install/mytop-container-agent
+          dist="containers/container-agent/build/install/$agent"
           cp containers/LICENSE "$dist/LICENSE"
-          tar -czf "$top/SOURCES/mytop-container-agent.tar.gz" -C "$(dirname "$dist")" mytop-container-agent
+          tar -czf "$top/SOURCES/$agent.tar.gz" -C "$(dirname "$dist")" "$agent"
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
-            containers/packaging/mytop-container-agent.spec
+            "containers/packaging/$agent.spec"
           cp "$top"/RPMS/*/mytop-compositor-[0-9]*.rpm "$top"/RPMS/*/mytop-desktop-session-[0-9]*.rpm \
             "$top"/RPMS/*/mytop-session-common-[0-9]*.rpm \
-            "$top"/RPMS/*/mytop-container-tools-[0-9]*.rpm "$top"/RPMS/*/mytop-container-agent-[0-9]*.rpm repository/
-          if ! test -f "$top"/RPMS/noarch/mytop-container-agent-vm-[0-9]*.rpm; then
+            "$top"/RPMS/*/mytop-container-tools-[0-9]*.rpm "$top"/RPMS/*/"$agent"-[0-9]*.rpm repository/
+          if ! test -f "$top"/RPMS/noarch/"$agent"-vm-[0-9]*.rpm; then
             printf 'Container agent revision %s did not produce the optional VM support RPM\n' "$CONTAINERS_REVISION" >&2
             exit 1
           fi
-          cp "$top"/RPMS/noarch/mytop-container-agent-vm-[0-9]*.rpm repository/
+          cp "$top"/RPMS/noarch/"$agent"-vm-[0-9]*.rpm repository/
           if test "$lavender_session" = 1; then
             cp "$top"/RPMS/*/lavender-session-[0-9]*.rpm repository/
           fi
@@ -284,26 +291,26 @@ jobs:
             fi
           fi
           dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install mytop-desktop-session mytop-container-tools
-          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install mytop-container-agent-vm
+          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$agent-vm"
           /usr/bin/python3 -I -c 'import libvirt'
           test -x /usr/bin/virsh
           mytop-compositor --help
           test -x /usr/bin/mytop-session
           test -r /usr/share/wayland-sessions/mytop-native-lxqt.desktop
-          test -r /usr/lib/systemd/user/mytop-container-agent.service
+          test -r "/usr/lib/systemd/user/$agent.service"
           test -x /usr/bin/mytop-containers
           runtime=$(mktemp -d)
-          install -d -m 0700 "$runtime/mytop-container-agent" "$runtime/home"
+          install -d -m 0700 "$runtime/$agent" "$runtime/home"
           export HOME="$runtime/home"
-          socket="$runtime/mytop-container-agent/agent.sock"
-          XDG_RUNTIME_DIR="$runtime" mytop-container-agent --listen "$socket" &
+          socket="$runtime/$agent/agent.sock"
+          XDG_RUNTIME_DIR="$runtime" "$agent" --listen "$socket" &
           agent_pid=$!
           trap 'kill "$agent_pid" 2>/dev/null || true' EXIT
           for attempt in $(seq 1 50); do
             if test -S "$socket"; then break; fi
             sleep 0.1
           done
-          XDG_RUNTIME_DIR="$runtime" mytop-container-agent managed-container "$socket" | jq -e 'has("id") and .id == null'
+          XDG_RUNTIME_DIR="$runtime" "$agent" managed-container "$socket" | jq -e 'has("id") and .id == null'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ needs.sources.outputs.a4 == 'true' && 'lavender-management-a4-fedora-45-x86_64' || format('mytop-fedora-{0}-x86_64-unstable', matrix.fedora) }}
