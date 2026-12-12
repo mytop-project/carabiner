@@ -2778,7 +2778,7 @@ static void set_share_control(struct window_share *share, bool control) {
     for (size_t i = 0; share->indicator && i < sizeof(share->edges) / sizeof(share->edges[0]); i++) {
         wlr_scene_rect_set_color(share->edges[i], color);
     }
-    wlr_log(WLR_INFO, control
+    wlr_log(WLR_INFO, "%s", control
         ? "Remote control granted for the shared window; press Super+Shift+C to take it back"
         : "Remote control of the shared window ended");
 }
