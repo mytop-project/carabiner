@@ -138,6 +138,10 @@ jobs:
         env:
           QT_SERIES: ${{ needs.sources.outputs.qt }}
         run: |
+          # Same rule as the workspace build: Fedora's release repository only, so Qt and KDE
+          # Frameworks are the oldest the target supports (updates carries Qt 6.12; the target has 6.11).
+          mkdir -p /etc/dnf/repos.override.d
+          printf '[updates]\nenabled=0\n' > /etc/dnf/repos.override.d/lavender-release-only.repo
           # Qt first, at the lockstep series, so nothing below can pull a newer one.
           dnf -y install "qt6-qtbase-devel-$QT_SERIES.*" "qt6-qtdeclarative-devel-$QT_SERIES.*"
           dnf -y install cmake gcc-c++ 'pkgconfig(Qt6Core)' 'pkgconfig(Qt6Gui)' \
