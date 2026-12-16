@@ -68,11 +68,19 @@ jobs:
             exit 0
           fi
           echo 'fedora=[44,45]' >> "$GITHUB_OUTPUT"
-          if [[ $GITHUB_REF == refs/heads/review/* || $GITHUB_REF == refs/heads/develop ]]; then
-            source_ref=$GITHUB_REF
-          else
-            source_ref=refs/heads/unstable
+          if [[ $GITHUB_REF == refs/heads/develop || $GITHUB_REF == refs/heads/unstable ]]; then
+            . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"
+            for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
+              [[ $rev =~ ^[0-9a-f]{40}$ ]]
+            done
+            {
+              echo "containers=$LAVENDER_DESKTOP_CONTAINERS_REV"
+              echo "lavender=$LAVENDER_DESKTOP_SESSION_REV"
+              echo "windowcast=$LAVENDER_DESKTOP_WINDOWCAST_REV"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          source_ref=$GITHUB_REF
           for source in containers:mytop-containers lavender:lavender-session windowcast:windowcast; do
             name=${source%%:*}
             repository=${source#*:}
@@ -253,6 +261,32 @@ jobs:
             (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           fi
           createrepo_c repository
+      - name: Include the verified Fedora 45 Lavender Workspace RPMs
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          [[ $LAVENDER_DESKTOP_WORKSPACE_ARTIFACT =~ ^[0-9]+$ ]]
+          [[ $LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256 =~ ^[0-9a-f]{64}$ ]]
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/mytop-project/lavender-workspace/actions/artifacts/$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT/zip" \
+            -o "$tmp/workspace.zip"
+          printf '%s  %s\n' "$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" "$tmp/workspace.zip" | sha256sum -c
+          unzip -jq "$tmp/workspace.zip" '*.rpm' -d "$tmp"
+          for rpm in "$tmp"/*.rpm; do
+            test "$(rpm -qp --qf '%{VERSION}' "$rpm")" = "$LAVENDER_DESKTOP_PLASMA"
+          done
+          cp "$tmp"/lavender-*.rpm repository/
+          printf 'lavender-workspace-artifact %s\nlavender-workspace-archive-sha256 %s\n' \
+            "$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT" "$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" \
+            >> repository/source-revisions.txt
+          createrepo_c --update repository
       - name: Check install and session registration
         env:
           BUILD_A4: ${{ needs.sources.outputs.a4 }}
@@ -287,8 +321,11 @@ jobs:
               fi
             fi
             rpm -q $(cat stock-names) --provides | sed 's/ .*//' | sort -u > stock-provides
-            stub=$(mktemp -d)
-            mkdir -p "$stub/SPECS"
+            # The A4 fixture stays unchanged. The normal Fedora 45 channel
+            # must install the full real Workspace dependency set from its repo.
+            if test "$BUILD_A4" = true; then
+              stub=$(mktemp -d)
+              mkdir -p "$stub/SPECS"
             cat > "$stub/SPECS/stub.spec" <<'SPEC'
           Name: lavender-workspace
           Version: __STUB_VERSION__
@@ -310,7 +347,12 @@ jobs:
             sed -i "s/__STUB_VERSION__/$stub_version/" "$stub/SPECS/stub.spec"
             rpmbuild -bb --define "_topdir $stub" "$stub/SPECS/stub.spec"
             cp "$stub"/RPMS/noarch/lavender-workspace-*.rpm "$stub/"
-            dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$stub"/lavender-workspace-*.rpm "$target"
+              dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$stub"/lavender-workspace-*.rpm "$target"
+            else
+              dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$target"
+              rpm -q lavender-workspace lavender-shell lavender-libkworkspace lavender-libtaskmanager
+              test -x /usr/lib/lavender/bin/plasmashell
+            fi
             if test "$target" = onii-lavender-desktop; then
               rpm -q onii-lavender-desktop lavender-session mytop-session-common mytop-compositor
               rpm -q --requires lavender-session > lavender-session-requires
