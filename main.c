@@ -227,7 +227,10 @@ struct server {
     struct device *switcher_device;
     struct wlr_scene_buffer *switcher_surface;
     struct window *switcher_windows[SWITCHER_MAX_WINDOWS];
-    size_t switcher_count, switcher_selected;
+    size_t switcher_count, switcher_selected, switcher_touch_first, switcher_touch_rows;
+    struct wlr_box switcher_touch_box;
+    struct wlr_output *switcher_touch_output;
+    unsigned switcher_epoch;
     struct window *front_fullscreen;
     struct window *grabbed_window;
     double move_offset_x, move_offset_y;
@@ -352,6 +355,11 @@ struct device {
     struct wl_list link;
     uint32_t swallowed_shortcuts;
     bool touch_output_unavailable;
+    bool switcher_touch_active, switcher_touch_picking, switcher_touch_invalid;
+    int32_t switcher_touch_id;
+    uint32_t switcher_touch_time;
+    unsigned switcher_touch_epoch;
+    double switcher_touch_x, switcher_touch_y, switcher_touch_last_x, switcher_touch_last_y;
     struct wl_listener key, modifiers, destroy;
     struct wl_listener touch_down, touch_up, touch_motion, touch_cancel, touch_frame;
 };
@@ -752,6 +760,8 @@ static void clear_pointer_constraint(struct server *server) {
 }
 
 static void cancel_switcher(struct server *server) {
+    server->switcher_epoch++;
+    server->switcher_touch_output = NULL;
     server->switcher_device = NULL;
     server->switcher_count = 0;
     if (server->switcher_surface) {
@@ -4628,7 +4638,8 @@ static bool switcher_pass_pointer(struct wlr_scene_buffer *buffer, double *x, do
 }
 
 static bool show_switcher(struct server *server) {
-    struct wlr_output *output = launcher_output(server);
+    struct wlr_output *output = server->switcher_touch_output;
+    if (!output) output = launcher_output(server);
     if (!output || !output->enabled) return false;
     struct wlr_box box;
     wlr_output_layout_get_box(server->layout, output, &box);
@@ -4648,7 +4659,7 @@ static bool show_switcher(struct server *server) {
     }
     double scale = output->scale > 3 ? 3 : output->scale < 1 ? 1 : output->scale;
     struct wlr_buffer *pixels = switcher_render(entries, server->switcher_count,
-        server->switcher_selected, first, rows, width, height, scale);
+        server->switcher_selected, first, rows, width, height, scale, server->switcher_touch_output != NULL);
     if (!pixels) return false;
     if (!server->switcher_surface) {
         server->switcher_surface = wlr_scene_buffer_create(server->layers[WINDOW_SWITCHER], pixels);
@@ -4659,12 +4670,16 @@ static bool show_switcher(struct server *server) {
     wlr_buffer_drop(pixels);
     if (!server->switcher_surface) return false;
     wlr_scene_buffer_set_dest_size(server->switcher_surface, width, height);
+    server->switcher_touch_box = (struct wlr_box){
+        box.x + (box.width - width) / 2, box.y + (box.height - height) / 2, width, height};
+    server->switcher_touch_first = first;
+    server->switcher_touch_rows = rows;
     wlr_scene_node_set_position(&server->switcher_surface->node,
-        box.x + (box.width - width) / 2, box.y + (box.height - height) / 2);
+        server->switcher_touch_box.x, server->switcher_touch_box.y);
     return true;
 }
 
-static bool step_switcher(struct device *device, bool backward) {
+static bool step_switcher_on_output(struct device *device, bool backward, struct wlr_output *touch_output) {
     struct server *server = device->server;
     if (server->switcher_device != device) {
         cancel_switcher(server);
@@ -4683,6 +4698,7 @@ static bool step_switcher(struct device *device, bool backward) {
             return false; /* Preserve the single-window/panel fallback. */
         }
         server->switcher_device = device;
+        server->switcher_touch_output = touch_output;
         server->switcher_selected = anchor;
     }
     server->switcher_selected = switcher_step(server->switcher_count, server->switcher_selected, backward);
@@ -4691,6 +4707,10 @@ static bool step_switcher(struct device *device, bool backward) {
         return false;
     }
     return true;
+}
+
+static bool step_switcher(struct device *device, bool backward) {
+    return step_switcher_on_output(device, backward, NULL);
 }
 
 static void commit_switcher(struct server *server) {
@@ -5310,6 +5330,75 @@ static void focus_input_target(struct server *server, struct focus_target *targe
     }
 }
 
+/* Like KWin's touch-edge TabBox activation, this is compositor policy.
+ * Reserve the middle of the left edge only in tablet posture. A reserved
+ * contact never reaches a client, including on cancellation or a missed swipe. */
+static bool switcher_touch_allowed(struct server *server) {
+    return server->form_factor && form_factor_engaged(server->form_factor)
+        && !server->locked && !server->sleep_veil && !exclusive_layer(server);
+}
+
+static bool switcher_touch_begin(struct device *device, int32_t id, uint32_t time,
+        double x, double y) {
+    struct server *server = device->server;
+    if (device->switcher_touch_active) {
+        device->switcher_touch_invalid = true;
+        return true;
+    }
+    if (!switcher_touch_allowed(server)) return false;
+    const bool picking = server->switcher_touch_output != NULL;
+    if (picking && server->switcher_device != device) return true;
+    struct wlr_output *output = wlr_output_layout_output_at(server->layout, x, y);
+    struct wlr_box box;
+    if (!picking) {
+        if (server->switcher_device || !wl_list_empty(&server->touch_contacts) || !output) return false;
+        wlr_output_layout_get_box(server->layout, output, &box);
+        if (!switcher_edge_start(x - box.x, y - box.y, box.height)) return false;
+    }
+    device->switcher_touch_active = true;
+    device->switcher_touch_invalid = false;
+    device->switcher_touch_picking = picking;
+    device->switcher_touch_id = id;
+    device->switcher_touch_time = time;
+    device->switcher_touch_epoch = server->switcher_epoch;
+    device->switcher_touch_x = device->switcher_touch_last_x = x;
+    device->switcher_touch_y = device->switcher_touch_last_y = y;
+    return true;
+}
+
+static void switcher_touch_finish(struct device *device, uint32_t time) {
+    struct server *server = device->server;
+    device->switcher_touch_active = false;
+    if (device->switcher_touch_invalid || !switcher_touch_allowed(server)
+            || server->switcher_epoch != device->switcher_touch_epoch) return;
+    double x = device->switcher_touch_last_x, y = device->switcher_touch_last_y;
+    double dx = x - device->switcher_touch_x, dy = y - device->switcher_touch_y;
+    const uint32_t elapsed = time - device->switcher_touch_time;
+    if (!device->switcher_touch_picking) {
+        struct wlr_output *from = wlr_output_layout_output_at(server->layout,
+            device->switcher_touch_x, device->switcher_touch_y);
+        if (from && from == wlr_output_layout_output_at(server->layout, x, y)
+                && switcher_edge_finish(dx, dy, elapsed))
+            step_switcher_on_output(device, false, from);
+        return;
+    }
+    if (!server->switcher_touch_output || server->switcher_device != device) return;
+    if (fabs(dx) <= 24 && fabs(dy) >= 48) {
+        /* Swipe to advance the highlight, scrolling the list when needed. */
+        step_switcher_on_output(device, dy > 0, server->switcher_touch_output);
+        return;
+    }
+    if (fabs(dx) > 14 || fabs(dy) > 14 || elapsed > 550) return;
+    const struct wlr_box box = server->switcher_touch_box;
+    const size_t row = switcher_touch_row(x - box.x, y - box.y, box.width, server->switcher_touch_rows);
+    if (row < server->switcher_touch_rows) {
+        server->switcher_selected = server->switcher_touch_first + row;
+        commit_switcher(server);
+    } else {
+        cancel_switcher(server);
+    }
+}
+
 static void touch_down(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_down);
     const struct wlr_touch_down_event *event = data;
@@ -5323,6 +5412,7 @@ static void touch_down(struct wl_listener *listener, void *data) {
     if (!touch_layout_coordinates(device, event->x, event->y, &lx, &ly)) {
         return;
     }
+    if (switcher_touch_begin(device, event->touch_id, event->time_msec, lx, ly)) return;
     struct wlr_surface *surface = NULL;
     struct wlr_scene_node *node = NULL;
     double sx, sy;
@@ -5366,6 +5456,10 @@ static void touch_up(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_up);
     const struct wlr_touch_up_event *event = data;
     note_input_activity(device->server);
+    if (device->switcher_touch_active && device->switcher_touch_id == event->touch_id) {
+        switcher_touch_finish(device, event->time_msec);
+        return;
+    }
     struct touch_contact *contact = find_touch(device, event->touch_id);
     if (contact) {
         int x, y;
@@ -5384,6 +5478,12 @@ static void touch_motion(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_motion);
     const struct wlr_touch_motion_event *event = data;
     note_input_activity(device->server);
+    if (device->switcher_touch_active && device->switcher_touch_id == event->touch_id) {
+        if (!touch_layout_coordinates(device, event->x, event->y,
+                &device->switcher_touch_last_x, &device->switcher_touch_last_y))
+            device->switcher_touch_invalid = true;
+        return;
+    }
     struct touch_contact *contact = find_touch(device, event->touch_id);
     if (!contact) {
         return;
@@ -5424,6 +5524,11 @@ static void cancel_device_touches(struct device *device) {
 static void touch_cancel(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_cancel);
     const struct wlr_touch_cancel_event *event = data;
+    if (device->switcher_touch_active && device->switcher_touch_id == event->touch_id) {
+        device->switcher_touch_active = false;
+        if (device->server->switcher_device == device) cancel_switcher(device->server);
+        return;
+    }
     struct touch_contact *contact = find_touch(device, event->touch_id);
     if (contact) {
         cancel_touch(contact);
@@ -6604,6 +6709,10 @@ static bool facade_tablet_mode(void *data) {
 
 static void form_factor_state_changed(void *data) {
     struct server *server = data;
+    if (!facade_tablet_mode(server)) {
+        if (server->switcher_touch_output) cancel_switcher(server);
+        else server->switcher_epoch++;
+    }
     kwin_facade_tablet_mode_changed(server->kwin_facade);
 }
 
