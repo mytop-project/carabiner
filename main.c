@@ -95,6 +95,8 @@
 #include "sleep_logind.h"
 #include "sleep_veil.h"
 #include "workspace_server.h"
+#include "window_switcher.h"
+#include <wlr/types/wlr_buffer.h>
 
 struct window;
 struct layer;
@@ -105,7 +107,7 @@ struct focus_target {
 };
 
 enum scene_layer {
-    BACKGROUND, BOTTOM, WINDOWS, TOP, FULLSCREEN, OVERLAY, DRAG_ICON, CAPTURE_INDICATOR, LOCK, SCENE_LAYER_COUNT,
+    BACKGROUND, BOTTOM, WINDOWS, TOP, FULLSCREEN, OVERLAY, WINDOW_SWITCHER, DRAG_ICON, CAPTURE_INDICATOR, LOCK, SCENE_LAYER_COUNT,
 };
 
 enum shortcut_key {
@@ -222,6 +224,10 @@ struct server {
     struct wl_list touch_contacts;
     uint32_t next_touch_id;
     struct wl_list mapped_windows;
+    struct device *switcher_device;
+    struct wlr_scene_buffer *switcher_surface;
+    struct window *switcher_windows[SWITCHER_MAX_WINDOWS];
+    size_t switcher_count, switcher_selected;
     struct window *front_fullscreen;
     struct window *grabbed_window;
     double move_offset_x, move_offset_y;
@@ -745,7 +751,17 @@ static void clear_pointer_constraint(struct server *server) {
     wlr_pointer_constraint_v1_send_deactivated(constraint);
 }
 
+static void cancel_switcher(struct server *server) {
+    server->switcher_device = NULL;
+    server->switcher_count = 0;
+    if (server->switcher_surface) {
+        wlr_scene_node_destroy(&server->switcher_surface->node);
+        server->switcher_surface = NULL;
+    }
+}
+
 static void cancel_layout_gestures(struct server *server) {
+    cancel_switcher(server);
     clear_pointer_constraint(server);
     cancel_touches(server);
     finish_window_grab(server);
@@ -1315,6 +1331,7 @@ static struct layer *exclusive_layer(struct server *server) {
 }
 
 static void focus_layer(struct server *server, struct layer *layer) {
+    cancel_switcher(server);
     server->focused_layer = layer;
     keyboard_enter(server, layer->handle->surface);
 }
@@ -1350,6 +1367,7 @@ static void set_window_activated(struct window *window, bool activated) {
 }
 
 static void focus_window(struct server *server, struct window *window) {
+    cancel_switcher(server);
     struct window *previous = next_workspace_window(server, &server->mapped_windows);
     if (previous && previous != window) {
         set_window_activated(previous, false);
@@ -1456,6 +1474,7 @@ static void finish_window_grab(struct server *server) {
 
 static void minimize_window(struct window *window) {
     struct server *server = window->server;
+    cancel_switcher(server);
     if (server->locked || !window_visible(window) || !window->surface->mapped) {
         return;
     }
@@ -1525,6 +1544,7 @@ static bool panel_owns_on_demand_focus(const struct server *server) {
 }
 
 static void select_workspace(struct server *server, unsigned workspace, bool move_window) {
+    cancel_switcher(server);
     if (server->locked || (server->focused_layer && (move_window || !panel_owns_on_demand_focus(server))) ||
             workspace >= WORKSPACE_COUNT
             || workspace == server->workspace) {
@@ -1671,6 +1691,7 @@ static void stop_volume_repeat(struct server *server) {
 }
 
 static void set_locked(struct server *server, bool locked) {
+    cancel_switcher(server);
     if (locked && !server->locked) server->locker_recovery_attempted = false;
     if (locked) {
         server->super_tap_device = NULL;
@@ -3600,6 +3621,7 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
 
 static void unmap_window(struct window *window) {
     struct server *server = window->server;
+    cancel_switcher(server);
     struct window_share *share = share_for_window(server, window);
     if (share) {
         stop_capture(share);
@@ -4585,6 +4607,89 @@ static void update_seat_devices(struct server *server) {
     }
 }
 
+/* The overlay has no client surface, never takes the seat, and cannot receive pointer input. */
+static bool switcher_pass_pointer(struct wlr_scene_buffer *buffer, double *x, double *y) {
+    (void)buffer;
+    (void)x;
+    (void)y;
+    return false;
+}
+
+static bool show_switcher(struct server *server) {
+    struct wlr_output *output = launcher_output(server);
+    if (!output || !output->enabled) return false;
+    struct wlr_box box;
+    wlr_output_layout_get_box(server->layout, output, &box);
+    if (box.width < 212 || box.height < 133) return false;
+    const int width = box.width > 592 ? 560 : box.width - 32;
+    size_t rows = (box.height - 97) / 36;
+    if (rows > SWITCHER_MAX_ROWS) rows = SWITCHER_MAX_ROWS;
+    if (rows > server->switcher_count) rows = server->switcher_count;
+    const size_t first = switcher_first_row(server->switcher_count, server->switcher_selected, rows);
+    const int height = 61 + 36 * (int)rows;
+    struct switcher_entry entries[SWITCHER_MAX_WINDOWS];
+    for (size_t i = first; i < first + rows; i++) {
+        struct window *w = server->switcher_windows[i];
+        struct window_identity identity = w->ops->get_identity(w);
+        entries[i] = (struct switcher_entry){
+            .title = identity.title, .app_id = identity.app_id, .minimized = w->minimized};
+    }
+    double scale = output->scale > 3 ? 3 : output->scale < 1 ? 1 : output->scale;
+    struct wlr_buffer *pixels = switcher_render(entries, server->switcher_count,
+        server->switcher_selected, first, rows, width, height, scale);
+    if (!pixels) return false;
+    if (!server->switcher_surface) {
+        server->switcher_surface = wlr_scene_buffer_create(server->layers[WINDOW_SWITCHER], pixels);
+        if (server->switcher_surface) server->switcher_surface->point_accepts_input = switcher_pass_pointer;
+    } else {
+        wlr_scene_buffer_set_buffer(server->switcher_surface, pixels);
+    }
+    wlr_buffer_drop(pixels);
+    if (!server->switcher_surface) return false;
+    wlr_scene_buffer_set_dest_size(server->switcher_surface, width, height);
+    wlr_scene_node_set_position(&server->switcher_surface->node,
+        box.x + (box.width - width) / 2, box.y + (box.height - height) / 2);
+    return true;
+}
+
+static bool step_switcher(struct device *device, bool backward) {
+    struct server *server = device->server;
+    if (server->switcher_device != device) {
+        cancel_switcher(server);
+        struct window *focused = keyboard_focused_window(server);
+        size_t anchor = SWITCHER_MAX_WINDOWS;
+        struct window *window;
+        wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+            if (window->workspace != server->workspace || !window->surface || !window->surface->mapped
+                    || plasma_shell_is_applet_popup(server->plasma_shell, window->surface)) continue;
+            if (window == focused) anchor = server->switcher_count;
+            server->switcher_windows[server->switcher_count++] = window;
+            if (server->switcher_count == SWITCHER_MAX_WINDOWS) break;
+        }
+        if (server->switcher_count < 2) {
+            cancel_switcher(server);
+            return false; /* Preserve the single-window/panel fallback. */
+        }
+        server->switcher_device = device;
+        server->switcher_selected = anchor;
+    }
+    server->switcher_selected = switcher_step(server->switcher_count, server->switcher_selected, backward);
+    if (!show_switcher(server)) {
+        cancel_switcher(server);
+        return false;
+    }
+    return true;
+}
+
+static void commit_switcher(struct server *server) {
+    struct window *window = server->switcher_windows[server->switcher_selected];
+    cancel_switcher(server);
+    if (server->locked || server->sleep_veil || exclusive_layer(server)
+            || !window->surface || !window->surface->mapped || window->workspace != server->workspace) return;
+    restore_window(window);
+    focus_window(server, window);
+}
+
 static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboard,
         const struct wlr_keyboard_key_event *event) {
     const uint32_t shortcut = shortcut_for_key(event->keycode);
@@ -4670,6 +4775,11 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const bool switch_key = shortcut == SWITCH_KEY
         && (switch_modifier == WLR_MODIFIER_LOGO || switch_modifier == WLR_MODIFIER_ALT);
     const bool switch_backward = switch_key && (modifiers & WLR_MODIFIER_SHIFT);
+    if (switch_key && switch_modifier == WLR_MODIFIER_ALT && !server->locked && !server->sleep_veil
+            && !server->grabbed_window && can_navigate && step_switcher(device, switch_backward)) {
+        device->swallowed_shortcuts |= shortcut;
+        return true;
+    }
     const bool switch_window = switch_key && !switch_backward;
     if (switch_backward && !server->locked && can_navigate) {
         device->swallowed_shortcuts |= shortcut;
@@ -4881,6 +4991,18 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     }
     // Shortcuts can change focus, so the new client needs this keyboard's state.
     wlr_seat_set_keyboard(device->server->seat, keyboard);
+    struct server *server = device->server;
+    if (server->switcher_device && (server->switcher_device != device
+            || (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_TAB
+            && event->keycode != KEY_LEFTSHIFT && event->keycode != KEY_RIGHTSHIFT
+            && event->keycode != KEY_LEFTALT && event->keycode != KEY_RIGHTALT))) {
+        const bool cancel_key = event->keycode == KEY_ESC && event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
+        cancel_switcher(server);
+        if (cancel_key) {
+            device->swallowed_shortcuts |= LOCK_KEY;
+            return;
+        }
+    }
     const bool launch = super_launcher_released(device, event);
     if (keyboard_shortcut(device, keyboard, event) || global_shortcut_key(device, keyboard, event)) {
         return;
@@ -4895,6 +5017,10 @@ static void keyboard_modifiers(struct wl_listener *listener, void *data) {
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     wlr_seat_keyboard_notify_modifiers(device->server->seat, &keyboard->modifiers);
+    if (device->server->switcher_device == device
+            && !(wlr_keyboard_get_modifiers(keyboard) & WLR_MODIFIER_ALT)) {
+        commit_switcher(device->server);
+    }
 }
 
 static void attach_touch_device(struct device *device);
@@ -4904,6 +5030,7 @@ static void device_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct device *device = wl_container_of(listener, device, destroy);
     if (device->server->super_tap_device == device) device->server->super_tap_device = NULL;
+    if (device->server->switcher_device == device) cancel_switcher(device->server);
     if (device->server->volume_repeat_device == device) stop_volume_repeat(device->server);
     if (device->handle->type == WLR_INPUT_DEVICE_KEYBOARD) {
         wl_list_remove(&device->key.link);
@@ -5541,7 +5668,10 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
     note_input_activity(server);
     struct wlr_pointer_button_event *event = data;
-    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) server->super_tap_device = NULL;
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        server->super_tap_device = NULL;
+        cancel_switcher(server);
+    }
 #if WLR_HAS_XWAYLAND
     struct window *press_window = NULL;
 #endif

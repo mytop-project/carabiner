@@ -67,6 +67,14 @@ On a direct session, `--touch-output NAME` ties touch devices without an
 output association to a named display such as `eDP-1`. Their input waits
 until that display is connected and enabled.
 
+### Switching windows
+
+Hold Alt and press Tab or Shift+Tab to walk recent windows on the current
+workspace. Carabiner draws a title list on the focused display; release Alt
+to select or press Escape to cancel. Minimized windows can be restored by
+selecting them. The overlay does not request thumbnails or expose a new
+desktop-control protocol. The existing Super+Tab shortcut is unchanged.
+
 ### Fedora 45 Lavender desktop package
 
 The Onii Rainbow Unstable RPM feed is disabled by default and unsigned. Add the

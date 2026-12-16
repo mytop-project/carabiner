@@ -6,6 +6,7 @@ wlroots = dependency('wlroots-0.19', version: ['>=0.19.0', '<0.20.0'])
 xkbcommon = dependency('xkbcommon')
 libdrm = dependency('libdrm')
 pixman = dependency('pixman-1')
+pangocairo = dependency('pangocairo')
 wayland_client = dependency('wayland-client')
 systemd = dependency('libsystemd', required: false)
 libinput = dependency('libinput', required: false)
@@ -224,7 +225,7 @@ plasma_shell_code = custom_target(
 
 executable(
   'mytop-compositor',
-  ['main.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+  ['main.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'virtual_keyboard.c',
@@ -232,7 +233,7 @@ executable(
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
    + kde_output_server_headers + kde_output_code + private_server_headers + private_code,
-  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, systemd, libinput],
+  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : [])
     + (libinput.found() ? ['-DMYTOP_HAVE_LIBINPUT'] : []),
   install: true,
@@ -240,6 +241,14 @@ executable(
 
 # Protocol tests on wlroots' headless backend. Run with `meson test`.
 test_c_args = ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L']
+window_switcher_test = executable(
+  'test-window-switcher',
+  ['tests/test_window_switcher.c', 'window_switcher.c'],
+  dependencies: [wayland_server, wlroots, libdrm, pangocairo],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('window-switcher-model-and-rendering', window_switcher_test, timeout: 30)
 plasma_shell_test = executable(
   'test-plasma-shell',
   ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_code],

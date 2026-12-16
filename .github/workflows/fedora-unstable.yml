@@ -84,7 +84,8 @@ jobs:
             exit 0
           fi
           echo 'fedora=[44,45]' >> "$GITHUB_OUTPUT"
-          if [[ $GITHUB_REF == refs/heads/develop || $GITHUB_REF == refs/heads/unstable ]]; then
+          if [[ $GITHUB_REF == refs/heads/develop || $GITHUB_REF == refs/heads/unstable ||
+                $GITHUB_REF == refs/heads/review/lavender-window-switcher ]]; then
             . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"
             for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
               [[ $rev =~ ^[0-9a-f]{40}$ ]]
@@ -122,7 +123,7 @@ jobs:
         run: |
           dnf -y install git gcc make meson ninja-build rpm-build createrepo_c curl tar gzip \
             'java-devel >= 21' systemd-rpm-macros unzip \
-            'pkgconfig(libdrm)' 'pkgconfig(libsystemd)' 'pkgconfig(pixman-1)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
+            'pkgconfig(libdrm)' 'pkgconfig(libsystemd)' 'pkgconfig(pixman-1)' 'pkgconfig(pangocairo)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
             'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xcb-icccm)' 'pkgconfig(xcb-ewmh)' 'pkgconfig(xkbcommon)'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
