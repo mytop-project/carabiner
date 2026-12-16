@@ -113,16 +113,17 @@ Summary:        Onii Rainbow Lavender desktop with environment tools
 BuildArch:      noarch
 Requires:       lavender-session = %{version}-%{release}
 Requires:       rainbow-environment-tools = %{version}-%{release}
-Requires:       rainbow-virtd >= 0.2
-Requires:       rainbow-virtd-vm >= 0.2
+Requires:       lavender-containers = 0.1.1-%{release}
+Requires:       rainbow-virtd = 0.2-%{release}
+Requires:       rainbow-virtd-vm = 0.2-%{release}
 
 %description -n onii-lavender-desktop
 Install this package to select the compatible Lavender session, workspace
-and Carabiner compositor in a single transaction, together with the existing
+and Carabiner compositor in a single transaction, together with the native
 Environment Manager and Rainbow user-session daemon with local libvirt support.
 Stock KDE Plasma remains separate. Installing the packages does not create
-workloads or enable privileged services. An unreleased Settings-integrated
-manager is not included.
+workloads or enable privileged services. The legacy controls remain available
+as a separate launcher action.
 %endif
 %endif
 
@@ -183,11 +184,12 @@ cp %{SOURCE2} wlroots/protocol/
 %make_install -C session PREFIX=%{_prefix}
 %make_install -C container-desktop/desktop PREFIX=%{_prefix}
 # The historical A4 fixture predates the manager icon.
-: > environment-icon.files
+# Keep the file list nonempty on Fedora even when the icon is absent.
+printf '%s\n' '%{_datadir}/applications/mytop-containers.desktop' > environment-desktop.files
 if test -f container-desktop/desktop/rainbow-environment-manager.svg; then
     icon=%{_datadir}/icons/hicolor/scalable/apps/rainbow-environment-manager.svg
     test -s "%{buildroot}$icon"
-    printf '%s\n' "$icon" > environment-icon.files
+    printf '%s\n' "$icon" >> environment-desktop.files
 fi
 # Preserve the desktop-entry ID for existing launchers, but update its visible label.
 sed -i 's/^Name=.*/Name=Rainbow Environment Manager/' \
@@ -297,10 +299,9 @@ fi
 %endif
 %endif
 
-%files -n rainbow-environment-tools -f environment-icon.files
+%files -n rainbow-environment-tools -f environment-desktop.files
 %license container-desktop/LICENSE
 %{_bindir}/mytop-containers
-%{_datadir}/applications/mytop-containers.desktop
 
 %if 0%{?with_obs_capture_draft}
 %files -n mytop-obs-capture-draft

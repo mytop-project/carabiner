@@ -84,9 +84,11 @@ jobs:
             exit 0
           fi
           echo 'fedora=[44,45]' >> "$GITHUB_OUTPUT"
+          . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"
+          [[ $LAVENDER_DESKTOP_MANAGER_REV =~ ^[0-9a-f]{40}$ ]]
+          echo "controls=$LAVENDER_DESKTOP_MANAGER_REV" >> "$GITHUB_OUTPUT"
           if [[ $GITHUB_REF == refs/heads/develop || $GITHUB_REF == refs/heads/unstable ||
                 $GITHUB_REF == refs/heads/review/lavender-window-switcher ]]; then
-            . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"
             for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
               [[ $rev =~ ^[0-9a-f]{40}$ ]]
             done
@@ -150,14 +152,39 @@ jobs:
           path: windowcast
           sparse-checkout: |
             packaging/linux
-      - name: Check out pinned A4 controls
-        if: needs.sources.outputs.a4 == 'true'
+      - name: Check out pinned desktop manager or historical A4 controls
+        if: matrix.fedora == 45
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: mytop-project/mytop-containers
           ref: ${{ needs.sources.outputs.controls }}
           persist-credentials: false
           path: controls
+      - name: Build the native manager for the Fedora 45 desktop
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          test "$(git -C controls rev-parse HEAD)" = "$LAVENDER_DESKTOP_MANAGER_REV"
+          spec=controls/packaging/lavender-containers/lavender-containers.spec
+          mapfile -t deps < <(sed -n 's/^BuildRequires:[[:space:]]*//p' "$spec")
+          dnf -y install "${deps[@]}" "qt6-qtbase-devel-$LAVENDER_DESKTOP_QT_SERIES.*" "qt6-qtdeclarative-devel-$LAVENDER_DESKTOP_QT_SERIES.*"
+          top="$RUNNER_TEMP/manager-rpmbuild"
+          mkdir -p "$top/SOURCES" repository
+          git -C controls archive --prefix=lavender-containers-0.1.1/ \
+            -o "$top/SOURCES/lavender-containers-0.1.1.tar.gz" HEAD LICENSE lavender-containers
+          # Use the composite release and require the matching owner of the icon and legacy action.
+          sed -e 's/^Release:.*/Release: %{build_release}.unstable%{?dist}/' \
+              -e 's/^Requires: *rainbow-environment-tools$/Requires: rainbow-environment-tools = 0.1-%{release}/' \
+              "$spec" > "$top/manager.spec"
+          release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          rpmbuild -bb --define "_topdir $top" --define "build_release $release" "$top/manager.spec"
+          manager="$top/RPMS/x86_64/lavender-containers-0.1.1-$release.unstable.fc45.x86_64.rpm"
+          rpm -qpR "$manager" > manager-requires
+          grep -Fx "rainbow-environment-tools = 0.1-$release.unstable.fc45" manager-requires
+          grep -F "(Qt_$LAVENDER_DESKTOP_QT_SERIES)" manager-requires
+          cp "$manager" repository/
       - name: Install A4 build dependencies
         if: needs.sources.outputs.a4 == 'true'
         env:
@@ -303,6 +330,8 @@ jobs:
           printf 'lavender-workspace-artifact %s\nlavender-workspace-archive-sha256 %s\n' \
             "$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT" "$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" \
             >> repository/source-revisions.txt
+          printf 'lavender-containers %s\n' "$LAVENDER_DESKTOP_MANAGER_REV" >> repository/source-revisions.txt
+          (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
       - name: Stage pinned Fedora 45 release for in-place RPM upgrade
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true' && github.event_name == 'workflow_dispatch' && inputs.verify_pre_rename_upgrade
@@ -393,6 +422,11 @@ jobs:
             fi
             if test "$target" = onii-lavender-desktop; then
               rpm -q onii-lavender-desktop lavender-session rainbow-session-common onii-carabiner rainbow-environment-tools rainbow-virtd rainbow-virtd-vm
+              release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.unstable.fc45"
+              rpm -q "lavender-containers-0.1.1-$release" "rainbow-environment-tools-0.1-$release" \
+                "rainbow-virtd-0.2-$release" "rainbow-virtd-vm-0.2-$release"
+              rpm -q --requires "$target" | grep -Fx "lavender-containers = 0.1.1-$release"
+              rpm -V lavender-containers
               grep -Fx 'Name=Rainbow Environment Manager' /usr/share/applications/mytop-containers.desktop
               test -x /usr/bin/mytop-containers
               test -r /usr/lib/systemd/user/rainbow-virtd.service
@@ -413,10 +447,21 @@ jobs:
             # Lavender must leave every stock Plasma package untouched and share nothing with it.
             rpm -Va $(cat stock-names) > verify-after || true
             diff verify-before verify-after
-            rpm -ql lavender-session onii-carabiner rainbow-session-common | sort -u > mytop-files
+            packages="lavender-session onii-carabiner rainbow-session-common"
+            if test "$BUILD_A4" != true; then packages="$packages lavender-containers rainbow-environment-tools"; fi
+            rpm -ql $packages | sort -u > mytop-files
             if comm -12 stock-files mytop-files | while read -r f; do test -d "$f" || echo "$f"; done | grep .; then echo 'Lavender session files overlap stock Plasma.' >&2; exit 1; fi
             rpm -q --provides lavender-session onii-carabiner rainbow-session-common | sed 's/ .*//' | sort -u > mytop-provides
             if comm -12 stock-provides mytop-provides | grep .; then echo 'Lavender session provides stock capabilities.' >&2; exit 1; fi
+            if test "$BUILD_A4" != true; then
+              # RPM emits application() for desktop entries. Compare every named
+              # provide, including application(<desktop-id>), against stock.
+              rpm -q --provides lavender-containers rainbow-environment-tools | sed 's/ .*//' | sort -u > manager-provides
+              if comm -12 stock-provides manager-provides | grep -Fvx 'application()'; then
+                echo 'Environment Manager provides a stock capability.' >&2
+                exit 1
+              fi
+            fi
             # The split must hold: the shared packages carry no Lavender file, and the
             # Lavender package carries no OniiDroid-owned session file.
             if rpm -ql rainbow-session-common mytop-desktop-session rainbow-environment-tools | grep -i lavender; then
@@ -461,6 +506,11 @@ jobs:
             test -s "$icon"
             test "$(rpm -qf --qf '%{NAME}' "$icon")" = rainbow-environment-tools
           fi
+          if test "$(rpm -E '%fedora')" = 44; then
+            test ! -e /usr/lib/lavender/share/applications/mytop-containers.desktop
+            test ! -e /usr/bin/rainbow-environment-manager
+            grep -Fx 'Exec="/usr/bin/mytop-containers"' /usr/share/applications/mytop-containers.desktop
+          fi
           runtime=$(mktemp -d)
           install -d -m 0700 "$runtime/$agent" "$runtime/home"
           export HOME="$runtime/home"
@@ -473,6 +523,16 @@ jobs:
             sleep 0.1
           done
           XDG_RUNTIME_DIR="$runtime" "$agent" managed-container "$socket" | jq -e 'has("id") and .id == null'
+      - name: Launch the installed Fedora 45 manager against a fixture
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        run: bash compositor/packaging/check-native-manager.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        with:
+          name: manager-install-proof
+          path: proof/
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ needs.sources.outputs.a4 == 'true' && 'lavender-management-a4-fedora-45-x86_64' || format('mytop-fedora-{0}-x86_64-unstable', matrix.fedora) }}
