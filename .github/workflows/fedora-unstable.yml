@@ -22,7 +22,7 @@ jobs:
   sources:
     env:
       A4_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.lavender_management_a4 }}
-    if: github.ref == 'refs/heads/qualify/lavender-distrobox-scope'
+    if: github.ref == 'refs/heads/qualify/lavender-distrobox-central'
     runs-on: ubuntu-24.04
     outputs:
       a4: ${{ steps.revisions.outputs.a4 }}
@@ -68,7 +68,7 @@ jobs:
           echo "windowcast=$LAVENDER_DESKTOP_WINDOWCAST_REV" >> "$GITHUB_OUTPUT"
   rpm:
     needs: sources
-    if: github.ref == 'refs/heads/qualify/lavender-distrobox-scope'
+    if: github.ref == 'refs/heads/qualify/lavender-distrobox-central'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -189,6 +189,11 @@ jobs:
             agent=mytop-container-agent
           fi
           echo "agent=$agent" >> "$GITHUB_ENV"
+          # Use the same Maven Central repository via its alternate official
+          # hostname; the plugins portal redirected this Kotlin POM to a 429.
+          # Only the disposable build checkout changes. Keep versions, TLS,
+          # plugin portal fallback and dependency verification intact.
+          sed -i '/^[[:space:]]*repositories {[[:space:]]*$/a\            maven { url = uri("https://repo1.maven.org/maven2/") }' containers/settings.gradle.kts
           (cd containers && ./gradlew --no-daemon :container-agent:installDist)
           dist="containers/container-agent/build/install/$agent"
           cp containers/LICENSE "$dist/LICENSE"
