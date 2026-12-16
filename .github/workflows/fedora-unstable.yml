@@ -24,7 +24,7 @@ jobs:
   sources:
     env:
       A4_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.lavender_management_a4 }}
-    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/') || (github.ref == 'refs/heads/qualify/lavender-save-diagnostics' && github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     outputs:
       a4: ${{ steps.revisions.outputs.a4 }}
@@ -85,7 +85,8 @@ jobs:
           fi
           echo 'fedora=[44,45]' >> "$GITHUB_OUTPUT"
           if [[ $GITHUB_REF == refs/heads/develop || $GITHUB_REF == refs/heads/unstable ||
-                $GITHUB_REF == refs/heads/review/lavender-window-switcher ]]; then
+                $GITHUB_REF == refs/heads/review/lavender-window-switcher ||
+                $GITHUB_REF == refs/heads/qualify/lavender-save-diagnostics ]]; then
             . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"
             for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
               [[ $rev =~ ^[0-9a-f]{40}$ ]]
@@ -111,7 +112,7 @@ jobs:
           done
   rpm:
     needs: sources
-    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/') || (github.ref == 'refs/heads/qualify/lavender-save-diagnostics' && github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -474,6 +475,11 @@ jobs:
             sleep 0.1
           done
           XDG_RUNTIME_DIR="$runtime" "$agent" managed-container "$socket" | jq -e 'has("id") and .id == null'
+      - name: Test local Save Diagnostics from the installed package
+        if: github.ref == 'refs/heads/qualify/lavender-save-diagnostics'
+        run: |
+          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install lavender-session-observer
+          python3 compositor/tests/test_lavender_save_diagnostics.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ needs.sources.outputs.a4 == 'true' && 'lavender-management-a4-fedora-45-x86_64' || format('mytop-fedora-{0}-x86_64-unstable', matrix.fedora) }}
