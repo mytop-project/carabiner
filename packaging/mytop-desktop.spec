@@ -189,7 +189,7 @@ printf '%s\n' '%{_datadir}/applications/mytop-containers.desktop' > environment-
 if test -f container-desktop/desktop/rainbow-environment-manager.svg; then
     icon=%{_datadir}/icons/hicolor/scalable/apps/rainbow-environment-manager.svg
     test -s "%{buildroot}$icon"
-    printf '%s\n' "$icon" > environment-icon.files
+    printf '%s\n' "$icon" >> environment-desktop.files
 fi
 # Preserve the desktop-entry ID for existing launchers, but update its visible label.
 sed -i 's/^Name=.*/Name=Rainbow Environment Manager/' \
