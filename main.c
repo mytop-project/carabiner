@@ -355,7 +355,7 @@ struct device {
     struct wl_list link;
     uint32_t swallowed_shortcuts;
     bool touch_output_unavailable;
-    bool switcher_touch_active, switcher_touch_picking, switcher_touch_invalid;
+    bool switcher_touch_active, switcher_touch_picking, switcher_touch_invalid, switcher_touch_moved;
     int32_t switcher_touch_id;
     uint32_t switcher_touch_time;
     unsigned switcher_touch_epoch;
@@ -5341,10 +5341,16 @@ static bool switcher_touch_allowed(struct server *server) {
 static bool switcher_touch_begin(struct device *device, int32_t id, uint32_t time,
         double x, double y) {
     struct server *server = device->server;
-    if (device->switcher_touch_active) {
-        device->switcher_touch_invalid = true;
-        return true;
+    struct device *other;
+    bool contested = false;
+    wl_list_for_each(other, &server->devices, link) {
+        if (!other->switcher_touch_active) continue;
+        /* Do not consume a duplicate down for the active contact as multitouch. */
+        if (other != device || other->switcher_touch_id != id)
+            other->switcher_touch_invalid = true;
+        contested = true;
     }
+    if (contested) return true;
     if (!switcher_touch_allowed(server)) return false;
     const bool picking = server->switcher_touch_output != NULL;
     if (picking && server->switcher_device != device) return true;
@@ -5357,6 +5363,7 @@ static bool switcher_touch_begin(struct device *device, int32_t id, uint32_t tim
     }
     device->switcher_touch_active = true;
     device->switcher_touch_invalid = false;
+    device->switcher_touch_moved = false;
     device->switcher_touch_picking = picking;
     device->switcher_touch_id = id;
     device->switcher_touch_time = time;
@@ -5388,9 +5395,12 @@ static void switcher_touch_finish(struct device *device, uint32_t time) {
         step_switcher_on_output(device, dy > 0, server->switcher_touch_output);
         return;
     }
-    if (fabs(dx) > 14 || fabs(dy) > 14 || elapsed > 550) return;
+    if (device->switcher_touch_moved || elapsed > 550) return;
     const struct wlr_box box = server->switcher_touch_box;
     const size_t row = switcher_touch_row(x - box.x, y - box.y, box.width, server->switcher_touch_rows);
+    const size_t down_row = switcher_touch_row(device->switcher_touch_x - box.x,
+        device->switcher_touch_y - box.y, box.width, server->switcher_touch_rows);
+    if (row != down_row) return;
     if (row < server->switcher_touch_rows) {
         server->switcher_selected = server->switcher_touch_first + row;
         commit_switcher(server);
@@ -5482,6 +5492,9 @@ static void touch_motion(struct wl_listener *listener, void *data) {
         if (!touch_layout_coordinates(device, event->x, event->y,
                 &device->switcher_touch_last_x, &device->switcher_touch_last_y))
             device->switcher_touch_invalid = true;
+        if (fabs(device->switcher_touch_last_x - device->switcher_touch_x) > 14
+                || fabs(device->switcher_touch_last_y - device->switcher_touch_y) > 14)
+            device->switcher_touch_moved = true;
         return;
     }
     struct touch_contact *contact = find_touch(device, event->touch_id);
