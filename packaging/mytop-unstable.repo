@@ -1,5 +1,5 @@
 [mytop-unstable]
-name=Mytop Unstable for Fedora
+name=Onii Rainbow Unstable for Fedora
 baseurl=https://mytop-project.github.io/carabiner/unstable/$releasever/$basearch/
 enabled=0
 gpgcheck=0

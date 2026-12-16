@@ -40,7 +40,19 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           path: lockstep
-          sparse-checkout: packaging/lavender-lockstep.env
+          sparse-checkout: |
+            packaging/lavender-lockstep.env
+            packaging/mytop-unstable.repo
+            packaging/onii-rainbow-unstable.repo
+      - name: Verify Onii Rainbow DNF repo definitions
+        shell: bash
+        working-directory: lockstep/packaging
+        run: |
+          set -euo pipefail
+          grep -Fxq '[onii-rainbow-unstable]' onii-rainbow-unstable.repo
+          grep -Fxq '[mytop-unstable]' mytop-unstable.repo
+          grep -Fxq 'name=Onii Rainbow Unstable for Fedora' onii-rainbow-unstable.repo
+          diff -u <(tail -n +2 onii-rainbow-unstable.repo) <(tail -n +2 mytop-unstable.repo)
       - name: Resolve Unstable source revisions
         id: revisions
         shell: bash
@@ -453,7 +465,7 @@ jobs:
             mkdir -p "site/unstable/$release/x86_64"
             cp -R "packages/mytop-fedora-$release-x86_64-unstable/." "site/unstable/$release/x86_64/"
           done
-          cp packaging/mytop-unstable.repo site/
+          cp packaging/onii-rainbow-unstable.repo packaging/mytop-unstable.repo site/
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
         with:
           path: site

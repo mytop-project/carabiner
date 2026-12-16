@@ -69,12 +69,17 @@ until that display is connected and enabled.
 
 ### Fedora 45 Lavender desktop package
 
-With the Carabiner Unstable RPM repository enabled, install the base
-Lavender desktop in one transaction:
+The Onii Rainbow Unstable RPM feed is disabled by default and unsigned. Add the
+[Onii Rainbow repo file](https://mytop-project.github.io/carabiner/onii-rainbow-unstable.repo)
+and enable it explicitly for the desktop install:
 
 ```sh
-sudo dnf install onii-lavender-desktop
+sudo dnf config-manager addrepo --from-repofile=https://mytop-project.github.io/carabiner/onii-rainbow-unstable.repo
+sudo dnf --enable-repo=onii-rainbow-unstable install onii-lavender-desktop
 ```
+
+Existing `mytop-unstable` entries use the same package feed and may stay as-is.
+Don't enable both identifiers at the same time.
 
 The metapackage selects the same-build Lavender session and, through it, the
 matching session-common package and Carabiner. Session dependencies require
