@@ -85,7 +85,8 @@ jobs:
           fi
           echo 'fedora=[44,45]' >> "$GITHUB_OUTPUT"
           if [[ $GITHUB_REF == refs/heads/develop || $GITHUB_REF == refs/heads/unstable ||
-                $GITHUB_REF == refs/heads/review/lavender-window-switcher ]]; then
+                $GITHUB_REF == refs/heads/review/lavender-window-switcher ||
+                $GITHUB_REF == refs/heads/review/lavender-tablet-switcher ]]; then
             . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"
             for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
               [[ $rev =~ ^[0-9a-f]{40}$ ]]
