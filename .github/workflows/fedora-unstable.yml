@@ -64,7 +64,7 @@ jobs:
           echo 'fedora=[45]' >> "$GITHUB_OUTPUT"
           echo 'a4=false' >> "$GITHUB_OUTPUT"
           echo "containers=$LAVENDER_DESKTOP_CONTAINERS_REV" >> "$GITHUB_OUTPUT"
-          echo 'lavender=52ecce1b6cb7ff5d05f63a72851c26e9fb23b2e2' >> "$GITHUB_OUTPUT"
+          echo 'lavender=0b0242bb0a42cca149ea7b6c829ca77218028633' >> "$GITHUB_OUTPUT"
           echo "windowcast=$LAVENDER_DESKTOP_WINDOWCAST_REV" >> "$GITHUB_OUTPUT"
   rpm:
     needs: sources
