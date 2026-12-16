@@ -77,9 +77,22 @@ static void text(cairo_t *cr, PangoLayout *layout, const char *value,
     g_free(utf8);
 }
 
+bool switcher_edge_start(double x, double y, int height) {
+    return x >= 0 && x < 12 && y >= height * .25 && y < height * .75;
+}
+
+bool switcher_edge_finish(double dx, double dy, uint32_t elapsed) {
+    return dx >= 72 && dy >= -36 && dy <= 36 && elapsed <= 650;
+}
+
+size_t switcher_touch_row(double x, double y, int width, size_t rows) {
+    if (!(x >= 8 && x < width - 8 && y >= 40 && y < 40 + 36 * rows)) return rows;
+    return (size_t)(y - 40) / 36;
+}
+
 struct wlr_buffer *switcher_render(const struct switcher_entry *entries,
         size_t count, size_t selected, size_t first, size_t rows,
-        int width, int height, double scale) {
+        int width, int height, double scale, bool touch) {
     if (!count || !rows || selected >= count || first >= count || width < 180
             || height < 95 || width > 560 || height > 400 || scale < 1 || scale > 3) return NULL;
     int pw = (int)(width * scale + 0.5), ph = (int)(height * scale + 0.5);
@@ -123,7 +136,7 @@ struct wlr_buffer *switcher_render(const struct switcher_entry *entries,
         }
     }
     cairo_set_source_rgb(cr, 0.83, 0.82, 0.93);
-    text(cr, layout, "Release Alt to switch   •   Esc to cancel", 16, height - 25, width - 32, false);
+    text(cr, layout, touch ? "Tap a window   •   Swipe to scroll" : "Release Alt to switch   •   Esc to cancel", 16, height - 25, width - 32, false);
     g_object_unref(layout);
     cairo_destroy(cr);
     cairo_surface_flush(image->surface);
