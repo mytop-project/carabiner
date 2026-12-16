@@ -452,8 +452,17 @@ jobs:
             if test "$BUILD_A4" != true; then packages="$packages lavender-containers rainbow-environment-tools"; fi
             rpm -ql $packages | sort -u > mytop-files
             if comm -12 stock-files mytop-files | while read -r f; do test -d "$f" || echo "$f"; done | grep .; then echo 'Lavender session files overlap stock Plasma.' >&2; exit 1; fi
-            rpm -q --provides $packages | sed 's/ .*//' | sort -u > mytop-provides
+            rpm -q --provides lavender-session onii-carabiner rainbow-session-common | sed 's/ .*//' | sort -u > mytop-provides
             if comm -12 stock-provides mytop-provides | grep .; then echo 'Lavender session provides stock capabilities.' >&2; exit 1; fi
+            if test "$BUILD_A4" != true; then
+              # RPM emits application() for desktop entries. Compare every named
+              # provide, including application(<desktop-id>), against stock.
+              rpm -q --provides lavender-containers rainbow-environment-tools | sed 's/ .*//' | sort -u > manager-provides
+              if comm -12 stock-provides manager-provides | grep -Fvx 'application()'; then
+                echo 'Environment Manager provides a stock capability.' >&2
+                exit 1
+              fi
+            fi
             # The split must hold: the shared packages carry no Lavender file, and the
             # Lavender package carries no OniiDroid-owned session file.
             if rpm -ql rainbow-session-common mytop-desktop-session rainbow-environment-tools | grep -i lavender; then
