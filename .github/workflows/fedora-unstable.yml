@@ -190,11 +190,11 @@ jobs:
           if test "$lavender_session" = 1 && test "$BUILD_A4" != true; then
             . compositor/packaging/lavender-lockstep.env
             [[ $LAVENDER_DESKTOP_PLASMA =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            [[ $LAVENDER_QT_SERIES =~ ^([0-9]+)\.([0-9]+)$ ]]
+            [[ $LAVENDER_DESKTOP_QT_SERIES =~ ^([0-9]+)\.([0-9]+)$ ]]
             qt_next="${BASH_REMATCH[1]}.$((10#${BASH_REMATCH[2]} + 1))"
             desktop_args=(--define "with_lavender_desktop 1"
               --define "lavender_desktop_plasma $LAVENDER_DESKTOP_PLASMA"
-              --define "lavender_desktop_qt $LAVENDER_QT_SERIES"
+              --define "lavender_desktop_qt $LAVENDER_DESKTOP_QT_SERIES"
               --define "lavender_desktop_qt_next $qt_next")
           fi
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
@@ -268,7 +268,8 @@ jobs:
             if test "$BUILD_A4" != true; then
               target=onii-lavender-desktop
               stub_version=$LAVENDER_DESKTOP_PLASMA
-              dnf -y install "plasma-workspace-$stub_version" "plasma-desktop-$stub_version" rpm-build
+              dnf -y install "plasma-workspace-$stub_version" "plasma-desktop-$stub_version" \
+                "qt6-qtbase-$LAVENDER_DESKTOP_QT_SERIES.*" "qt6-qtwayland-$LAVENDER_DESKTOP_QT_SERIES.*" rpm-build
             else
               dnf -y install plasma-workspace plasma-desktop rpm-build
             fi
@@ -316,8 +317,8 @@ jobs:
               grep -Fx "lavender-workspace = $stub_version" lavender-session-requires
               grep -Fx "plasma-workspace = $stub_version" lavender-session-requires
               grep -Fx "plasma-desktop = $stub_version" lavender-session-requires
-              grep -F "(qt6-qtbase >= $LAVENDER_QT_SERIES with qt6-qtbase < " lavender-session-requires
-              grep -F "(qt6-qtwayland >= $LAVENDER_QT_SERIES with qt6-qtwayland < " lavender-session-requires
+              grep -F "(qt6-qtbase >= $LAVENDER_DESKTOP_QT_SERIES with qt6-qtbase < " lavender-session-requires
+              grep -F "(qt6-qtwayland >= $LAVENDER_DESKTOP_QT_SERIES with qt6-qtwayland < " lavender-session-requires
             fi
             if rpm -q lxqt-session; then
               printf '%s\n' 'The Lavender session must install without LXQt.' >&2
