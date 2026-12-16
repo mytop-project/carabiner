@@ -24,7 +24,7 @@ jobs:
   sources:
     env:
       A4_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.lavender_management_a4 }}
-    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/') || (github.ref == 'refs/heads/qualify/lavender-session-diagnostics' && github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     outputs:
       a4: ${{ steps.revisions.outputs.a4 }}
@@ -85,7 +85,8 @@ jobs:
           fi
           echo 'fedora=[44,45]' >> "$GITHUB_OUTPUT"
           if [[ $GITHUB_REF == refs/heads/develop || $GITHUB_REF == refs/heads/unstable ||
-                $GITHUB_REF == refs/heads/review/lavender-window-switcher ]]; then
+                $GITHUB_REF == refs/heads/review/lavender-window-switcher ||
+                $GITHUB_REF == refs/heads/qualify/lavender-session-diagnostics ]]; then
             . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"
             for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
               [[ $rev =~ ^[0-9a-f]{40}$ ]]
@@ -111,7 +112,7 @@ jobs:
           done
   rpm:
     needs: sources
-    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/') || (github.ref == 'refs/heads/qualify/lavender-session-diagnostics' && github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -497,6 +498,11 @@ jobs:
         with:
           pattern: mytop-fedora-*-x86_64-unstable
           path: packages
+      - name: Check installed Lavender session breadcrumbs over syslog
+        if: github.ref == 'refs/heads/qualify/lavender-session-diagnostics'
+        run: |
+          dnf -y install python3
+          python3 tests/test_session_lifecycle_journal.py
       - name: Prepare the DNF repository site
         run: |
           for release in 44 45; do
