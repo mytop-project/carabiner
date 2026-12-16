@@ -1,7 +1,5 @@
-name: Fedora Unstable packages
+name: Qualify Lavender app scope
 on:
-  push:
-    branches: [unstable, "review/**"]
   workflow_dispatch:
     inputs:
       lavender_management_a4:
@@ -24,7 +22,7 @@ jobs:
   sources:
     env:
       A4_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.lavender_management_a4 }}
-    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
+    if: github.ref == 'refs/heads/qualify/lavender-distrobox-scope'
     runs-on: ubuntu-24.04
     outputs:
       a4: ${{ steps.revisions.outputs.a4 }}
@@ -63,44 +61,14 @@ jobs:
         run: |
           set -euo pipefail
           if [[ $A4_REQUESTED == true ]]; then
-            if [[ $GITHUB_REF != refs/heads/develop ]]; then
-              echo 'A4 test artifacts require a manual dispatch from develop.' >&2
-              exit 1
-            fi
-            set -a; . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"; set +a
-            {
-              echo "a4=true"
-              echo "fedora=[$LAVENDER_FEDORA]"
-              echo "qt=$LAVENDER_QT_SERIES"
-              echo "containers=$LAVENDER_CONTAINERS_REV"
-              echo "controls=$LAVENDER_CONTROLS_REV"
-              echo "lavender=$LAVENDER_SESSION_REV"
-              echo "windowcast=$LAVENDER_WINDOWCAST_REV"
-              echo "workspace=$LAVENDER_WORKSPACE_REV"
-              echo "workspace_run=$LAVENDER_WORKSPACE_RUN"
-              echo "workspace_artifact=$LAVENDER_WORKSPACE_ARTIFACT"
-              echo "workspace_sha=$LAVENDER_WORKSPACE_RPM_SHA256"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo 'fedora=[44,45]' >> "$GITHUB_OUTPUT"
-          if [[ $GITHUB_REF == refs/heads/develop || $GITHUB_REF == refs/heads/unstable ||
-                $GITHUB_REF == refs/heads/review/lavender-window-switcher ]]; then
-            . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"
-            for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
-              [[ $rev =~ ^[0-9a-f]{40}$ ]]
-            done
-            {
-              echo "containers=$LAVENDER_DESKTOP_CONTAINERS_REV"
-              echo "lavender=$LAVENDER_DESKTOP_SESSION_REV"
-              echo "windowcast=$LAVENDER_DESKTOP_WINDOWCAST_REV"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          source_ref=$GITHUB_REF
+            source_ref=refs/heads/develop
           for source in containers:mytop-containers lavender:lavender-session windowcast:windowcast; do
             name=${source%%:*}
             repository=${source#*:}
+            if [[ $name == lavender ]]; then
+              printf "%s=%s\n" "$name" 52ecce1b6cb7ff5d05f63a72851c26e9fb23b2e2 >> "$GITHUB_OUTPUT"
+              continue
+            fi
             revision=$(git ls-remote --exit-code "https://github.com/mytop-project/$repository.git" \
               "$source_ref" | cut -f1)
             if [[ ! $revision =~ ^[0-9a-f]{40}$ ]]; then
@@ -111,7 +79,7 @@ jobs:
           done
   rpm:
     needs: sources
-    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
+    if: github.ref == 'refs/heads/qualify/lavender-distrobox-scope'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -432,6 +400,8 @@ jobs:
             test -r /usr/share/wayland-sessions/mytop-native-lavender.desktop
             grep -Fx 'TryExec=/usr/lib/lavender/bin/plasmashell' /usr/share/wayland-sessions/mytop-native-lavender.desktop
             test -x /usr/share/mytop-session/mytop-lavender-shell
+            cmp /usr/share/mytop-session/mytop-lavender-shell lavender/mytop-lavender-shell
+            test -x /usr/bin/systemd-run
             test -x /usr/share/mytop-session/mytop-lavender-launcher
             test -r /usr/share/mytop-session/mytop-lavender-env
             test -r /usr/lib/lavender/share/xdg-desktop-portal/mytop-lavender-portals.conf
@@ -478,35 +448,3 @@ jobs:
           name: ${{ needs.sources.outputs.a4 == 'true' && 'lavender-management-a4-fedora-45-x86_64' || format('mytop-fedora-{0}-x86_64-unstable', matrix.fedora) }}
           path: repository/
           if-no-files-found: error
-  publish:
-    needs: rpm
-    if: github.ref == 'refs/heads/unstable'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: mytop-fedora-*-x86_64-unstable
-          path: packages
-      - name: Prepare the DNF repository site
-        run: |
-          for release in 44 45; do
-            mkdir -p "site/unstable/$release/x86_64"
-            cp -R "packages/mytop-fedora-$release-x86_64-unstable/." "site/unstable/$release/x86_64/"
-          done
-          cp packaging/onii-rainbow-unstable.repo packaging/mytop-unstable.repo site/
-      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
-        with:
-          path: site
-      - name: Publish the Fedora repository
-        id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
