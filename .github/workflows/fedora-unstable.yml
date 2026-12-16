@@ -8,6 +8,10 @@ on:
         description: Build the pinned Fedora 45 Lavender management test artifacts (develop only)
         type: boolean
         default: false
+      verify_pre_rename_upgrade:
+        description: Verify an in-place Fedora 45 upgrade from the pinned pre-rename release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -233,9 +237,9 @@ jobs:
           tar -czf "$top/SOURCES/$agent.tar.gz" -C "$(dirname "$dist")" "$agent"
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
             "containers/packaging/$agent.spec"
-          cp "$top"/RPMS/*/mytop-compositor-[0-9]*.rpm "$top"/RPMS/*/mytop-desktop-session-[0-9]*.rpm \
-            "$top"/RPMS/*/mytop-session-common-[0-9]*.rpm \
-            "$top"/RPMS/*/mytop-container-tools-[0-9]*.rpm "$top"/RPMS/*/"$agent"-[0-9]*.rpm repository/
+          cp "$top"/RPMS/*/onii-carabiner-[0-9]*.rpm "$top"/RPMS/*/mytop-desktop-session-[0-9]*.rpm \
+            "$top"/RPMS/*/rainbow-session-common-[0-9]*.rpm \
+            "$top"/RPMS/*/rainbow-environment-tools-[0-9]*.rpm "$top"/RPMS/*/"$agent"-[0-9]*.rpm repository/
           if ! test -f "$top"/RPMS/noarch/"$agent"-vm-[0-9]*.rpm; then
             printf 'Container agent revision %s did not produce the optional VM support RPM\n' "$CONTAINERS_REVISION" >&2
             exit 1
@@ -299,6 +303,20 @@ jobs:
             "$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT" "$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" \
             >> repository/source-revisions.txt
           createrepo_c --update repository
+      - name: Stage pinned Fedora 45 release for in-place RPM upgrade
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true' && github.event_name == 'workflow_dispatch' && inputs.verify_pre_rename_upgrade
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p pre-rename
+          curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/17014348223/zip" \
+            -o pre-rename/previous.zip
+          printf '%s  %s\n' '7d10ae22beaf1d455953b8d6d33ad600aaea0e4edd0e40f3a47b91b7151f2332' pre-rename/previous.zip | sha256sum -c
+          unzip -jq pre-rename/previous.zip '*.rpm' -d pre-rename
+          createrepo_c pre-rename
       - name: Check install and session registration
         env:
           BUILD_A4: ${{ needs.sources.outputs.a4 }}
@@ -361,12 +379,25 @@ jobs:
             cp "$stub"/RPMS/noarch/lavender-workspace-*.rpm "$stub/"
               dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$stub"/lavender-workspace-*.rpm "$target"
             else
-              dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$target"
+              if test -d pre-rename/repodata; then
+                dnf -y --repofrompath="pre-rename,file://$PWD/pre-rename" --setopt=pre-rename.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$target" mytop-container-tools
+                rpm -q onii-lavender-desktop-0.1-63.2.unstable.fc45 mytop-compositor mytop-session-common mytop-container-tools
+                dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists upgrade "$target"
+                test "$(rpm -q --qf '%{RELEASE}' "$target")" = "$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.unstable.fc45"
+              else
+                dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$target"
+              fi
               rpm -q lavender-workspace lavender-shell lavender-libkworkspace lavender-libtaskmanager
               test -x /usr/lib/lavender/bin/plasmashell
             fi
             if test "$target" = onii-lavender-desktop; then
-              rpm -q onii-lavender-desktop lavender-session mytop-session-common mytop-compositor
+              rpm -q onii-lavender-desktop lavender-session rainbow-session-common onii-carabiner rainbow-environment-tools rainbow-virtd rainbow-virtd-vm
+              grep -Fx 'Name=Rainbow Environment Manager' /usr/share/applications/mytop-containers.desktop
+              test -x /usr/bin/mytop-containers
+              test -r /usr/lib/systemd/user/rainbow-virtd.service
+              for legacy_package in mytop-compositor mytop-session-common mytop-container-tools; do
+                if rpm -q "$legacy_package"; then echo "Unexpected installed old RPM: $legacy_package" >&2; exit 1; fi
+              done
               rpm -q --requires lavender-session > lavender-session-requires
               grep -Fx "lavender-workspace = $stub_version" lavender-session-requires
               grep -Fx "plasma-workspace = $stub_version" lavender-session-requires
@@ -381,19 +412,19 @@ jobs:
             # Lavender must leave every stock Plasma package untouched and share nothing with it.
             rpm -Va $(cat stock-names) > verify-after || true
             diff verify-before verify-after
-            rpm -ql lavender-session mytop-compositor mytop-session-common | sort -u > mytop-files
+            rpm -ql lavender-session onii-carabiner rainbow-session-common | sort -u > mytop-files
             if comm -12 stock-files mytop-files | while read -r f; do test -d "$f" || echo "$f"; done | grep .; then echo 'Lavender session files overlap stock Plasma.' >&2; exit 1; fi
-            rpm -q --provides lavender-session mytop-compositor mytop-session-common | sed 's/ .*//' | sort -u > mytop-provides
+            rpm -q --provides lavender-session onii-carabiner rainbow-session-common | sed 's/ .*//' | sort -u > mytop-provides
             if comm -12 stock-provides mytop-provides | grep .; then echo 'Lavender session provides stock capabilities.' >&2; exit 1; fi
             # The split must hold: the shared packages carry no Lavender file, and the
             # Lavender package carries no OniiDroid-owned session file.
-            if rpm -ql mytop-session-common mytop-desktop-session mytop-container-tools | grep -i lavender; then
+            if rpm -ql rainbow-session-common mytop-desktop-session rainbow-environment-tools | grep -i lavender; then
               echo 'A shared session package owns a Lavender file.' >&2; exit 1
             fi
             if rpm -ql lavender-session | grep -E '/(bin/mytop-session|mytop-windowcast|bin/mytop-containers)$'; then
               echo 'lavender-session owns a file that belongs to the shared session package.' >&2; exit 1
             fi
-            rpm -q --conflicts --obsoletes lavender-session mytop-compositor mytop-session-common
+            rpm -q --conflicts --obsoletes lavender-session onii-carabiner rainbow-session-common
             others=$(ls /usr/share/wayland-sessions | grep -vx 'plasma.desktop' || true)
             printf 'Non-stock session entries: %s\n' "$others"
             test "$others" = mytop-native-lavender.desktop
@@ -414,7 +445,7 @@ jobs:
               exit 1
             fi
           fi
-          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install mytop-desktop-session mytop-container-tools
+          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install mytop-desktop-session rainbow-environment-tools
           dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$agent-vm"
           /usr/bin/python3 -I -c 'import libvirt'
           test -x /usr/bin/virsh

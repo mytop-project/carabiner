@@ -1,11 +1,11 @@
 %global lavender_prefix %{_prefix}/lib/lavender
 
-Name:           mytop-compositor
+Name:           onii-carabiner
 Version:        0.1
 Release:        %{build_release}.unstable%{?dist}
-Summary:        Mytop native Wayland compositor
+Summary:        Carabiner, the Onii Rainbow Wayland compositor
 License:        GPL-3.0-only AND MIT-CMU AND LGPL-2.1-or-later
-URL:            https://github.com/mytop-project/mytop-compositor
+URL:            https://github.com/mytop-project/carabiner
 Source0:        compositor.tar.gz
 # Session sources: the shared launcher and LXQt/sway entries are in this repository (session/);
 # the container launcher is mytop-containers desktop/, the compositor-granted launcher is
@@ -30,12 +30,18 @@ BuildRequires:  pkgconfig(xcb-icccm)
 BuildRequires:  pkgconfig(xcb-ewmh)
 BuildRequires:  pkgconfig(xkbcommon)
 Suggests:       xorg-x11-server-Xwayland
+Provides:       mytop-compositor = %{version}-%{release}
+Provides:       mytop-compositor%{?_isa} = %{version}-%{release}
+Obsoletes:      mytop-compositor < 0.2
 
 %description
-Mytop's standalone Wayland compositor for native Linux desktops.
+Onii Rainbow's standalone Wayland compositor for native Linux desktops.
 
-%package -n mytop-session-common
-Summary:        Common files for native Mytop desktop sessions
+%package -n rainbow-session-common
+Summary:        Common files for native Onii Rainbow desktop sessions
+Provides:       mytop-session-common = %{version}-%{release}
+Provides:       mytop-session-common%{?_isa} = %{version}-%{release}
+Obsoletes:      mytop-session-common < 0.2
 Requires:       %{name}%{?_isa} = %{version}-%{release}
 Requires:       /usr/bin/dbus-run-session
 Requires:       /usr/bin/dbus-update-activation-environment
@@ -44,18 +50,18 @@ Requires:       qt6-qtwayland
 Requires:       swaylock
 Requires:       xdg-utils
 
-%description -n mytop-session-common
+%description -n rainbow-session-common
 Shared session launcher and compositor-granted Windowcast launcher.
 
 %package -n mytop-desktop-session
 Summary:        Native Mytop LXQt desktop session
-Requires:       mytop-session-common = %{version}-%{release}
+Requires:       rainbow-session-common = %{version}-%{release}
 Requires:       lxqt-panel
 Requires:       lxqt-qtplugin
 Requires:       lxqt-runner
 Requires:       lxqt-session
 Requires:       pcmanfm-qt
-Recommends:     mytop-container-tools
+Recommends:     rainbow-environment-tools
 Recommends:     xdg-desktop-portal-lxqt
 Recommends:     xdg-desktop-portal-gtk
 
@@ -66,7 +72,7 @@ on the native Mytop compositor.
 %if 0%{?with_lavender_session}
 %package -n lavender-session
 Summary:        Lavender desktop preview based on KDE Plasma
-Requires:       mytop-session-common = %{version}-%{release}
+Requires:       rainbow-session-common = %{version}-%{release}
 # Lavender's own workspace pieces. Stock Plasma, KDE Frameworks, Qt and the KDE
 # applications are consumed as installed, and nothing here replaces them.
 %if 0%{?with_lavender_desktop}
@@ -102,28 +108,36 @@ KDE Plasma retains its upstream credits and licensing.
 
 %if 0%{?with_lavender_desktop}
 %package -n onii-lavender-desktop
-Summary:        Complete base Onii Lavender desktop session
+Summary:        Onii Rainbow Lavender desktop with environment tools
 BuildArch:      noarch
 Requires:       lavender-session = %{version}-%{release}
+Requires:       rainbow-environment-tools = %{version}-%{release}
+Requires:       rainbow-virtd >= 0.2
+Requires:       rainbow-virtd-vm >= 0.2
 
 %description -n onii-lavender-desktop
 Install this package to select the compatible Lavender session, workspace
-and Carabiner compositor in a single transaction. Stock KDE Plasma is
-installed alongside Lavender. This metapackage does not install the optional
-container/VM manager or an unreleased Settings app.
+and Carabiner compositor in a single transaction, together with the existing
+Environment Manager and Rainbow user-session daemon with local libvirt support.
+Stock KDE Plasma remains separate. Installing the packages does not create
+workloads or enable privileged services. An unreleased Settings-integrated
+manager is not included.
 %endif
 %endif
 
-%package -n mytop-container-tools
-Summary:        Native desktop controls for Mytop containers and virtual machines
+%package -n rainbow-environment-tools
+Summary:        Onii Rainbow desktop environment controls
+Provides:       mytop-container-tools = %{version}-%{release}
+Provides:       mytop-container-tools%{?_isa} = %{version}-%{release}
+Obsoletes:      mytop-container-tools < 0.2
 Requires:       mytop-container-agent
 Requires:       jq
 Requires:       kdialog
 Recommends:     /usr/bin/notify-send
 
-%description -n mytop-container-tools
+%description -n rainbow-environment-tools
 Desktop launcher for discovering, enrolling, inspecting, starting,
-and stopping workloads in the Mytop user service. Supports rootless
+and stopping workloads in the Rainbow user service. Supports rootless
 Podman containers and libvirt QEMU session virtual machines.
 
 %if 0%{?with_obs_capture_draft}
@@ -167,6 +181,9 @@ cp %{SOURCE2} wlroots/protocol/
 %meson_install
 %make_install -C session PREFIX=%{_prefix}
 %make_install -C container-desktop/desktop PREFIX=%{_prefix}
+# Preserve the desktop-entry ID for existing launchers, but update its visible label.
+sed -i 's/^Name=.*/Name=Rainbow Environment Manager/' \
+    %{buildroot}%{_datadir}/applications/mytop-containers.desktop
 %make_install -C windowcast/packaging/linux PREFIX=%{_prefix}
 %if 0%{?with_lavender_session}
 %make_install -C lavender-session PREFIX=%{_prefix} LAVENDER_PREFIX=%{lavender_prefix}
@@ -232,7 +249,7 @@ fi
 %doc README.md
 %{_bindir}/mytop-compositor
 
-%files -n mytop-session-common
+%files -n rainbow-session-common
 %license LICENSE windowcast/LICENSE
 %{_bindir}/mytop-session
 %dir %{_datadir}/mytop-session
@@ -272,7 +289,7 @@ fi
 %endif
 %endif
 
-%files -n mytop-container-tools
+%files -n rainbow-environment-tools
 %license container-desktop/LICENSE
 %{_bindir}/mytop-containers
 %{_datadir}/applications/mytop-containers.desktop

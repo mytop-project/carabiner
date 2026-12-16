@@ -81,14 +81,14 @@ sudo dnf --enable-repo=onii-rainbow-unstable install onii-lavender-desktop
 Existing `mytop-unstable` entries use the same package feed and may stay as-is.
 Don't enable both identifiers at the same time.
 
-The metapackage selects the same-build Lavender session and, through it, the
-matching session-common package and Carabiner. Session dependencies require
-the pinned Plasma version (allowing Fedora RPM release updates for that
-version) and Qt minor series from `packaging/lavender-lockstep.env`. The
-Lavender Workspace RPM supplies its matching shell libraries and stock KDE
-dependencies. DNF must fail when a required version is unavailable; do not
-bypass the dependencies. The optional VM/container manager is separate, and
-this package does not select a new default login session.
+The metapackage installs the matching Lavender session and Workspace,
+Carabiner (`onii-carabiner`), and Rainbow's shared session files
+(`rainbow-session-common`). It includes the current Rainbow Environment
+Manager (`rainbow-environment-tools`) and `rainbow-virtd` with its libvirt
+QEMU support (`rainbow-virtd-vm`). The manager is the existing preview UI;
+the future Settings-integrated manager is not part of this package.
+Installation leaves the stock Plasma session, workloads, and executable
+paths intact. Normal upgrades replace the old `mytop` RPM names.
 
 The Fedora 45 package check uses the real, pinned Lavender Workspace RPMs
 and verifies that the dependency transaction and session registration succeed.
