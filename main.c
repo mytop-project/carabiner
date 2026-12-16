@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
@@ -306,6 +307,7 @@ struct server {
     bool activation_ready;
     struct wl_event_source *activation_timer;
     int desktop_session_status;
+    bool journal_lavender_lifecycle;
     struct layer *focused_layer;
     struct wlr_session_lock_manager_v1 *lock_manager;
     struct wl_client *lock_client;
@@ -2004,6 +2006,8 @@ static void start_child(struct server *server, const char *path, enum child_kind
 static bool start_desktop_components(struct server *server) {
     if (server->desktop_session && server->activation_environment && !server->activation_ready) {
         wlr_log(WLR_ERROR, "Cannot start the desktop session because its display was not published");
+        if (server->journal_lavender_lifecycle)
+            syslog(LOG_ERR, "lavender.lifecycle shell-launch-failed stage=activation");
         return false;
     }
     if (server->portal_launcher && server->activation_environment && !server->activation_ready) {
@@ -2013,6 +2017,8 @@ static bool start_desktop_components(struct server *server) {
     if (server->desktop_session) {
         start_child(server, server->desktop_session, DESKTOP_SESSION_CHILD);
         if (!server->desktop_session_pid) {
+            if (server->journal_lavender_lifecycle)
+                syslog(LOG_ERR, "lavender.lifecycle shell-launch-failed stage=spawn");
             return false;
         }
         wlr_log(WLR_INFO, "Started desktop session %s", server->desktop_session);
@@ -2396,15 +2402,22 @@ static int reap_children(int signal, void *data) {
             }
             if (exited == child->pid && WIFEXITED(child_status)) {
                 server->desktop_session_status = WEXITSTATUS(child_status);
+                if (server->journal_lavender_lifecycle)
+                    syslog(server->desktop_session_status ? LOG_ERR : LOG_INFO,
+                        "lavender.lifecycle shell-exit status=%d", server->desktop_session_status);
                 if (server->desktop_session_status != 0) {
                     wlr_log(WLR_ERROR, "Desktop session exited with status %d", server->desktop_session_status);
                 }
             } else if (exited == child->pid && WIFSIGNALED(child_status)) {
                 server->desktop_session_status = 128 + WTERMSIG(child_status);
+                if (server->journal_lavender_lifecycle)
+                    syslog(LOG_ERR, "lavender.lifecycle shell-signal signal=%d", WTERMSIG(child_status));
                 wlr_log(WLR_ERROR, "Desktop session was terminated by signal %d", WTERMSIG(child_status));
             } else {
                 server->desktop_session_status = EXIT_FAILURE;
                 wlr_log(WLR_ERROR, "Could not determine the desktop session exit status");
+                if (server->journal_lavender_lifecycle)
+                    syslog(LOG_ERR, "lavender.lifecycle shell-exit-unknown");
             }
             wl_display_terminate(server->display);
         } else if (child->audio_shortcut) {
@@ -6524,8 +6537,11 @@ static void finish_session_children(struct session_exit_child *children, size_t 
 }
 
 static int stop(int signal, void *data) {
-    (void)signal;
-    wl_display_terminate(data);
+    struct server *server = data;
+    // A Wayland event-loop callback, not an asynchronous signal handler.
+    if (server->journal_lavender_lifecycle)
+        syslog(LOG_INFO, "lavender.lifecycle compositor-stop-request signal=%d", signal);
+    wl_display_terminate(server->display);
     return 0;
 }
 
@@ -6752,12 +6768,22 @@ int main(int argc, char *argv[]) {
     if (!server.output_scale) {
         server.output_scale = 1.0f;
     }
+    // The Lavender session launcher sets this marker. It is only a logging
+    // opt-in, never an identity or permission decision. Do not log its value.
+    const char *lavender_bus = getenv("MYTOP_LAVENDER_PRIVATE_BUS");
+    server.journal_lavender_lifecycle = lavender_bus && strcmp(lavender_bus, "1") == 0;
+    if (server.journal_lavender_lifecycle) {
+        openlog("lavender-session", LOG_PID, LOG_USER);
+        syslog(LOG_INFO, "lavender.lifecycle compositor-start");
+    }
     wlr_log_init(WLR_INFO, NULL);
     server.keyboard_repeat_rate = integer_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 0, 100);
     server.keyboard_repeat_delay = integer_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 0, 5000);
     int status = EXIT_FAILURE;
     struct sleep_logind *sleep = NULL;
     bool listening = false;
+    bool event_loop_started = false;
+    const char *startup_stage = "display";
     char preferred_connector[128];
     wl_list_init(&server.devices);
     wl_list_init(&server.tablet_switches);
@@ -6771,8 +6797,13 @@ int main(int argc, char *argv[]) {
     wl_list_init(&server.children);
     server.display = wl_display_create();
     if (!server.display) {
+        if (server.journal_lavender_lifecycle) {
+            syslog(LOG_ERR, "lavender.lifecycle compositor-start-failed stage=display");
+            closelog();
+        }
         return status;
     }
+    startup_stage = "backend";
     struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
     struct wlr_session *direct_session = NULL;
     struct wlr_backend *backend = server.require_direct_logind
@@ -6780,10 +6811,12 @@ int main(int argc, char *argv[]) {
     if (!backend) {
         goto cleanup;
     }
+    startup_stage = "renderer";
     server.renderer = wlr_renderer_autocreate(backend);
     if (!server.renderer || !wlr_renderer_init_wl_display(server.renderer, server.display)) {
         goto cleanup;
     }
+    startup_stage = "desktop-setup";
     server.allocator = wlr_allocator_autocreate(backend, server.renderer);
     server.layout = wlr_output_layout_create(server.display);
     server.scene = wlr_scene_create();
@@ -7011,15 +7044,17 @@ int main(int argc, char *argv[]) {
     listen_wayland(&server.seat->events.request_start_drag, &server.request_start_drag, request_start_drag);
     listen_wayland(&server.seat->events.start_drag, &server.start_drag, start_drag);
     listening = true;
-    if (!wl_event_loop_add_signal(loop, SIGINT, stop, server.display)
-            || !wl_event_loop_add_signal(loop, SIGTERM, stop, server.display)
+    if (!wl_event_loop_add_signal(loop, SIGINT, stop, &server)
+            || !wl_event_loop_add_signal(loop, SIGTERM, stop, &server)
             || !wl_event_loop_add_signal(loop, SIGCHLD, reap_children, &server)) {
         goto cleanup;
     }
+    startup_stage = "backend-start";
     server.display_socket = wl_display_add_socket_auto(server.display);
     if (!server.display_socket || !wlr_backend_start(backend)) {
         goto cleanup;
     }
+    startup_stage = "session-launch";
     if (server.compartment_viewer && !start_compartment_requests(&server)) {
         wlr_log(WLR_ERROR, "Could not start the compartment request socket");
     }
@@ -7066,10 +7101,19 @@ int main(int argc, char *argv[]) {
     if (!server.activation_timer && !start_desktop_components(&server)) {
         goto cleanup;
     }
+    event_loop_started = true;
+    if (server.journal_lavender_lifecycle)
+        syslog(LOG_INFO, "lavender.lifecycle compositor-ready");
     wl_display_run(server.display);
     status = server.desktop_session_status;
 
 cleanup:
+    if (server.journal_lavender_lifecycle) {
+        if (!event_loop_started)
+            syslog(LOG_ERR, "lavender.lifecycle compositor-start-failed stage=%s", startup_stage);
+        else
+            syslog(status ? LOG_ERR : LOG_INFO, "lavender.lifecycle compositor-stopping status=%d", status);
+    }
     if (server.compartment_requests) wl_event_source_remove(server.compartment_requests);
     for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
         finish_compartment_start(&server.compartment_views[i], "unavailable");
@@ -7232,5 +7276,9 @@ cleanup:
         wlr_renderer_destroy(server.renderer);
     }
     wl_display_destroy(server.display);
+    if (server.journal_lavender_lifecycle) {
+        syslog(status ? LOG_ERR : LOG_INFO, "lavender.lifecycle compositor-exit status=%d", status);
+        closelog();
+    }
     return status;
 }

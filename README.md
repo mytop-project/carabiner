@@ -226,6 +226,17 @@ socket have no access to these protocols.
 Droidtop's embedded desktop additionally
 needs the existing host bridge operations or negotiated replacements.
 
+### Read session lifecycle after a relogin
+
+Lavender writes small lifecycle breadcrumbs under the user-journal identifier
+`lavender-session`. Inspect them with
+`journalctl -b -t lavender-session --since "-20 min"`. Markers record fixed
+startup stages, managed shell exit status or signal, and orderly compositor
+termination. They contain no app output, document titles, command arguments,
+or Wayland socket names. Login-manager stderr routing and exit behavior are
+unchanged. Uncatchable or fatal compositor failures will not produce an exit
+marker; check the system coredump and journal records for those events.
+
 ### KWin behaviour the Plasma shell expects
 
 In a private desktop session the compositor provides, on the shell connection
