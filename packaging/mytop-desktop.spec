@@ -197,7 +197,10 @@ fi
 # Preserve the desktop-entry ID for existing launchers, but update its visible label.
 sed -i 's/^Name=.*/Name=Rainbow Environment Manager/' \
     %{buildroot}%{_datadir}/applications/mytop-containers.desktop
-sed -i '/^Categories=/a Actions=Legacy;' "%{buildroot}%{_datadir}/applications/mytop-containers.desktop"
+# The Fedora path has no spaces. GLib's executable lookup reports the first
+# token verbatim, while launch parses quotes; keep both consumers consistent.
+sed -i -e 's|^Exec="%{_bindir}/mytop-containers"$|Exec=%{_bindir}/mytop-containers|' \
+    -e '/^Categories=/a Actions=Legacy;' "%{buildroot}%{_datadir}/applications/mytop-containers.desktop"
 cat >> "%{buildroot}%{_datadir}/applications/mytop-containers.desktop" <<'EOF'
 
 [Desktop Action Legacy]
