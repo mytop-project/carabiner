@@ -1,0 +1,98 @@
+#!/usr/bin/python3
+"""Export only Lavender's fixed lifecycle records from this user's journal."""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+LIMIT = 256
+IDENTIFIER = "lavender-session"
+MARKER = re.compile(
+    r"lavender\.lifecycle (?:"
+    r"compositor-(?:start|ready)|"
+    r"compositor-start-failed stage=(?:display|backend|renderer|desktop-setup|backend-start|session-launch)|"
+    r"shell-launch-failed stage=(?:activation|spawn)|shell-exit-unknown|"
+    r"(?:compositor-(?:stopping|exit)|shell-exit) status=[0-9]{1,3}|"
+    r"(?:compositor-stop-request|shell-signal) signal=[0-9]{1,3})"
+)
+
+def format_records(lines):
+    records = []
+    for line in lines[-LIMIT:]:
+        try:
+            event = json.loads(line)
+            stamp = event["__REALTIME_TIMESTAMP"]
+            marker = event["MESSAGE"]
+            if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{1,17}", stamp):
+                continue
+            if not isinstance(marker, str) or not MARKER.fullmatch(marker):
+                continue
+            moment = datetime.datetime.fromtimestamp(int(stamp) // 1000000, datetime.timezone.utc)
+        except (TypeError, KeyError, ValueError, OverflowError, OSError):
+            continue
+        records.append(f"{moment.isoformat()} {marker}\n")
+    return "".join(records)
+
+
+def snapshot_path():
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    root = Path(xdg) if xdg.startswith("/") else Path.home() / ".local" / "state"
+    return root / "lavender" / "diagnostics" / "session-lifecycle.log"
+
+
+def export(path):
+    result = subprocess.run(
+        ["/usr/bin/journalctl", "--quiet", "--no-pager", "--output=json",
+         "--output-fields=MESSAGE", f"--lines={LIMIT}", "--since=-14days",
+         f"_UID={os.getuid()}", "_TRANSPORT=syslog", f"SYSLOG_IDENTIFIER={IDENTIFIER}"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=20,
+        encoding="utf-8", errors="replace", check=True,
+    )
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = path.parent.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise PermissionError("diagnostic directory must be privately owned")
+    body = format_records(result.stdout.splitlines())
+    if not body:
+        body = "# No Lavender lifecycle records readable in the last 14 days.\n"
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=".session-lifecycle-", delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(body)
+            out.flush()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--show", action="store_true", help="Read the existing snapshot, without collecting")
+    args = parser.parse_args()
+    os.umask(0o077)
+    path = snapshot_path()
+    try:
+        if args.show:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                st = os.fstat(stream.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+                    raise PermissionError("snapshot must be privately owned")
+                sys.stdout.buffer.write(stream.read(64 * 1024))
+        else:
+            export(path)
+    except FileNotFoundError:
+        parser.exit(1, "Lavender observer snapshot not available; run the collector first.\n")
+    except (OSError, subprocess.SubprocessError):
+        parser.exit(1, "Lavender observer could not read the scoped journal or write the private snapshot.\n")
+
+
+if __name__ == "__main__":
+    main()

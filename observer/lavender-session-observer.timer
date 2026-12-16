@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the local Lavender session lifecycle snapshot
+
+[Timer]
+OnStartupSec=1min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

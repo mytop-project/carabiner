@@ -241,6 +241,7 @@ jobs:
           cp "$top"/RPMS/*/onii-carabiner-[0-9]*.rpm "$top"/RPMS/*/mytop-desktop-session-[0-9]*.rpm \
             "$top"/RPMS/*/rainbow-session-common-[0-9]*.rpm \
             "$top"/RPMS/*/rainbow-environment-tools-[0-9]*.rpm "$top"/RPMS/*/"$agent"-[0-9]*.rpm repository/
+          cp "$top"/RPMS/noarch/lavender-session-observer-[0-9]*.rpm repository/
           if ! test -f "$top"/RPMS/noarch/"$agent"-vm-[0-9]*.rpm; then
             printf 'Container agent revision %s did not produce the optional VM support RPM\n' "$CONTAINERS_REVISION" >&2
             exit 1

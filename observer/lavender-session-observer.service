@@ -1,0 +1,9 @@
+[Unit]
+Description=Export recent Lavender session lifecycle diagnostics locally
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/lavender-session-observer
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=30s

@@ -126,6 +126,16 @@ manager is not included.
 %endif
 %endif
 
+%package -n lavender-session-observer
+Summary:        Local Lavender session lifecycle diagnostics
+BuildArch:      noarch
+Requires:       python3
+Requires:       /usr/bin/journalctl
+
+%description -n lavender-session-observer
+Optional user timer and readout for the Lavender lifecycle journal markers.
+Stores a bounded private local snapshot; the timer is not enabled at install.
+
 %package -n rainbow-environment-tools
 Summary:        Onii Rainbow desktop environment controls
 Provides:       mytop-container-tools = %{version}-%{release}
@@ -181,6 +191,9 @@ cp %{SOURCE2} wlroots/protocol/
 %install
 %meson_install
 %make_install -C session PREFIX=%{_prefix}
+install -D -m 755 observer/lavender-session-observer %{buildroot}%{_bindir}/lavender-session-observer
+install -D -m 644 observer/lavender-session-observer.service %{buildroot}%{_prefix}/lib/systemd/user/lavender-session-observer.service
+install -D -m 644 observer/lavender-session-observer.timer %{buildroot}%{_prefix}/lib/systemd/user/lavender-session-observer.timer
 %make_install -C container-desktop/desktop PREFIX=%{_prefix}
 # The historical A4 fixture predates the manager icon.
 : > environment-icon.files
@@ -296,6 +309,12 @@ fi
 %files -n onii-lavender-desktop
 %endif
 %endif
+
+%files -n lavender-session-observer
+%license LICENSE
+%{_bindir}/lavender-session-observer
+%{_prefix}/lib/systemd/user/lavender-session-observer.service
+%{_prefix}/lib/systemd/user/lavender-session-observer.timer
 
 %files -n rainbow-environment-tools -f environment-icon.files
 %license container-desktop/LICENSE

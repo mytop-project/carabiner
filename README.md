@@ -237,6 +237,31 @@ or Wayland socket names. Login-manager stderr routing and exit behavior are
 unchanged. Uncatchable or fatal compositor failures will not produce an exit
 marker; check the system coredump and journal records for those events.
 
+The packaged `lavender-session-observer` is optional. Once installed:
+
+```sh
+systemctl --user enable --now lavender-session-observer.timer
+systemctl --user start lavender-session-observer.service  # collect now
+lavender-session-observer --show
+systemctl --user disable --now lavender-session-observer.timer
+```
+
+The user service atomically replaces a mode-0600
+`${XDG_STATE_HOME:-~/.local/state}/lavender/diagnostics/session-lifecycle.log`
+using the user service manager's state-root environment. It exports only this
+UID's fixed Lavender lifecycle records, up to 256 within 14 days, and does
+not upload or listen on a network. Disabling the timer leaves the existing
+snapshot until you remove it. Export after a relogin works as long as those
+journal records remain readable; a missing journal history is not recovered.
+
+The in-session Lavender XDG config/data/state/cache roots already live under
+`~/.local/share/lavender/session/` (nested and mobile sessions use separate
+profile roots). These roots and the observer snapshot are separate from stock
+KDE's settings and diagnostics. This does **not** move Plasma Login's
+session stderr file; the login manager opens that before the Lavender
+launcher enters its private profile. Home directories, device services,
+and ordinary app output are not copied or moved.
+
 ### KWin behaviour the Plasma shell expects
 
 In a private desktop session the compositor provides, on the shell connection
