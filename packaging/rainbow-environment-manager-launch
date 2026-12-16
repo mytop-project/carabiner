@@ -1,0 +1,12 @@
+#!/bin/sh
+# Keep old executable pins working. Only a separately requested Legacy action
+# bypasses native selection; a failing native launch is not hidden.
+native=/usr/bin/rainbow-environment-manager
+legacy=/usr/libexec/rainbow-environment-manager-legacy
+case "${1:-}" in
+    --legacy) shift; exec "$legacy" "$@" ;;
+esac
+if [ -x "$native" ]; then
+    exec "$native" "$@"
+fi
+exec "$legacy" "$@"

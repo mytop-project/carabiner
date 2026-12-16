@@ -13,12 +13,16 @@ system=/usr/share/applications/$entry
 test "$(rpm -qf --qf '%{NAME}' "$private")" = lavender-containers
 test "$(rpm -qf --qf '%{NAME}' "$system")" = rainbow-environment-tools
 grep -Fx 'Exec=/usr/bin/rainbow-environment-manager' "$private"
-grep -Fx 'Exec=/usr/bin/mytop-containers' "$private"
+grep -Fx 'Exec=/usr/bin/mytop-containers --legacy' "$private"
 grep -Fx 'Exec="/usr/bin/mytop-containers"' "$system"
 test -x /usr/bin/mytop-containers
+test -x /usr/libexec/rainbow-environment-manager-legacy
+grep -Fx 'Exec=/usr/bin/mytop-containers --legacy' "$system"
 
 dnf -y install xorg-x11-server-Xvfb xorg-x11-xauth dbus-daemon xdotool python3-gobject python3-pillow dejavu-sans-fonts
 export HOME="$(mktemp -d)" XDG_RUNTIME_DIR="$(mktemp -d)"
+unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_DATA_DIRS
+
 export QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software QT_QUICK_CONTROLS_STYLE=Basic LANG=C.UTF-8
 . /usr/share/mytop-session/mytop-lavender-env
 lavender_require_prefix
@@ -34,4 +38,32 @@ assert manager.get_id() == "mytop-containers.desktop"
 assert manager.get_executable() == "/usr/bin/rainbow-environment-manager"
 CHECK
 timeout 60 dbus-run-session -- xvfb-run -a python3 controls/lavender-containers/tests/installed-manager.py 2>&1 | tee proof/launcher.log
-(cd proof && sha256sum *.txt *.log *.png > SHA256SUMS)
+cat > "$HOME/manager-stock.py" <<'PYTHON'
+from pathlib import Path
+pinned = Path("controls/lavender-containers/tests/installed-manager.py").read_text()
+private = 'assert app.get_filename() == "/usr/lib/lavender/share/applications/mytop-containers.desktop"'
+target = 'assert app.get_executable() == "/usr/bin/rainbow-environment-manager"'
+binary = 'assert os.readlink(f"/proc/{pid}/exe") == app.get_executable()'
+launch = "assert app.launch([], None)"
+assert all(pinned.count(s) == 1 for s in (private, target, binary, launch))
+pinned = pinned.replace(private, 'assert app.get_filename() == "/usr/share/applications/mytop-containers.desktop"')
+pinned = pinned.replace(target, 'assert app.get_executable() == "/usr/bin/mytop-containers"')
+pinned = pinned.replace(binary, 'assert os.readlink(f"/proc/{pid}/exe") == "/usr/bin/rainbow-environment-manager"')
+pinned = pinned.replace(launch, 'if os.environ.get("CHECK_OLD_EXEC_PIN") == "1":\n    subprocess.Popen(["/usr/bin/mytop-containers"])\nelse:\n    assert app.launch([], None)')
+pinned = pinned.replace('out = Path("proof").resolve()', 'out = Path(os.environ["PROOF_MODE"]).resolve()')
+Path.home().joinpath("manager-stock-fixture.py").write_text(pinned)
+PYTHON
+python3 "$HOME/manager-stock.py"
+for mode in stock-menu stock-old-exec-pin; do
+    mkdir -p "proof/$mode"
+    pin=0
+    if test "$mode" = stock-old-exec-pin; then pin=1; fi
+    env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME \
+        -u LD_LIBRARY_PATH -u QML_IMPORT_PATH -u QML2_IMPORT_PATH -u QT_PLUGIN_PATH \
+        -u LAVENDER_SESSION -u LAVENDER_PREFIX -u XDG_CONFIG_DIRS \
+        PATH=/usr/bin:/bin XDG_DATA_DIRS=/usr/local/share:/usr/share XDG_CURRENT_DESKTOP=KDE \
+        XDG_RUNTIME_DIR="$(mktemp -d)" PROOF_MODE="proof/$mode" CHECK_OLD_EXEC_PIN="$pin" \
+        timeout 60 dbus-run-session -- xvfb-run -a python3 "$HOME/manager-stock-fixture.py" \
+        2>&1 | tee "proof/$mode/launcher.log"
+done
+(cd proof && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
