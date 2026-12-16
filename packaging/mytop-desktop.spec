@@ -184,7 +184,8 @@ cp %{SOURCE2} wlroots/protocol/
 %make_install -C session PREFIX=%{_prefix}
 %make_install -C container-desktop/desktop PREFIX=%{_prefix}
 # The historical A4 fixture predates the manager icon.
-: > environment-icon.files
+# Keep the file list nonempty on Fedora even when the icon is absent.
+printf '%s\n' '%{_datadir}/applications/mytop-containers.desktop' > environment-desktop.files
 if test -f container-desktop/desktop/rainbow-environment-manager.svg; then
     icon=%{_datadir}/icons/hicolor/scalable/apps/rainbow-environment-manager.svg
     test -s "%{buildroot}$icon"
@@ -298,10 +299,9 @@ fi
 %endif
 %endif
 
-%files -n rainbow-environment-tools -f environment-icon.files
+%files -n rainbow-environment-tools -f environment-desktop.files
 %license container-desktop/LICENSE
 %{_bindir}/mytop-containers
-%{_datadir}/applications/mytop-containers.desktop
 
 %if 0%{?with_obs_capture_draft}
 %files -n mytop-obs-capture-draft
