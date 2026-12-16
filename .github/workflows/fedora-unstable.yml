@@ -8,6 +8,10 @@ on:
         description: Build the pinned Fedora 45 Lavender management test artifacts (develop only)
         type: boolean
         default: false
+      verify_manager_upgrade:
+        description: Verify an in-place Fedora 45 upgrade from Lavender 75.1
+        type: boolean
+        default: false
       verify_pre_rename_upgrade:
         description: Verify an in-place Fedora 45 upgrade from the pinned pre-rename release
         type: boolean
@@ -537,6 +541,64 @@ jobs:
         with:
           name: ${{ needs.sources.outputs.a4 == 'true' && 'lavender-management-a4-fedora-45-x86_64' || format('mytop-fedora-{0}-x86_64-unstable', matrix.fedora) }}
           path: repository/
+          if-no-files-found: error
+  upgrade-75:
+    needs: [sources, rpm]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' && inputs.verify_manager_upgrade && needs.sources.outputs.a4 != 'true'
+    runs-on: ubuntu-24.04
+    container: fedora:45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - run: dnf -y install git createrepo_c unzip curl
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: compositor
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: mytop-project/mytop-containers
+          ref: ${{ needs.sources.outputs.controls }}
+          path: controls
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mytop-fedora-45-x86_64-unstable
+          path: repository
+      - name: Install the released Fedora 45 desktop and upgrade only its metapackage
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd repository && sha256sum -c SHA256SUMS)
+          grep -Fx "mytop-compositor $GITHUB_SHA" repository/source-revisions.txt
+          mkdir -p previous proof
+          curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/mytop-project/carabiner/actions/artifacts/17028246999/zip -o previous.zip
+          echo 'f3326441a4740b250e1f914c1eb2f2aa288a2e4ed6268a2a07e55093eb7258bc  previous.zip' | sha256sum -c
+          unzip -jq previous.zip '*.rpm' source-revisions.txt -d previous
+          cp previous/source-revisions.txt proof/previous.txt
+          createrepo_c previous
+          if rpm -q systemd-standalone-tmpfiles; then dnf -y swap systemd-standalone-tmpfiles systemd; fi
+          dnf -y --repofrompath="previous,file://$PWD/previous" --setopt=previous.gpgcheck=0 --setopt=optional_metadata_types=filelists install onii-lavender-desktop
+          rpm -q onii-lavender-desktop-0.1-75.1.unstable.fc45 rainbow-environment-tools-0.1-75.1.unstable.fc45 | tee proof/before.txt
+          test ! -e /usr/bin/rainbow-environment-manager
+          sha256sum /usr/bin/mytop-containers /usr/share/applications/mytop-containers.desktop > proof/legacy.txt
+          dnf -y --repofrompath="candidate,file://$PWD/repository" --setopt=candidate.gpgcheck=0 --setopt=optional_metadata_types=filelists upgrade onii-lavender-desktop | tee proof/upgrade.log
+          release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.unstable.fc45"
+          rpm -q "onii-lavender-desktop-0.1-$release" "lavender-containers-0.1.1-$release"
+          sha256sum -c proof/legacy.txt
+          dnf check
+      - name: Verify the upgraded launcher
+        shell: bash
+        run: bash compositor/packaging/check-native-manager.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: manager-upgrade-proof
+          path: proof/
           if-no-files-found: error
   publish:
     needs: rpm
