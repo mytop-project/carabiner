@@ -512,3 +512,13 @@ outside the list to dismiss it. The chooser is compositor-drawn and doesn't
 capture app contents. It needs at least two eligible windows on the current
 workspace. The edge is currently fixed; this does not add a bindable gesture
 or a new privileged interface.
+
+### Launch the Environment Manager
+
+The packaged Rainbow Environment Manager menu entry keeps its existing
+`mytop-containers.desktop` ID. On Fedora builds with the native manager
+installed, old pinned `/usr/bin/mytop-containers` launchers and the stock
+KDE menu open the same native manager. **Open legacy environment controls**
+continues to open the old dialog explicitly. Builds without the native
+manager continue to use the legacy controls. User overrides that point at
+another executable are not rewritten.

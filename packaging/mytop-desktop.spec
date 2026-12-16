@@ -183,6 +183,9 @@ cp %{SOURCE2} wlroots/protocol/
 %meson_install
 %make_install -C session PREFIX=%{_prefix}
 %make_install -C container-desktop/desktop PREFIX=%{_prefix}
+install -d "%{buildroot}%{_libexecdir}"
+mv "%{buildroot}%{_bindir}/mytop-containers" "%{buildroot}%{_libexecdir}/rainbow-environment-manager-legacy"
+install -m 755 packaging/rainbow-environment-manager-launch "%{buildroot}%{_bindir}/mytop-containers"
 # The historical A4 fixture predates the manager icon.
 # Keep the file list nonempty on Fedora even when the icon is absent.
 printf '%s\n' '%{_datadir}/applications/mytop-containers.desktop' > environment-desktop.files
@@ -194,6 +197,13 @@ fi
 # Preserve the desktop-entry ID for existing launchers, but update its visible label.
 sed -i 's/^Name=.*/Name=Rainbow Environment Manager/' \
     %{buildroot}%{_datadir}/applications/mytop-containers.desktop
+sed -i '/^Categories=/a Actions=Legacy;' "%{buildroot}%{_datadir}/applications/mytop-containers.desktop"
+cat >> "%{buildroot}%{_datadir}/applications/mytop-containers.desktop" <<'EOF'
+
+[Desktop Action Legacy]
+Name=Open legacy environment controls
+Exec=%{_bindir}/mytop-containers --legacy
+EOF
 %make_install -C windowcast/packaging/linux PREFIX=%{_prefix}
 %if 0%{?with_lavender_session}
 %make_install -C lavender-session PREFIX=%{_prefix} LAVENDER_PREFIX=%{lavender_prefix}
@@ -302,6 +312,7 @@ fi
 %files -n rainbow-environment-tools -f environment-desktop.files
 %license container-desktop/LICENSE
 %{_bindir}/mytop-containers
+%{_libexecdir}/rainbow-environment-manager-legacy
 
 %if 0%{?with_obs_capture_draft}
 %files -n mytop-obs-capture-draft

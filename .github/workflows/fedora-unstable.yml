@@ -181,6 +181,7 @@ jobs:
           # Use the composite release and require the matching owner of the icon and legacy action.
           sed -e 's/^Release:.*/Release: %{build_release}.unstable%{?dist}/' \
               -e 's/^Requires: *rainbow-environment-tools$/Requires: rainbow-environment-tools = 0.1-%{release}/' \
+              -e '/^%cmake_install$/a sed -i "s|^Exec=/usr/bin/mytop-containers$|Exec=/usr/bin/mytop-containers --legacy|" %{buildroot}%{controls_datadir}/applications/mytop-containers.desktop' \
               "$spec" > "$top/manager.spec"
           release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
           rpmbuild -bb --define "_topdir $top" --define "build_release $release" "$top/manager.spec"
@@ -585,7 +586,8 @@ jobs:
           dnf -y --repofrompath="previous,file://$PWD/previous" --setopt=previous.gpgcheck=0 --setopt=optional_metadata_types=filelists install onii-lavender-desktop
           rpm -q onii-lavender-desktop-0.1-75.1.unstable.fc45 rainbow-environment-tools-0.1-75.1.unstable.fc45 | tee proof/before.txt
           test ! -e /usr/bin/rainbow-environment-manager
-          sha256sum /usr/bin/mytop-containers /usr/share/applications/mytop-containers.desktop > proof/legacy.txt
+          legacy_sha=$(sha256sum /usr/bin/mytop-containers | cut -d" " -f1)
+          printf "%s  %s\n" "$legacy_sha" /usr/libexec/rainbow-environment-manager-legacy > proof/legacy.txt
           dnf -y --repofrompath="candidate,file://$PWD/repository" --setopt=candidate.gpgcheck=0 --setopt=optional_metadata_types=filelists upgrade onii-lavender-desktop | tee proof/upgrade.log
           release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.unstable.fc45"
           rpm -q "onii-lavender-desktop-0.1-$release" "lavender-containers-0.1.1-$release"
