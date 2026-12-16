@@ -1,0 +1,111 @@
+#!/usr/bin/python3
+"""Preview or explicitly save a bounded, local Lavender diagnostics report."""
+import argparse
+import datetime
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import subprocess
+import tempfile
+
+OBSERVER = "/usr/bin/lavender-session-observer"
+PACKAGES = ("onii-carabiner", "lavender-session", "lavender-workspace", "lavender-session-observer")
+VERSION = re.compile(r"[A-Za-z0-9._+~:-]{1,128}")
+ROW = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00) (.*)")
+
+
+def command(args):
+    try:
+        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                check=True, timeout=5, text=True)
+        return result.stdout.strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return ""
+
+
+def timeline(snapshot, marker):
+    try:
+        fd = os.open(snapshot, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return []
+            raw = stream.read(64 * 1024 + 1)
+            if len(raw) > 64 * 1024:
+                return []
+    except OSError:
+        return []
+    lines = []
+    for line in raw.decode("ascii", errors="replace").splitlines():
+        row = ROW.fullmatch(line)
+        if row and marker.fullmatch(row[2]):
+            lines.append(line)
+    return lines[-256:]
+
+
+def preview(snapshot, marker):
+    rows = ["Lavender diagnostics", "", "Installed packages:"]
+    for package in PACKAGES:
+        version = command(["/usr/bin/rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}.%{ARCH}", package])
+        rows.append(f"  {package}: {version if VERSION.fullmatch(version) else 'not available'}")
+    help_text = command(["/usr/bin/mytop-compositor", "--help"])
+    rows.extend(["", "Compositor build options (not the active runtime backend):"])
+    for title, key in (("Direct logind", "--direct-logind on"), ("XWayland", "--xwayland auto")):
+        rows.append(f"  {title}: " + ("available" if key in help_text else "not reported"))
+    rows.extend(["", "Local lifecycle snapshot:"])
+    events = timeline(snapshot, marker)
+    rows.extend(events or ["No readable Lavender snapshot. To refresh it, open the user observer service."])
+    rows.extend(["", "No app logs, paths, environment values, core files or backtraces included."])
+    return "\n".join(rows) + "\n"
+
+
+def dialog(args, **kwargs):
+    return subprocess.run(["/usr/bin/kdialog", "--title", "Lavender Diagnostics", *args],
+                          check=False, **kwargs).returncode
+
+
+def save(report, directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = directory.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise PermissionError("private Lavender diagnostics directory required")
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                     prefix=f"lavender-diagnostics-{stamp}-", suffix=".txt",
+                                     delete=False) as stream:
+        try:
+            stream.write(report)
+            stream.flush()
+        except OSError:
+            Path(stream.name).unlink(missing_ok=True)
+            raise
+        return Path(stream.name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preview", action="store_true", help="Print the same preview; do not save")
+    args = parser.parse_args()
+    os.umask(0o077)
+    observer = runpy.run_path(OBSERVER)
+    snapshot = observer["snapshot_path"]()
+    report = preview(snapshot, observer["MARKER"])
+    if args.preview:
+        print(report, end="")
+        return
+    try:
+        if dialog(["--textbox", "-", "760", "520"], input=report, text=True):
+            return
+        if dialog(["--yes-label", "Save locally", "--no-label", "Cancel", "--yesno",
+                   "Save exactly the diagnostic text you just reviewed? Nothing is sent."]):
+            return
+        path = save(report, snapshot.parent)
+    except OSError:
+        parser.exit(1, "Could not open the Lavender diagnostic dialog or save in its private directory.\n")
+    dialog(["--msgbox", f"Saved locally as:\n{path.name}"])
+
+
+if __name__ == "__main__":
+    main()

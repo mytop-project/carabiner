@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Lavender Diagnostics
+Comment=Preview and explicitly save a local Lavender session report
+Exec=/usr/bin/lavender-save-diagnostics
+Icon=document-save
+Type=Application
+Categories=System;

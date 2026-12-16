@@ -262,6 +262,17 @@ session stderr file; the login manager opens that before the Lavender
 launcher enters its private profile. Home directories, device services,
 and ordinary app output are not copied or moved.
 
+### Save a Lavender diagnostics report
+
+Open **Lavender Diagnostics** from the application menu. Review the report,
+then choose **Save locally** to save that exact text in the private observer
+directory. Closing or canceling saves nothing. To inspect the same report in
+a terminal without saving, run `lavender-save-diagnostics --preview`.
+The report combines the saved lifecycle markers, installed Lavender package
+versions and compositor build options; those options are not a claim about
+the active runtime backend. It excludes core dumps and backtraces. No KDE
+diagnostic code is copied and reports are never transmitted automatically.
+
 ### KWin behaviour the Plasma shell expects
 
 In a private desktop session the compositor provides, on the shell connection

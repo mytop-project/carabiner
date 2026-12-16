@@ -131,6 +131,8 @@ Summary:        Local Lavender session lifecycle diagnostics
 BuildArch:      noarch
 Requires:       python3
 Requires:       /usr/bin/journalctl
+Requires:       /usr/bin/rpm
+Recommends:     kdialog
 
 %description -n lavender-session-observer
 Optional user timer and readout for the Lavender lifecycle journal markers.
@@ -192,6 +194,8 @@ cp %{SOURCE2} wlroots/protocol/
 %meson_install
 %make_install -C session PREFIX=%{_prefix}
 install -D -m 755 observer/lavender-session-observer %{buildroot}%{_bindir}/lavender-session-observer
+install -D -m 755 observer/lavender-save-diagnostics %{buildroot}%{_bindir}/lavender-save-diagnostics
+install -D -m 644 observer/lavender-save-diagnostics.desktop %{buildroot}%{_datadir}/applications/lavender-save-diagnostics.desktop
 install -D -m 644 observer/lavender-session-observer.service %{buildroot}%{_prefix}/lib/systemd/user/lavender-session-observer.service
 install -D -m 644 observer/lavender-session-observer.timer %{buildroot}%{_prefix}/lib/systemd/user/lavender-session-observer.timer
 %make_install -C container-desktop/desktop PREFIX=%{_prefix}
@@ -313,6 +317,8 @@ fi
 %files -n lavender-session-observer
 %license LICENSE
 %{_bindir}/lavender-session-observer
+%{_bindir}/lavender-save-diagnostics
+%{_datadir}/applications/lavender-save-diagnostics.desktop
 %{_prefix}/lib/systemd/user/lavender-session-observer.service
 %{_prefix}/lib/systemd/user/lavender-session-observer.timer
 
