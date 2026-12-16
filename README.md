@@ -67,6 +67,29 @@ On a direct session, `--touch-output NAME` ties touch devices without an
 output association to a named display such as `eDP-1`. Their input waits
 until that display is connected and enabled.
 
+### Fedora 45 Lavender desktop package
+
+With the matching Lavender session and Workspace RPM repositories enabled,
+install the base desktop in one transaction:
+
+```sh
+sudo dnf install onii-lavender-desktop
+```
+
+The metapackage selects the same-build Lavender session and, through it, the
+matching session-common package and Carabiner. Session dependencies require
+the pinned Plasma version (allowing Fedora RPM release updates for that
+version) and Qt minor series from `packaging/lavender-lockstep.env`. The
+Lavender Workspace RPM supplies its matching shell libraries and stock KDE
+dependencies. DNF must fail when a required version is unavailable; do not
+bypass the dependencies. The optional VM/container manager is separate, and
+this package does not select a new default login session.
+
+The package check in CI uses a Workspace fixture and checks the actual RPM
+dependency metadata. Before promotion, also install the metapackage using the
+real Workspace RPMs on a clean Fedora 45 test system and verify that both the
+Lavender and stock Plasma login entries launch.
+
 ### Display arrangement
 
 To carry over a stock Plasma Wayland layout, run `kscreen-doctor --json`

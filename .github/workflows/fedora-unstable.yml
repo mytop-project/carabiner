@@ -149,6 +149,7 @@ jobs:
             'pkgconfig(Qt6QuickControls2)' 'pkgconfig(Qt6Test)' \
             extra-cmake-modules 'cmake(KF6CoreAddons)' 'cmake(KF6KCMUtils)'
       - name: Build the native session RPMs
+        shell: bash
         env:
           BUILD_A4: ${{ needs.sources.outputs.a4 }}
           CONTROLS_REVISION: ${{ needs.sources.outputs.controls }}
@@ -185,8 +186,19 @@ jobs:
             done
             lavender_session=1
           fi
+          desktop_args=()
+          if test "$lavender_session" = 1 && test "$BUILD_A4" != true; then
+            . compositor/packaging/lavender-lockstep.env
+            [[ $LAVENDER_DESKTOP_PLASMA =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ $LAVENDER_QT_SERIES =~ ^([0-9]+)\.([0-9]+)$ ]]
+            qt_next="${BASH_REMATCH[1]}.$((10#${BASH_REMATCH[2]} + 1))"
+            desktop_args=(--define "with_lavender_desktop 1"
+              --define "lavender_desktop_plasma $LAVENDER_DESKTOP_PLASMA"
+              --define "lavender_desktop_qt $LAVENDER_QT_SERIES"
+              --define "lavender_desktop_qt_next $qt_next")
+          fi
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
-            --define "with_lavender_session $lavender_session" \
+            --define "with_lavender_session $lavender_session" "${desktop_args[@]}" \
             compositor/packaging/mytop-desktop.spec
           # mytop-containers 2c3db16 renamed the daemon from mytop-container-agent to rainbow-virtd. Branches
           # from before the rename still carry the old spec, so the name follows the revision being built.
@@ -211,6 +223,9 @@ jobs:
           cp "$top"/RPMS/noarch/"$agent"-vm-[0-9]*.rpm repository/
           if test "$lavender_session" = 1; then
             cp "$top"/RPMS/*/lavender-session-[0-9]*.rpm repository/
+            if test "$BUILD_A4" != true; then
+              cp "$top"/RPMS/noarch/onii-lavender-desktop-[0-9]*.rpm repository/
+            fi
           fi
           printf 'mytop-compositor %s\nmytop-containers %s\nlavender-session %s\nwindowcast %s\n' "$GITHUB_SHA" \
             "$CONTAINERS_REVISION" "$LAVENDER_REVISION" "$WINDOWCAST_REVISION" > repository/source-revisions.txt
@@ -247,7 +262,16 @@ jobs:
             # Stock Plasma first, as on the host. Lavender's own workspace pieces are
             # built by the Lavender workspace workflow, so a stub of that package
             # (only its name, version and plasmashell path) stands in here.
-            dnf -y install plasma-workspace plasma-desktop rpm-build
+            . compositor/packaging/lavender-lockstep.env
+            target=lavender-session
+            stub_version=$LAVENDER_PLASMA_UPSTREAM
+            if test "$BUILD_A4" != true; then
+              target=onii-lavender-desktop
+              stub_version=$LAVENDER_DESKTOP_PLASMA
+              dnf -y install "plasma-workspace-$stub_version" "plasma-desktop-$stub_version" rpm-build
+            else
+              dnf -y install plasma-workspace plasma-desktop rpm-build
+            fi
             rpm -qa --qf '%{NAME}\n' | grep -E '^(plasma-|libplasma|libkworkspace|kwin|kf6-)' | sort > stock-names
             rpm -Va $(cat stock-names) > verify-before || true
             rpm -q $(cat stock-names) --qf '[%{FILENAMES}\n]' | sort -u > stock-files
@@ -266,7 +290,7 @@ jobs:
             mkdir -p "$stub/SPECS"
             cat > "$stub/SPECS/stub.spec" <<'SPEC'
           Name: lavender-workspace
-          Version: 6.8.3
+          Version: __STUB_VERSION__
           Release: 0.ci.stub
           Summary: CI stub of the Lavender Plasma pieces built by the Lavender workspace workflow
           License: GPL-2.0-or-later
@@ -282,9 +306,19 @@ jobs:
           %files
           /usr/lib/lavender/bin/plasmashell
           SPEC
+            sed -i "s/__STUB_VERSION__/$stub_version/" "$stub/SPECS/stub.spec"
             rpmbuild -bb --define "_topdir $stub" "$stub/SPECS/stub.spec"
             cp "$stub"/RPMS/noarch/lavender-workspace-*.rpm "$stub/"
-            dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$stub"/lavender-workspace-*.rpm lavender-session
+            dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$stub"/lavender-workspace-*.rpm "$target"
+            if test "$target" = onii-lavender-desktop; then
+              rpm -q onii-lavender-desktop lavender-session mytop-session-common mytop-compositor
+              rpm -q --requires lavender-session > lavender-session-requires
+              grep -Fx "lavender-workspace = $stub_version" lavender-session-requires
+              grep -Fx "plasma-workspace = $stub_version" lavender-session-requires
+              grep -Fx "plasma-desktop = $stub_version" lavender-session-requires
+              grep -F "(qt6-qtbase >= $LAVENDER_QT_SERIES with qt6-qtbase < " lavender-session-requires
+              grep -F "(qt6-qtwayland >= $LAVENDER_QT_SERIES with qt6-qtwayland < " lavender-session-requires
+            fi
             if rpm -q lxqt-session; then
               printf '%s\n' 'The Lavender session must install without LXQt.' >&2
               exit 1

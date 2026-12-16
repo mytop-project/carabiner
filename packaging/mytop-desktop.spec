@@ -69,9 +69,18 @@ Summary:        Lavender desktop preview based on KDE Plasma
 Requires:       mytop-session-common = %{version}-%{release}
 # Lavender's own workspace pieces. Stock Plasma, KDE Frameworks, Qt and the KDE
 # applications are consumed as installed, and nothing here replaces them.
+%if 0%{?with_lavender_desktop}
+Requires:       lavender-workspace = %{lavender_desktop_plasma}
+Requires:       plasma-desktop = %{lavender_desktop_plasma}
+Requires:       plasma-workspace = %{lavender_desktop_plasma}
+Requires:       (qt6-qtbase >= %{lavender_desktop_qt} with qt6-qtbase < %{lavender_desktop_qt_next})
+Requires:       (qt6-qtwayland >= %{lavender_desktop_qt} with qt6-qtwayland < %{lavender_desktop_qt_next})
+%else
+# Keep the historical management test bundle compatible with its own fixture.
 Requires:       lavender-workspace >= 6.8.3
-Requires:       kdialog
 Requires:       plasma-desktop
+%endif
+Requires:       kdialog
 Requires:       plasma-pa
 Requires:       /usr/bin/busctl
 Requires:       /usr/bin/kreadconfig6
@@ -90,6 +99,19 @@ compositor. It starts only Lavender's own files from
 %{lavender_prefix}, on a private D-Bus session with private configuration
 roots, and leaves a stock Plasma session of the same user untouched.
 KDE Plasma retains its upstream credits and licensing.
+
+%if 0%{?with_lavender_desktop}
+%package -n onii-lavender-desktop
+Summary:        Complete base Onii Lavender desktop session
+BuildArch:      noarch
+Requires:       lavender-session = %{version}-%{release}
+
+%description -n onii-lavender-desktop
+Install this package to select the compatible Lavender session, workspace
+and Carabiner compositor in a single transaction. Stock KDE Plasma is
+installed alongside Lavender. This metapackage does not install the optional
+container/VM manager or an unreleased Settings app.
+%endif
 %endif
 
 %package -n mytop-container-tools
@@ -244,6 +266,10 @@ fi
 %dir %{lavender_prefix}/etc
 %dir %{lavender_prefix}/etc/xdg
 %{lavender_prefix}/etc/xdg/plasma-welcomerc
+
+%if 0%{?with_lavender_desktop}
+%files -n onii-lavender-desktop
+%endif
 %endif
 
 %files -n mytop-container-tools
