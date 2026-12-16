@@ -1,7 +1,5 @@
 name: Fedora Unstable packages
 on:
-  push:
-    branches: [unstable, "review/**"]
   workflow_dispatch:
     inputs:
       lavender_management_a4:
