@@ -77,6 +77,7 @@
 
 #include "output_config.h"
 #include "output_management.h"
+#include "plasma_shell.h"
 #include "global_shortcuts.h"
 #include "kglobalaccel_host.h"
 #include "kwin_facade.h"
@@ -232,6 +233,7 @@ struct server {
     struct output_order *output_order;
     struct output_management *output_management;
     struct global_shortcuts *global_shortcuts;
+    struct plasma_shell *plasma_shell;
     struct kglobalaccel_host *kglobalaccel;
     struct kwin_facade *kwin_facade;
     struct form_factor *form_factor;
@@ -507,6 +509,7 @@ static enum scene_layer layer_of(const struct layer *layer) {
 static void update_window_area(struct window *window);
 static bool update_idle_inhibition(struct server *server);
 static void recover_floating_windows(struct server *server);
+static bool place_shell_applet_popup(struct window *window);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
 static void stop_capture(struct window_share *share);
@@ -2908,7 +2911,8 @@ static struct output *window_output(struct server *server, double x, double y) {
 static bool task_in_scope(const struct window *window) {
     const struct server *server = window->server;
     return server->taskbar && server->panel_client && !server->locked
-        && window->workspace == server->workspace && window->surface->mapped;
+        && window->workspace == server->workspace && window->surface->mapped
+        && !plasma_shell_is_applet_popup(server->plasma_shell, window->surface);
 }
 
 static bool taskbar_can_control(struct window *window) {
@@ -3152,7 +3156,7 @@ static void recover_floating_window(struct window *window) {
 static void recover_floating_windows(struct server *server) {
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        if (!window->maximized && !window->fullscreen) {
+        if (!window->maximized && !window->fullscreen && !place_shell_applet_popup(window)) {
             recover_floating_window(window);
         }
     }
@@ -3531,6 +3535,38 @@ static void map_window(struct window *window, struct window *parent_window,
     update_window_suspension(window);
 }
 
+/* Convert the shell's logical desktop coordinates to a placement that fits
+ * the named layout. Do not apply an output pixel scale a second time. */
+static bool place_shell_applet_popup(struct window *window) {
+    struct server *server = window->server;
+    int x, y;
+    if (!window->handle || !window->surface->mapped || server->locked
+            || !plasma_shell_applet_position(server->plasma_shell, window->surface, &x, &y)) {
+        return false;
+    }
+    struct output *output = window_output(server, x, y);
+    if (!output || !output->handle->enabled) return false;
+    struct wlr_box bounds;
+    wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+    if (bounds.width <= 0 || bounds.height <= 0) return false;
+    const struct wlr_box geometry = window_layout_box(window);
+    position_window(window,
+        bounds.x + display_relative_offset(x, bounds.x, bounds.width, geometry.width),
+        bounds.y + display_relative_offset(y, bounds.y, bounds.height, geometry.height));
+    return true;
+}
+
+static void shell_surface_changed(void *data, const struct wlr_surface *surface) {
+    struct server *server = data;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->surface != surface) continue;
+        place_shell_applet_popup(window);
+        sync_taskbar_window(window);
+        break;
+    }
+}
+
 static void finish_compartment_start(struct compartment_view *view, const char *reply) {
     if (view->startup_timer) {
         wl_event_source_remove(view->startup_timer);
@@ -3553,6 +3589,7 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
     const struct focus_target *target = parent_contents ? parent_contents->node.parent->node.data : NULL;
     map_window(window, target ? target->window : NULL,
         window->handle->requested.maximized, window->handle->requested.fullscreen);
+    place_shell_applet_popup(window);
     struct compartment_view *view = window->compartment_view;
     if (view && view->startup_timer) {
         const bool locked = window->server->locked;
@@ -5726,6 +5763,10 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
             return compartment_view_global(global);
         }
     }
+    bool plasma_shell_visible = false;
+    if (plasma_shell_filter_global(server->plasma_shell, client, global, &plasma_shell_visible)) {
+        return plasma_shell_visible;
+    }
     bool output_management_visible = false;
     if (output_management_filter_global(server->output_management, client, global, &output_management_visible)) {
         return output_management_visible;
@@ -6582,6 +6623,13 @@ int main(int argc, char *argv[]) {
             .authorized_client = private_shell_client,
             .locked = global_shortcuts_locked,
         };
+        const struct plasma_shell_host shell_host = {
+            .data = &server,
+            .authorized_client = private_shell_client,
+            .changed = shell_surface_changed,
+        };
+        server.plasma_shell = plasma_shell_create(server.display, &shell_host);
+        if (!server.plasma_shell) goto cleanup;
         server.global_shortcuts = global_shortcuts_create(server.display, &shortcuts_host);
         if (!server.global_shortcuts) {
             goto cleanup;
@@ -6893,6 +6941,8 @@ cleanup:
     server.kglobalaccel = NULL;
     global_shortcuts_destroy(server.global_shortcuts);
     server.global_shortcuts = NULL;
+    plasma_shell_destroy(server.plasma_shell);
+    server.plasma_shell = NULL;
     output_management_destroy(server.output_management);
     if (backend) {
         wlr_backend_destroy(backend);

@@ -174,6 +174,27 @@ priority are ordered by name after those with a priority. The session log
 records the complete order published to Plasma after output changes. The compositor publishes
 display names and their order without changing saved Plasma panel settings.
 
+### Plasma shell surface contract
+
+Carabiner keeps window placement, focus and output policy in the compositor.
+The supervised Lavender shell receives the KDE Plasma Shell metadata
+protocol on its existing private connection; ordinary clients and guests
+do not. Applet popup positions use logical desktop coordinates and are
+bounded to a connected output. Normal app windows keep normal placement;
+panel reservation and stacking still use layer-shell.
+
+Built-in shell surfaces and extension UI should reuse Rainbow's plugin API
+for UI data and actions. This protocol adapter is below that API: it adds
+neither a new plugin format nor direct compositor access for plugins. The
+host is responsible for policy checks on any extension action.
+
+The wire definition is vendored from KDE plasma-wayland-protocols commit
+`cd65734cccdf2c60b2e446b0e6416400e697755d`, retaining its license header.
+This slice handles applet popup placement, not every KDE surface role.
+Acceptance on Fedora 45: compare Kickoff, clock, and a tray flyout at
+100% and 150%, including a second output; check dismissal and verify
+the ordinary-client registry does not expose this protocol.
+
 ## Session and integration boundaries
 
 The current compositor has basic window placement and click-to-focus. The

@@ -208,10 +208,25 @@ input_method_code = custom_target(
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+plasma_shell_xml = files('protocols/plasma-shell.xml')
+plasma_shell_header = custom_target(
+  'plasma-shell-server-header',
+  input: plasma_shell_xml,
+  output: 'plasma-shell-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+plasma_shell_code = custom_target(
+  'plasma-shell-code',
+  input: plasma_shell_xml,
+  output: 'plasma-shell-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 executable(
   'mytop-compositor',
   ['main.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
-   'window_capture.c', 'output_config.c', 'output_order.c', 'output_management.c',
+   'window_capture.c', 'output_config.c', 'output_order.c', 'output_management.c', 'plasma_shell.c',
+   plasma_shell_header, plasma_shell_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'virtual_keyboard.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
@@ -225,6 +240,15 @@ executable(
 
 # Protocol tests on wlroots' headless backend. Run with `meson test`.
 test_c_args = ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L']
+plasma_shell_test = executable(
+  'test-plasma-shell',
+  ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_code],
+  dependencies: [wayland_server, wayland_client, wlroots],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('plasma-shell', plasma_shell_test, timeout: 30)
+
 output_management_test = executable(
   'test-output-management',
   ['tests/test_output_management.c', 'output_management.c']

@@ -4,7 +4,7 @@ Name:           mytop-compositor
 Version:        0.1
 Release:        %{build_release}.unstable%{?dist}
 Summary:        Mytop native Wayland compositor
-License:        GPL-3.0-only AND MIT-CMU
+License:        GPL-3.0-only AND MIT-CMU AND LGPL-2.1-or-later
 URL:            https://github.com/mytop-project/mytop-compositor
 Source0:        compositor.tar.gz
 # Session sources: the shared launcher and LXQt/sway entries are in this repository (session/);
@@ -228,7 +228,7 @@ fi
 %endif
 
 %files
-%license LICENSE protocols/MIT-CMU.txt
+%license LICENSE protocols/MIT-CMU.txt protocols/LGPL-2.1-or-later.txt
 %doc README.md
 %{_bindir}/mytop-compositor
 
