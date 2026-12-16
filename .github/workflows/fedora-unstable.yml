@@ -455,6 +455,12 @@ jobs:
           test -r /usr/share/wayland-sessions/mytop-native-lxqt.desktop
           test -r "/usr/lib/systemd/user/$agent.service"
           test -x /usr/bin/mytop-containers
+          if test -f "$GITHUB_WORKSPACE/containers/desktop/rainbow-environment-manager.svg"; then
+            grep -Fx 'Icon=rainbow-environment-manager' /usr/share/applications/mytop-containers.desktop
+            icon=/usr/share/icons/hicolor/scalable/apps/rainbow-environment-manager.svg
+            test -s "$icon"
+            test "$(rpm -qf --qf '%{NAME}' "$icon")" = rainbow-environment-tools
+          fi
           runtime=$(mktemp -d)
           install -d -m 0700 "$runtime/$agent" "$runtime/home"
           export HOME="$runtime/home"

@@ -182,6 +182,13 @@ cp %{SOURCE2} wlroots/protocol/
 %meson_install
 %make_install -C session PREFIX=%{_prefix}
 %make_install -C container-desktop/desktop PREFIX=%{_prefix}
+# The historical A4 fixture predates the manager icon.
+: > environment-icon.files
+if test -f container-desktop/desktop/rainbow-environment-manager.svg; then
+    icon=%{_datadir}/icons/hicolor/scalable/apps/rainbow-environment-manager.svg
+    test -s "%{buildroot}$icon"
+    printf '%s\n' "$icon" > environment-icon.files
+fi
 # Preserve the desktop-entry ID for existing launchers, but update its visible label.
 sed -i 's/^Name=.*/Name=Rainbow Environment Manager/' \
     %{buildroot}%{_datadir}/applications/mytop-containers.desktop
@@ -290,7 +297,7 @@ fi
 %endif
 %endif
 
-%files -n rainbow-environment-tools
+%files -n rainbow-environment-tools -f environment-icon.files
 %license container-desktop/LICENSE
 %{_bindir}/mytop-containers
 %{_datadir}/applications/mytop-containers.desktop
