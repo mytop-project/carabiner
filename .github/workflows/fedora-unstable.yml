@@ -514,7 +514,7 @@ jobs:
           if test "$(rpm -E '%fedora')" = 44; then
             test ! -e /usr/lib/lavender/share/applications/mytop-containers.desktop
             test ! -e /usr/bin/rainbow-environment-manager
-            grep -Fx 'Exec="/usr/bin/mytop-containers"' /usr/share/applications/mytop-containers.desktop
+            grep -Fx 'Exec=/usr/bin/mytop-containers' /usr/share/applications/mytop-containers.desktop
           fi
           runtime=$(mktemp -d)
           install -d -m 0700 "$runtime/$agent" "$runtime/home"

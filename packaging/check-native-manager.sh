@@ -14,7 +14,7 @@ test "$(rpm -qf --qf '%{NAME}' "$private")" = lavender-containers
 test "$(rpm -qf --qf '%{NAME}' "$system")" = rainbow-environment-tools
 grep -Fx 'Exec=/usr/bin/rainbow-environment-manager' "$private"
 grep -Fx 'Exec=/usr/bin/mytop-containers --legacy' "$private"
-grep -Fx 'Exec="/usr/bin/mytop-containers"' "$system"
+grep -Fx 'Exec=/usr/bin/mytop-containers' "$system"
 test -x /usr/bin/mytop-containers
 test -x /usr/libexec/rainbow-environment-manager-legacy
 grep -Fx 'Exec=/usr/bin/mytop-containers --legacy' "$system"
@@ -46,7 +46,12 @@ target = 'assert app.get_executable() == "/usr/bin/rainbow-environment-manager"'
 binary = 'assert os.readlink(f"/proc/{pid}/exe") == app.get_executable()'
 launch = "assert app.launch([], None)"
 assert all(pinned.count(s) == 1 for s in (private, target, binary, launch))
-pinned = pinned.replace(private, 'assert app.get_filename() == "/usr/share/applications/mytop-containers.desktop"')
+pinned = pinned.replace(private, """print(
+    "stock launcher:", repr(app.get_filename()), repr(app.get_executable()), repr(app.get_commandline()),
+    "XDG_DATA_DIRS:", repr(os.environ.get("XDG_DATA_DIRS")),
+    "XDG_CURRENT_DESKTOP:", repr(os.environ.get("XDG_CURRENT_DESKTOP")), flush=True)
+assert app.get_filename() == "/usr/share/applications/mytop-containers.desktop"
+assert app.should_show()""")
 pinned = pinned.replace(target, 'assert app.get_executable() == "/usr/bin/mytop-containers"')
 pinned = pinned.replace(binary, 'assert os.readlink(f"/proc/{pid}/exe") == "/usr/bin/rainbow-environment-manager"')
 pinned = pinned.replace(launch, 'if os.environ.get("CHECK_OLD_EXEC_PIN") == "1":\n    subprocess.Popen(["/usr/bin/mytop-containers"])\nelse:\n    assert app.launch([], None)')
