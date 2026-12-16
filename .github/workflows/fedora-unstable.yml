@@ -252,7 +252,7 @@ jobs:
             desktop_args=(--define "with_lavender_desktop 1"
               --define "lavender_desktop_plasma $LAVENDER_DESKTOP_PLASMA"
               --define "lavender_desktop_qt $LAVENDER_DESKTOP_QT_SERIES"
-              --define "lavender_desktop_qt_next $qt_next")
+              --define "lavender_desktop_qt_next $qt_next" --define "lavender_atl_version_release $LAVENDER_ATL_VERSION_RELEASE")
           fi
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
             --define "with_lavender_session $lavender_session" "${desktop_args[@]}" \
@@ -336,6 +336,42 @@ jobs:
             "$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT" "$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" \
             >> repository/source-revisions.txt
           printf 'lavender-containers %s\n' "$LAVENDER_DESKTOP_MANAGER_REV" >> repository/source-revisions.txt
+          (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
+          createrepo_c --update repository
+      - name: Include the verified Fedora 45 ATL RPM
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          api=https://api.github.com/repos/bi0shacker001/android_translation_layer/actions
+          get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          get "runs/$LAVENDER_ATL_RUN" | jq -e --arg sha "$LAVENDER_ATL_SOURCE" '
+            .head_sha == $sha and .head_branch == "develop" and
+            .event == "workflow_dispatch" and .conclusion == "success" and
+            .path == ".github/workflows/atl-fedora.yml" and
+            .head_repository.full_name == "bi0shacker001/android_translation_layer"'
+          get "artifacts/$LAVENDER_ATL_ARTIFACT" | jq -e \
+            --arg sha "$LAVENDER_ATL_SOURCE" --argjson run "$LAVENDER_ATL_RUN" \
+            --arg digest "sha256:$LAVENDER_ATL_ARCHIVE_SHA256" '
+            (.expired | not) and .name == "atl-fedora-45-x86_64-test-rpm" and
+            .digest == $digest and .workflow_run.id == $run and .workflow_run.head_sha == $sha'
+          get "artifacts/$LAVENDER_ATL_ARTIFACT/zip" > "$tmp/atl.zip"
+          printf '%s  %s\n' "$LAVENDER_ATL_ARCHIVE_SHA256" "$tmp/atl.zip" | sha256sum -c
+          rpm="onii-atl-$LAVENDER_ATL_VERSION_RELEASE.x86_64.rpm"
+          unzip -p "$tmp/atl.zip" "$rpm" > "$tmp/$rpm"
+          test "$(unzip -p "$tmp/atl.zip" source-revision.txt)" = "$LAVENDER_ATL_SOURCE"
+          printf '%s  %s\n' "$LAVENDER_ATL_RPM_SHA256" "$tmp/$rpm" | sha256sum -c
+          test "$(rpm -qp --qf '%{NAME} %{EPOCHNUM} %{VERSION}-%{RELEASE} %{ARCH}' "$tmp/$rpm")" \
+            = "onii-atl 0 $LAVENDER_ATL_VERSION_RELEASE x86_64"
+          cp "$tmp/$rpm" repository/
+          printf 'onii-atl %s\nonii-atl-run %s\nonii-atl-artifact %s\nonii-atl-rpm-sha256 %s\n' \
+            "$LAVENDER_ATL_SOURCE" "$LAVENDER_ATL_RUN" "$LAVENDER_ATL_ARTIFACT" "$LAVENDER_ATL_RPM_SHA256" \
+            >> repository/source-revisions.txt
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
       - name: Stage pinned Fedora 45 release for in-place RPM upgrade
@@ -432,6 +468,10 @@ jobs:
                 "rainbow-virtd-0.2-$release" "rainbow-virtd-vm-0.2-$release"
               rpm -q --requires "$target" | grep -Fx "lavender-containers = 0.1.1-$release"
               rpm -V lavender-containers
+              rpm -q --requires "$target" | grep -Fx "onii-atl = $LAVENDER_ATL_VERSION_RELEASE"
+              rpm -q "onii-atl-$LAVENDER_ATL_VERSION_RELEASE.x86_64"
+              rpm -V onii-atl
+              /usr/bin/android-translation-layer --help | grep -i usage
               grep -Fx 'Name=Rainbow Environment Manager' /usr/share/applications/mytop-containers.desktop
               test -x /usr/bin/mytop-containers
               test -r /usr/lib/systemd/user/rainbow-virtd.service

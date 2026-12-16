@@ -116,6 +116,7 @@ Requires:       rainbow-environment-tools = %{version}-%{release}
 Requires:       lavender-containers = 0.1.1-%{release}
 Requires:       rainbow-virtd = 0.2-%{release}
 Requires:       rainbow-virtd-vm = 0.2-%{release}
+Requires:       onii-atl = %{lavender_atl_version_release}
 
 %description -n onii-lavender-desktop
 Install this package to select the compatible Lavender session, workspace
