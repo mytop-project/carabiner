@@ -173,7 +173,7 @@ jobs:
           test "$(git -C controls rev-parse HEAD)" = "$LAVENDER_DESKTOP_MANAGER_REV"
           spec=controls/packaging/lavender-containers/lavender-containers.spec
           mapfile -t deps < <(sed -n 's/^BuildRequires:[[:space:]]*//p' "$spec")
-          dnf -y install "${deps[@]}" "qt6-qtbase-devel-$LAVENDER_DESKTOP_QT_SERIES.*" "qt6-qtdeclarative-devel-$LAVENDER_DESKTOP_QT_SERIES.*"
+          dnf -y install jq "${deps[@]}" "qt6-qtbase-devel-$LAVENDER_DESKTOP_QT_SERIES.*" "qt6-qtdeclarative-devel-$LAVENDER_DESKTOP_QT_SERIES.*"
           top="$RUNNER_TEMP/manager-rpmbuild"
           mkdir -p "$top/SOURCES" repository
           git -C controls archive --prefix=lavender-containers-0.1.1/ \
