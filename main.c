@@ -455,6 +455,7 @@ struct window {
     struct window *xwayland_popup_parent;
     bool xwayland_activated;
     struct wl_listener associate, dissociate, request_configure, set_geometry, set_override_redirect, tree_destroy;
+    struct wl_listener request_skip_taskbar;
 #endif
 };
 
@@ -2951,6 +2952,11 @@ static struct output *window_output(struct server *server, double x, double y) {
 
 static bool task_in_scope(const struct window *window) {
     const struct server *server = window->server;
+#if WLR_HAS_XWAYLAND
+    if (window->xsurface && window->xsurface->skip_taskbar) {
+        return false;
+    }
+#endif
     return server->taskbar && server->panel_client && !server->locked
         && window->workspace == server->workspace && window->surface->mapped
         && !plasma_shell_is_applet_popup(server->plasma_shell, window->surface);
@@ -4192,6 +4198,7 @@ static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
     wl_list_remove(&window->request_resize.link);
     wl_list_remove(&window->set_geometry.link);
     wl_list_remove(&window->set_override_redirect.link);
+    wl_list_remove(&window->request_skip_taskbar.link);
     free(window);
 }
 
@@ -4255,6 +4262,15 @@ static void xwayland_request_resize(struct wl_listener *listener, void *data) {
     }
 }
 
+static void xwayland_request_skip_taskbar(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_skip_taskbar);
+    // wlroots updates skip_taskbar before emitting the request signal.
+    if (!wl_list_empty(&window->mapped_link)) {
+        sync_taskbar_window(window);
+    }
+}
+
 static void new_xwayland_surface(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_xwayland_surface);
     struct wlr_xwayland_surface *surface = data;
@@ -4281,6 +4297,8 @@ static void new_xwayland_surface(struct wl_listener *listener, void *data) {
     listen_wayland(&surface->events.set_class, &window->app_id_changed, window_app_id_changed);
     listen_wayland(&surface->events.set_geometry, &window->set_geometry, xwayland_set_geometry);
     listen_wayland(&surface->events.set_override_redirect, &window->set_override_redirect, xwayland_override_redirect_changed);
+    listen_wayland(&surface->events.request_skip_taskbar, &window->request_skip_taskbar,
+        xwayland_request_skip_taskbar);
 }
 #endif
 
