@@ -494,3 +494,18 @@ the first frame after wake shows only the lock screen or a blank background.
 Unlock and confirm that layout, scale and running applications are restored.
 A newly attached display can wait until unlock. A wake-commit failure
 leaves that output off and reports the display name in the session log.
+
+### Tablet window chooser
+
+When Carabiner reports tablet mode, swipe inward from the middle half of the
+current touchscreen output's left edge to open the workspace window chooser.
+The gesture must start in the first 12 logical pixels and move inward at least
+72 logical pixels within 650 ms. The narrow start strip is reserved while in
+tablet mode: touches that begin there do not reach apps, even if the swipe is
+not recognized. Desktop posture and the keyboard shortcut are unchanged.
+
+Tap a window to switch, swipe vertically to move through the list, or tap
+outside the list to dismiss it. The chooser is compositor-drawn and doesn't
+capture app contents. It needs at least two eligible windows on the current
+workspace. The edge is currently fixed; this does not add a bindable gesture
+or a new privileged interface.
