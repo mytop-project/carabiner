@@ -760,6 +760,16 @@ static void cancel_switcher(struct server *server) {
     }
 }
 
+static void cancel_switcher_for_window(struct window *window) {
+    struct server *server = window->server;
+    for (size_t i = 0; i < server->switcher_count; i++) {
+        if (server->switcher_windows[i] == window) {
+            cancel_switcher(server);
+            return;
+        }
+    }
+}
+
 static void cancel_layout_gestures(struct server *server) {
     cancel_switcher(server);
     clear_pointer_constraint(server);
@@ -1474,7 +1484,7 @@ static void finish_window_grab(struct server *server) {
 
 static void minimize_window(struct window *window) {
     struct server *server = window->server;
-    cancel_switcher(server);
+    cancel_switcher_for_window(window);
     if (server->locked || !window_visible(window) || !window->surface->mapped) {
         return;
     }
@@ -3621,7 +3631,7 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
 
 static void unmap_window(struct window *window) {
     struct server *server = window->server;
-    cancel_switcher(server);
+    cancel_switcher_for_window(window);
     struct window_share *share = share_for_window(server, window);
     if (share) {
         stop_capture(share);
@@ -3691,6 +3701,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
 static void window_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
+    cancel_switcher_for_window(window);
     struct window_share *share = share_for_window(window->server, window);
     if (share) {
         stop_capture(share);
@@ -4155,6 +4166,7 @@ static void xwayland_dissociate(struct wl_listener *listener, void *data) {
 static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
+    cancel_switcher_for_window(window);
     xwayland_detach(window);
     window->xsurface->data = NULL;
     wl_list_remove(&window->associate.link);
