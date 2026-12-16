@@ -113,16 +113,17 @@ Summary:        Onii Rainbow Lavender desktop with environment tools
 BuildArch:      noarch
 Requires:       lavender-session = %{version}-%{release}
 Requires:       rainbow-environment-tools = %{version}-%{release}
-Requires:       rainbow-virtd >= 0.2
-Requires:       rainbow-virtd-vm >= 0.2
+Requires:       lavender-containers = 0.1.1-%{release}
+Requires:       rainbow-virtd = 0.2-%{release}
+Requires:       rainbow-virtd-vm = 0.2-%{release}
 
 %description -n onii-lavender-desktop
 Install this package to select the compatible Lavender session, workspace
-and Carabiner compositor in a single transaction, together with the existing
+and Carabiner compositor in a single transaction, together with the native
 Environment Manager and Rainbow user-session daemon with local libvirt support.
 Stock KDE Plasma remains separate. Installing the packages does not create
-workloads or enable privileged services. An unreleased Settings-integrated
-manager is not included.
+workloads or enable privileged services. The legacy controls remain available
+as a separate launcher action.
 %endif
 %endif
 
