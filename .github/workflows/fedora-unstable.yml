@@ -475,6 +475,17 @@ jobs:
             sleep 0.1
           done
           XDG_RUNTIME_DIR="$runtime" "$agent" managed-container "$socket" | jq -e 'has("id") and .id == null'
+      - name: Test the optional installed Lavender observer
+        if: github.ref == 'refs/heads/qualify/lavender-session-observer'
+        run: |
+          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install lavender-session-observer
+          test -f /usr/lib/systemd/user/lavender-session-observer.service
+          test -f /usr/lib/systemd/user/lavender-session-observer.timer
+          test ! -e /usr/lib/systemd/user/timers.target.wants/lavender-session-observer.timer
+          python3 compositor/tests/test_lavender_session_observer.py
+      - name: Verify #995 installed compositor journal transport and normal exits
+        if: github.ref == 'refs/heads/qualify/lavender-session-observer'
+        run: python3 compositor/tests/test_session_lifecycle_journal.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ needs.sources.outputs.a4 == 'true' && 'lavender-management-a4-fedora-45-x86_64' || format('mytop-fedora-{0}-x86_64-unstable', matrix.fedora) }}
@@ -499,17 +510,6 @@ jobs:
         with:
           pattern: mytop-fedora-*-x86_64-unstable
           path: packages
-      - name: Test the optional installed Lavender observer
-        if: github.ref == 'refs/heads/qualify/lavender-session-observer'
-        run: |
-          dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 install lavender-session-observer
-          test -f /usr/lib/systemd/user/lavender-session-observer.service
-          test -f /usr/lib/systemd/user/lavender-session-observer.timer
-          test ! -e /usr/lib/systemd/user/timers.target.wants/lavender-session-observer.timer
-          python3 compositor/tests/test_lavender_session_observer.py
-      - name: Verify #995 installed compositor journal transport and normal exits
-        if: github.ref == 'refs/heads/qualify/lavender-session-observer'
-        run: python3 compositor/tests/test_session_lifecycle_journal.py
       - name: Prepare the DNF repository site
         run: |
           for release in 44 45; do
