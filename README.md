@@ -91,10 +91,13 @@ Don't enable both identifiers at the same time.
 
 The metapackage installs the matching Lavender session and Workspace,
 Carabiner (`onii-carabiner`), and Rainbow's shared session files
-(`rainbow-session-common`). It includes the current Rainbow Environment
-Manager (`rainbow-environment-tools`) and `rainbow-virtd` with its libvirt
-QEMU support (`rainbow-virtd-vm`). The manager is the existing preview UI;
-the future Settings-integrated manager is not part of this package.
+(`rainbow-session-common`). It includes the native Rainbow Environment
+Manager (`lavender-containers`) and `rainbow-virtd` with its libvirt
+QEMU support (`rainbow-virtd-vm`). The same desktop ID opens the Qt window
+in Lavender. Choose **Open legacy environment controls** for the dialog UI
+from `rainbow-environment-tools`. Other sessions retain their system entry.
+To upgrade an existing installation, run
+`sudo dnf --enable-repo=onii-rainbow-unstable upgrade onii-lavender-desktop`.
 Installation leaves the stock Plasma session, workloads, and executable
 paths intact. Normal upgrades replace the old `mytop` RPM names.
 
