@@ -113,6 +113,16 @@ Summary:        Onii Rainbow Lavender desktop with environment tools
 BuildArch:      noarch
 Requires:       lavender-session = %{version}-%{release}
 Requires:       rainbow-environment-tools = %{version}-%{release}
+# Everyday desktop parts that stock Plasma installs through its group but that
+# no Plasma package requires: Bluetooth (bluedevil), display settings and the
+# monitor OSD (kscreen, which works through Carabiner's output management),
+# the file manager (Dolphin) and the Network applet. Power Devil is already
+# required by plasma-workspace; it is named here so it cannot be dropped.
+Requires:       bluedevil
+Requires:       dolphin
+Requires:       kscreen
+Requires:       plasma-nm
+Requires:       powerdevil
 Requires:       lavender-containers = 0.1.1-%{release}
 Requires:       rainbow-virtd = 0.2-%{release}
 Requires:       rainbow-virtd-vm = 0.2-%{release}

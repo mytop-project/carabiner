@@ -463,6 +463,8 @@ jobs:
             fi
             if test "$target" = onii-lavender-desktop; then
               rpm -q onii-lavender-desktop lavender-session rainbow-session-common onii-carabiner rainbow-environment-tools rainbow-virtd rainbow-virtd-vm
+              rpm -q bluedevil dolphin kscreen plasma-nm powerdevil plasma-pa
+              test -e /usr/share/applications/org.kde.dolphin.desktop
               release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.unstable.fc45"
               rpm -q "lavender-containers-0.1.1-$release" "rainbow-environment-tools-0.1-$release" \
                 "rainbow-virtd-0.2-$release" "rainbow-virtd-vm-0.2-$release"
