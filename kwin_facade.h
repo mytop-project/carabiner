@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <wayland-server-core.h>
 
+#include "nightlight.h"
+
 // The few org.kde.KWin objects the Plasma shell queries at startup (audit
 // section 2 and item G3), answered by the compositor from state it really
 // has. Everything else KWin offers on this name is deliberately absent:
@@ -38,6 +40,8 @@ struct kwin_facade_callbacks {
     void (*nightlight_status)(void *data, struct kwin_facade_nightlight *status);
     void (*nightlight_inhibit_changed)(void *data, bool inhibited);
     void (*nightlight_preview)(void *data, uint32_t kelvin);   // 0 stops the preview
+    // Sunrise and sunset from the Night Time service (org.kde.NightTime); called on every refresh.
+    void (*nightlight_schedule)(void *data, const struct nightlight_schedule *schedule);
     // org.kde.KWin.reconfigure(): settings files changed.
     void (*reconfigure)(void *data);
 };

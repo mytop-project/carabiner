@@ -23,7 +23,7 @@ struct kwin_facade {
     sd_event *event;
     sd_bus_slot *kwin_slot, *tablet_slot;
     bool announced_available, announced_mode, announced_showing;
-    sd_bus_slot *nightlight_slot, *owner_slot;
+    sd_bus_slot *nightlight_slot, *owner_slot, *schedule_slot;
     struct kwin_facade_nightlight announced_nightlight;
     struct { uint32_t cookie; char *sender; } *inhibitions;
     size_t inhibition_count;
@@ -278,12 +278,98 @@ static const sd_bus_vtable nightlight_vtable[] = {
     SD_BUS_VTABLE_END,
 };
 
+// The Night Time service (knighttimed) publishes sunrise and sunset. We
+// subscribe, and again whenever the service appears on the bus.
+#define NIGHTTIME_SERVICE "org.kde.NightTime"
+#define NIGHTTIME_PATH "/org/kde/NightTime/Manager"
+#define NIGHTTIME_INTERFACE "org.kde.NightTime.Manager"
+
+// Reads an a{sv} whose "Schedule" entry is (sv) holding "dynamic" and a(xxxxx).
+static bool read_night_schedule(sd_bus_message *m, struct nightlight_schedule *out) {
+    bool found = false;
+    out->count = 0;
+    if (sd_bus_message_enter_container(m, 'a', "{sv}") < 0) {
+        return false;
+    }
+    while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+        const char *key = NULL;
+        if (sd_bus_message_read(m, "s", &key) < 0) {
+            return false;
+        }
+        if (key && !strcmp(key, "Schedule") && sd_bus_message_enter_container(m, 'v', "(sv)") > 0) {
+            const char *kind = NULL;
+            if (sd_bus_message_enter_container(m, 'r', "sv") > 0 && sd_bus_message_read(m, "s", &kind) >= 0
+                    && sd_bus_message_enter_container(m, 'v', "a(xxxxx)") > 0
+                    && sd_bus_message_enter_container(m, 'a', "(xxxxx)") > 0) {
+                int64_t v[5];
+                while (sd_bus_message_read(m, "(xxxxx)", &v[0], &v[1], &v[2], &v[3], &v[4]) > 0) {
+                    if (out->count < NIGHTLIGHT_MAX_DAYS) {
+                        out->days[out->count++] = (struct nightlight_day){
+                            .noon = v[0], .morning_start = v[1], .morning_end = v[2],
+                            .evening_start = v[3], .evening_end = v[4]};
+                    }
+                }
+                sd_bus_message_exit_container(m);   // a
+                sd_bus_message_exit_container(m);   // v
+                found = true;
+            }
+            sd_bus_message_exit_container(m);       // r
+            sd_bus_message_exit_container(m);       // v
+        } else {
+            sd_bus_message_skip(m, "v");
+        }
+        sd_bus_message_exit_container(m);           // e
+    }
+    sd_bus_message_exit_container(m);               // a
+    return found;
+}
+
+static void deliver_schedule(struct kwin_facade *facade, sd_bus_message *m) {
+    struct nightlight_schedule schedule;
+    if (read_night_schedule(m, &schedule) && facade->callbacks.nightlight_schedule) {
+        facade->callbacks.nightlight_schedule(facade->callbacks.data, &schedule);
+    }
+}
+
+static int subscribed(sd_bus_message *reply, void *userdata, sd_bus_error *error) {
+    (void)error;
+    if (sd_bus_message_is_method_error(reply, NULL) <= 0) {
+        deliver_schedule(userdata, reply);
+    }
+    return 0;
+}
+
+static void subscribe_night_time(struct kwin_facade *facade) {
+    sd_bus_message *call = NULL;
+    if (sd_bus_message_new_method_call(facade->bus, &call, NIGHTTIME_SERVICE, NIGHTTIME_PATH,
+            NIGHTTIME_INTERFACE, "Subscribe") < 0) {
+        return;
+    }
+    if (sd_bus_message_open_container(call, 'a', "{sv}") >= 0 && sd_bus_message_close_container(call) >= 0) {
+        sd_bus_call_async(facade->bus, NULL, call, subscribed, facade, 5 * 1000000ULL);
+    }
+    sd_bus_message_unref(call);
+}
+
+static int schedule_refreshed(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    deliver_schedule(userdata, m);
+    return 0;
+}
+
 // An inhibition ends when the client that took it leaves the bus.
 static int owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     (void)error;
     struct kwin_facade *facade = userdata;
     const char *name, *old_owner, *new_owner;
-    if (sd_bus_message_read(m, "sss", &name, &old_owner, &new_owner) < 0 || *new_owner || !*old_owner) {
+    if (sd_bus_message_read(m, "sss", &name, &old_owner, &new_owner) < 0) {
+        return 0;
+    }
+    if (!strcmp(name, NIGHTTIME_SERVICE) && *new_owner) {
+        subscribe_night_time(facade);
+        return 0;
+    }
+    if (*new_owner || !*old_owner) {
         return 0;
     }
     const bool was = facade->inhibition_count > 0;
@@ -338,7 +424,9 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
             || sd_bus_add_object_vtable(facade->bus, &facade->nightlight_slot, NIGHTLIGHT_PATH, NIGHTLIGHT_INTERFACE,
                 nightlight_vtable, facade) < 0
             || sd_bus_match_signal(facade->bus, &facade->owner_slot, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                "org.freedesktop.DBus", "NameOwnerChanged", owner_changed, facade) < 0) {
+                "org.freedesktop.DBus", "NameOwnerChanged", owner_changed, facade) < 0
+            || sd_bus_match_signal(facade->bus, &facade->schedule_slot, NIGHTTIME_SERVICE, NIGHTTIME_PATH,
+                NIGHTTIME_INTERFACE, "Refreshed", schedule_refreshed, facade) < 0) {
         kwin_facade_destroy(facade);
         return NULL;
     }
@@ -349,6 +437,7 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
         return NULL;
     }
     bus_ready(-1, 0, facade);
+    subscribe_night_time(facade);
     return facade;
 }
 
@@ -382,6 +471,7 @@ void kwin_facade_destroy(struct kwin_facade *facade) {
     sd_bus_slot_unref(facade->tablet_slot);
     sd_bus_slot_unref(facade->nightlight_slot);
     sd_bus_slot_unref(facade->owner_slot);
+    sd_bus_slot_unref(facade->schedule_slot);
     for (size_t i = 0; i < facade->inhibition_count; i++) {
         free(facade->inhibitions[i].sender);
     }

@@ -336,16 +336,17 @@ frees it. Night Light follows the `[NightColor]` group of `~/.config/kwinrc`
 one. Carabiner serves `org.kde.KWin.NightLight` (`inhibit`, `uninhibit`,
 `preview`, `stopPreview` and the status properties) and
 `org.kde.KWin.reconfigure`, which the Night Light settings page calls after
-writing the file. Day and night mode uses fixed times (night 20:00 to 07:00,
-half-hour transitions) until the sunrise and sunset schedule from the Night
-Time service is wired in.
+writing the file. Day and night mode follows the sunrise and sunset schedule
+from the Night Time service (`org.kde.NightTime`, started with the session).
+Until that service answers it uses fixed times (night 20:00 to 07:00,
+half-hour transitions).
 The Print key saves a picture of the display under the pointer to
 `~/Pictures/Screenshots/Screenshot_DATE_TIME.png`. Carabiner starts
 `/usr/libexec/mytop-screenshot` (or the program named by `--screenshot-tool`)
 on a private connection; that connection alone sees the capture protocols
 (`ext-image-copy-capture`), so no other client can take screenshots through
-this path. A program registered for Print with the global shortcut service
-(Spectacle) takes the key first.
+this path. The built-in Print key comes before the global shortcut service,
+so it wins over Spectacle if both are installed.
 The panel's Show Desktop button works through `org.kde.KWin` (`showDesktop`,
 `showingDesktop`): every window on the workspace is minimized and the same
 windows return when it is toggled off.

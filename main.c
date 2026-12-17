@@ -7448,6 +7448,12 @@ static void facade_nightlight_preview(void *data, uint32_t kelvin) {
     nightlight_apply(server, false);
 }
 
+static void facade_nightlight_schedule(void *data, const struct nightlight_schedule *schedule) {
+    struct server *server = data;
+    server->nightlight_schedule = *schedule;
+    nightlight_apply(server, false);
+}
+
 static void facade_reconfigure(void *data) {
     struct server *server = data;
     nightlight_reload(server);
@@ -7817,6 +7823,7 @@ int main(int argc, char *argv[]) {
             .nightlight_status = facade_nightlight_status,
             .nightlight_inhibit_changed = facade_nightlight_inhibit_changed,
             .nightlight_preview = facade_nightlight_preview,
+            .nightlight_schedule = facade_nightlight_schedule,
             .reconfigure = facade_reconfigure,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
