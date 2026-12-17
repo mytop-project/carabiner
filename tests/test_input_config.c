@@ -81,7 +81,8 @@ int main(void) {
     // Laptop panels target 125 dpi. External monitors use a separate target.
     CHECK(mytop_recommended_scale(286, 179, 2560, 1600, true) == 1.80f);
     CHECK(mytop_recommended_scale(286, 179, 1920, 1200, true) == 1.35f);
-    CHECK(mytop_recommended_scale(286, 179, 1920, 1200, false) == 1.75f);
+    // External outputs keep at least 800 logical pixels; 1200 / 800 caps this at 1.50.
+    CHECK(mytop_recommended_scale(286, 179, 1920, 1200, false) == 1.50f);
     CHECK(mytop_recommended_scale(527, 296, 1920, 1080, false) == 1.0f);      // 24" monitor
     CHECK(mytop_recommended_scale(597, 336, 3840, 2160, false) == 1.70f);   // dense external 27" 4K
     CHECK(mytop_recommended_scale(0, 0, 1920, 1080, true) == 1.0f);           // size unknown
