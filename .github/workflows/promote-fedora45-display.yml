@@ -1,0 +1,71 @@
+name: Promote Fedora 45 display RPMs
+on:
+  workflow_dispatch:
+
+# Share the existing Unstable publication lock; do not move Unstable.
+concurrency:
+  group: fedora-unstable-refs/heads/unstable
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  pages: write
+  id-token: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Verify qualification and artifact identities
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          test "$(gh api "repos/$repo/actions/runs/50143716883" --jq .head_sha)" = '6b99d8085c51c5587d3328a543e64dc1dc1eb604'
+          test "$(gh api "repos/$repo/actions/jobs/154622770882" --jq '[.run_id,.name,.conclusion]|@tsv')" = $'50143716883\trpm (45)\tsuccess'
+          test "$(gh api "repos/$repo/actions/runs/50133487325" --jq '[.head_sha,.conclusion]|@tsv')" = $'e264d19280ea6f136629a764eaf04a93deb9cb0d\tsuccess'
+          test "$(gh api "repos/$repo/actions/artifacts/17157857910" --jq '[.workflow_run.id,.name,.expired]|@tsv')" = $'50143716883\tmytop-fedora-45-x86_64-unstable\tfalse'
+          test "$(gh api "repos/$repo/actions/artifacts/17152727531" --jq '[.workflow_run.id,.name,.expired]|@tsv')" = $'50133487325\tgithub-pages\tfalse'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50133487325
+          artifact-ids: 17152727531
+          path: previous
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50143716883
+          artifact-ids: 17157857910
+          path: fedora45
+      - name: Replace only Fedora 45 in the last published site
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir site
+          tar -xf previous/artifact.tar -C site
+          base=https://mytop-project.github.io/carabiner/unstable
+          for release in 44 45; do
+            curl --fail --silent --show-error --location --retry 3 \
+              "$base/$release/x86_64/repodata/repomd.xml" \
+              | cmp - "site/unstable/$release/x86_64/repodata/repomd.xml"
+          done
+          test -f fedora45/repodata/repomd.xml
+          test "$(find fedora45 -type f -name 'onii-carabiner-0.1-166.1.unstable.fc45.x86_64.rpm' | wc -l)" = 1
+          test "$(find fedora45 -type f -name 'onii-lavender-desktop-0.1-166.1.unstable.fc45.*.rpm' | wc -l)" = 1
+          rm -r site/unstable/45/x86_64
+          mkdir site/unstable/45/x86_64
+          cp -a fedora45/. site/unstable/45/x86_64/
+          sha256sum site/unstable/{44,45}/x86_64/repodata/repomd.xml
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
+        with:
+          path: site
+      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        id: deployment
