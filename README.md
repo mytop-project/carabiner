@@ -353,6 +353,7 @@ windows return when it is toggled off.
 Dragging a tiled window away from its half restores its earlier size under the pointer.
 Dropping a dragged window within 8 px of a display's left or right edge
 tiles it to that half; dropping it at the top edge maximizes it, as in Plasma.
+A translucent rectangle previews the target while the window is dragged.
 Super+Shift+Right and Super+Shift+Left move the focused window, including fullscreen games, to the next or previous enabled display in layout order. Displays are
 ordered left to right and top to bottom when aligned, with wraparound at either
 end.

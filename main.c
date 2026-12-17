@@ -267,6 +267,7 @@ struct server {
     uint64_t last_activity_ms;
     struct form_factor *form_factor;
     struct auto_rotate *auto_rotate;
+    struct wlr_scene_rect *snap_preview;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -611,6 +612,8 @@ static void reset_portal_for_output_change(struct server *server) {
 }
 static void update_portal_indicators(struct server *server);
 static void start_screenshot(struct server *server);
+static void update_snap_preview(struct server *server);
+static void hide_snap_preview(struct server *server);
 
 static struct wlr_box window_layout_box(const struct window *window) {
     struct wlr_box box = window->ops->get_geometry(window);
@@ -1547,6 +1550,7 @@ static void update_window_suspension(struct window *window) {
 }
 
 static void finish_window_grab(struct server *server) {
+    hide_snap_preview(server);
     struct window *window = server->grabbed_window;
     if (window && window->handle && server->resize_edges && window->surface->mapped) {
         window->resize_final_serial = wlr_xdg_toplevel_set_resizing(window->handle, false);
@@ -6081,6 +6085,7 @@ static void pointer_motion(struct server *server, uint32_t time) {
         position_window(server->grabbed_window,
             layout_coordinate(server->cursor->x - server->move_offset_x),
             layout_coordinate(server->cursor->y - server->move_offset_y));
+        update_snap_preview(server);
         return;
     }
     struct wlr_surface *surface = NULL;
@@ -6161,32 +6166,75 @@ static void cursor_absolute_motion(struct wl_listener *listener, void *data) {
 
 // Dropping a window on a screen edge, as in Plasma: the left or right edge
 // tiles it to that half, the top edge maximizes it. The edge is the outer
-// few pixels of the display's usable area under the pointer.
+// few pixels of the display's usable area under the pointer. While the window
+// is dragged, a translucent rectangle shows where it would go.
 #define SNAP_EDGE_PX 8
 
-static void snap_released_window(struct server *server) {
+enum snap_zone { SNAP_NONE, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP };
+
+static enum snap_zone snap_zone_at_pointer(struct server *server, struct output **output_out) {
     struct window *window = server->grabbed_window;
     if (!window || server->resize_edges || window->fullscreen || window->maximized || !window->surface->mapped
             || window->workspace != server->workspace) {
-        return;
+        return SNAP_NONE;
     }
     struct output *output = usable_window_output(server, server->cursor->x, server->cursor->y);
     if (!output || output->usable.width <= 0 || output->usable.height <= 0) {
-        return;
+        return SNAP_NONE;
     }
     const struct wlr_box area = output->usable;
     const double x = server->cursor->x, y = server->cursor->y;
     if (x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height) {
+        return SNAP_NONE;
+    }
+    *output_out = output;
+    if (x < area.x + SNAP_EDGE_PX) return SNAP_LEFT;
+    if (x >= area.x + area.width - SNAP_EDGE_PX) return SNAP_RIGHT;
+    if (y < area.y + SNAP_EDGE_PX && window->ops->set_maximized) return SNAP_TOP;
+    return SNAP_NONE;
+}
+
+static void hide_snap_preview(struct server *server) {
+    if (server->snap_preview) {
+        wlr_scene_node_set_enabled(&server->snap_preview->node, false);
+    }
+}
+
+static void update_snap_preview(struct server *server) {
+    struct output *output = NULL;
+    const enum snap_zone zone = snap_zone_at_pointer(server, &output);
+    if (zone == SNAP_NONE) {
+        hide_snap_preview(server);
         return;
     }
-    // Keep the window on the display the pointer is on, then tile or maximize.
-    if (x < area.x + SNAP_EDGE_PX) {
+    if (!server->snap_preview) {
+        const float color[4] = {0.07f, 0.17f, 0.31f, 0.35f};   // premultiplied blue
+        server->snap_preview = wlr_scene_rect_create(server->layers[OVERLAY], 0, 0, color);
+        if (!server->snap_preview) {
+            return;
+        }
+    }
+    const struct wlr_box area = output->usable;
+    const int half = area.width / 2;
+    const int x = zone == SNAP_RIGHT ? area.x + half : area.x;
+    const int width = zone == SNAP_TOP ? area.width : zone == SNAP_RIGHT ? area.width - half : half;
+    wlr_scene_node_set_position(&server->snap_preview->node, x, area.y);
+    wlr_scene_rect_set_size(server->snap_preview, width, area.height);
+    wlr_scene_node_set_enabled(&server->snap_preview->node, true);
+}
+
+static void snap_released_window(struct server *server) {
+    struct window *window = server->grabbed_window;
+    hide_snap_preview(server);
+    struct output *output = NULL;
+    const enum snap_zone zone = snap_zone_at_pointer(server, &output);
+    if (zone == SNAP_LEFT) {
         tile_window_on(window, -1, output);
-    } else if (x >= area.x + area.width - SNAP_EDGE_PX) {
+    } else if (zone == SNAP_RIGHT) {
         tile_window_on(window, 1, output);
-    } else if (y < area.y + SNAP_EDGE_PX && window->ops->set_maximized) {
+    } else if (zone == SNAP_TOP) {
         const struct wlr_box box = window_layout_box(window);
-        position_window(window, area.x + (area.width - box.width) / 2, area.y);
+        position_window(window, output->usable.x + (output->usable.width - box.width) / 2, output->usable.y);
         maximize_window(window, true);
     }
 }
