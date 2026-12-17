@@ -630,8 +630,8 @@ action failed or was refused), the compositor sleeps or hibernates the machine.
 
 ## Default display scale
 
-A display with no saved setting starts at a scale from its pixel density, as in
-KWin: density against 96 dpi, rounded to a quarter, between 1 and 3. An external
-monitor stays at 1 unless it is denser than 150 dpi, and a display that does not
-report its size stays at 1. `--output-scale` overrides this for every display.
+A display with no saved setting uses the same KWin scale policy as a new layout.
+Laptop panels target 125 dpi, rounded to 5% steps, so a 286 × 179 mm panel at
+2560 × 1600 starts at 180%. Unknown physical size gives 100%.
+`--output-scale` overrides this default.
 A scale set through KScreen is rounded to 120ths, the unit clients are told.

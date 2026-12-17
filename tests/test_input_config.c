@@ -78,14 +78,15 @@ int main(void) {
     free(text);
     free(long_line);
     CHECK(input_config_parse(&c, "") == 0);
-    // Default display scale: a 13.4" 1920x1200 panel (286x179 mm) is 169 dpi, so 1.75.
-    CHECK(mytop_recommended_scale(286, 179, 1920, 1200, true) == 1.75f);
+    // Laptop panels target 125 dpi. External monitors use a separate target.
+    CHECK(mytop_recommended_scale(286, 179, 2560, 1600, true) == 1.80f);
+    CHECK(mytop_recommended_scale(286, 179, 1920, 1200, true) == 1.35f);
     CHECK(mytop_recommended_scale(286, 179, 1920, 1200, false) == 1.75f);
     CHECK(mytop_recommended_scale(527, 296, 1920, 1080, false) == 1.0f);      // 24" monitor
-    CHECK(mytop_recommended_scale(597, 336, 3840, 2160, false) == 1.75f);   // dense external 27" 4K
+    CHECK(mytop_recommended_scale(597, 336, 3840, 2160, false) == 1.70f);   // dense external 27" 4K
     CHECK(mytop_recommended_scale(0, 0, 1920, 1080, true) == 1.0f);           // size unknown
     CHECK(mytop_recommended_scale(344, 194, 1366, 768, true) == 1.0f);        // low density 15.6"
-    CHECK(mytop_recommended_scale(344, 215, 3840, 2400, true) == 3.0f);       // very dense, clamped
+    CHECK(mytop_recommended_scale(344, 215, 3840, 2400, true) == 2.25f);
 
     if (failures) {
         fprintf(stderr, "%d checks failed\n", failures);
