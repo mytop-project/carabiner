@@ -3554,7 +3554,7 @@ static void maximize_window(struct window *window, bool maximize) {
 
 // Super+Left and Super+Right fill the left or right half of the display the
 // window is on; the opposite key (or Super+Down) puts it back where it floated.
-static void tile_window(struct window *window, int side) {
+static void tile_window_on(struct window *window, int side, struct output *target) {
     if (window->fullscreen) {
         return;
     }
@@ -3571,7 +3571,8 @@ static void tile_window(struct window *window, int side) {
     }
     struct server *server = window->server;
     const struct wlr_box current = window_layout_box(window);
-    struct output *output = usable_window_output(server, current.x + current.width / 2.0, current.y + current.height / 2.0);
+    struct output *output = target ? target
+        : usable_window_output(server, current.x + current.width / 2.0, current.y + current.height / 2.0);
     if (!output || output->usable.width <= 0 || output->usable.height <= 0) {
         return;
     }
@@ -3591,6 +3592,10 @@ static void tile_window(struct window *window, int side) {
     position_window(window, x, area.y);
     window->ops->request_size(window, width, area.height);
     sync_taskbar_window(window);
+}
+
+static void tile_window(struct window *window, int side) {
+    tile_window_on(window, side, NULL);
 }
 
 // Configure the requested startup state before the client allocates its first buffer.
@@ -6095,6 +6100,38 @@ static void cursor_absolute_motion(struct wl_listener *listener, void *data) {
     pointer_motion(server, event->time_msec);
 }
 
+// Dropping a window on a screen edge, as in Plasma: the left or right edge
+// tiles it to that half, the top edge maximizes it. The edge is the outer
+// few pixels of the display's usable area under the pointer.
+#define SNAP_EDGE_PX 8
+
+static void snap_released_window(struct server *server) {
+    struct window *window = server->grabbed_window;
+    if (!window || server->resize_edges || window->fullscreen || window->maximized || !window->surface->mapped
+            || window->workspace != server->workspace) {
+        return;
+    }
+    struct output *output = usable_window_output(server, server->cursor->x, server->cursor->y);
+    if (!output || output->usable.width <= 0 || output->usable.height <= 0) {
+        return;
+    }
+    const struct wlr_box area = output->usable;
+    const double x = server->cursor->x, y = server->cursor->y;
+    if (x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height) {
+        return;
+    }
+    // Keep the window on the display the pointer is on, then tile or maximize.
+    if (x < area.x + SNAP_EDGE_PX) {
+        tile_window_on(window, -1, output);
+    } else if (x >= area.x + area.width - SNAP_EDGE_PX) {
+        tile_window_on(window, 1, output);
+    } else if (y < area.y + SNAP_EDGE_PX && window->ops->set_maximized) {
+        const struct wlr_box box = window_layout_box(window);
+        position_window(window, area.x + (area.width - box.width) / 2, area.y);
+        maximize_window(window, true);
+    }
+}
+
 static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
     note_input_activity(server);
@@ -6138,6 +6175,7 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     (void)serial;
 #endif
     if (server->grabbed_window && finish_grab) {
+        snap_released_window(server);
         finish_window_grab(server);
     }
     if (event->state == WL_POINTER_BUTTON_STATE_RELEASED &&

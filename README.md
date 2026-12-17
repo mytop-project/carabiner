@@ -330,7 +330,9 @@ the focused window or restores its previous size. Super+F toggles fullscreen.
 Super+Left and Super+Right fill the left or right half of the display the
 window is on (the opposite key puts it back). Super+Down restores a maximized or
 half-tiled window and otherwise minimizes it. Dragging or resizing a tiled window
-frees it. Super+Shift+Right and Super+Shift+Left move the focused window, including fullscreen games, to the next or previous enabled display in layout order. Displays are
+frees it. Dropping a dragged window within 8 px of a display's left or right edge
+tiles it to that half; dropping it at the top edge maximizes it, as in Plasma.
+Super+Shift+Right and Super+Shift+Left move the focused window, including fullscreen games, to the next or previous enabled display in layout order. Displays are
 ordered left to right and top to bottom when aligned, with wraparound at either
 end.
 
