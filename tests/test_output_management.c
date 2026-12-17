@@ -581,7 +581,7 @@ static void test_atomic_apply(struct test_client *client) {
     CHECK(placement->x == 100);
     CHECK(fixture.applied_count > applied_before);
     // The device objects report the new state.
-    CHECK(second->scale > 1.3332 && second->scale < 1.3335);
+    CHECK(second->scale > 1.33 && second->scale < 1.336);   // wl_fixed has 1/256 steps
     CHECK(third->transform == WL_OUTPUT_TRANSFORM_90);
     CHECK(third->x == 0 && third->y == 1200);
     CHECK(first->x == 100);
