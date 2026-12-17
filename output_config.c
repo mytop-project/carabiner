@@ -20,6 +20,40 @@ struct output_config {
     struct output_entry *entries;
 };
 
+bool mytop_config_write(const char *name, const char *text) {
+    const char *root = getenv("XDG_CONFIG_HOME");
+    const char *subdir = "/mytop";
+    if (!root || *root != '/') {
+        root = getenv("HOME");
+        subdir = "/.config/mytop";
+    }
+    if (!root || *root != '/') {
+        return false;
+    }
+    char dir[PATH_MAX], path[PATH_MAX], temporary[PATH_MAX];
+    if (snprintf(dir, sizeof(dir), "%s%s", root, subdir) >= (int)sizeof(dir)
+            || snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)
+            || snprintf(temporary, sizeof(temporary), "%s/.%s.tmp", dir, name) >= (int)sizeof(temporary)) {
+        return false;
+    }
+    if (mkdir(dir, 0700) < 0 && errno != EEXIST) {
+        wlr_log_errno(WLR_ERROR, "Cannot create %s", dir);
+        return false;
+    }
+    FILE *file = fopen(temporary, "w");
+    if (!file) {
+        wlr_log_errno(WLR_ERROR, "Cannot write %s", temporary);
+        return false;
+    }
+    const bool ok = fputs(text, file) >= 0 && fflush(file) == 0;
+    if (fclose(file) != 0 || !ok || rename(temporary, path) < 0) {
+        wlr_log_errno(WLR_ERROR, "Cannot save %s", path);
+        unlink(temporary);
+        return false;
+    }
+    return true;
+}
+
 FILE *mytop_config_open(const char *name) {
     const char *root = getenv("XDG_CONFIG_HOME");
     const char *subdir = "/mytop/";

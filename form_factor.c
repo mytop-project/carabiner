@@ -97,8 +97,19 @@ static void set_override_request(struct wl_client *client, struct wl_resource *r
         wl_resource_post_error(resource, MYTOP_FORM_FACTOR_V1_ERROR_INVALID_VALUE, "unknown override %u", mode);
         return;
     }
+    const bool changed = form_factor->override_mode != mode;
     form_factor->override_mode = mode;
     recompute(form_factor);
+    if (changed && form_factor->host.override_changed) {
+        form_factor->host.override_changed(form_factor->host.data, mode);
+    }
+}
+
+void form_factor_load_override(struct form_factor *form_factor, uint32_t mode) {
+    if (mode <= MYTOP_FORM_FACTOR_V1_OVERRIDE_OFF) {
+        form_factor->override_mode = mode;
+        recompute(form_factor);
+    }
 }
 
 static void set_profile_request(struct wl_client *client, struct wl_resource *resource, uint32_t profile) {

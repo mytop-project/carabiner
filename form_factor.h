@@ -28,6 +28,8 @@ struct form_factor_host {
     void (*profile_changed)(void *data, enum form_factor_profile profile);
     // Called when availability or engagement of tablet mode changes.
     void (*state_changed)(void *data);
+    // Called when a client changes the override (0 auto, 1 on, 2 off), so the host can keep it.
+    void (*override_changed)(void *data, uint32_t mode);
     // Debounce for input changes in milliseconds. Zero means 500.
     int debounce_ms;
 };
@@ -41,6 +43,9 @@ bool form_factor_filter_global(const struct form_factor *form_factor,
 
 // Reports the current device situation. The state settles after the debounce.
 void form_factor_set_inputs(struct form_factor *form_factor, const struct form_factor_inputs *inputs);
+
+// Sets the override without telling the host (for a saved choice at startup).
+void form_factor_load_override(struct form_factor *form_factor, uint32_t mode);
 
 enum form_factor_profile form_factor_profile(const struct form_factor *form_factor);
 bool form_factor_available(const struct form_factor *form_factor);

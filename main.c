@@ -7123,6 +7123,29 @@ static bool facade_tablet_mode(void *data) {
     return server->form_factor && form_factor_engaged(server->form_factor);
 }
 
+// ~/.config/mytop/tablet-mode holds auto, on or off. The shell's settings page
+// changes it through mytop_form_factor_v1.set_override and Carabiner keeps it.
+static uint32_t saved_tablet_mode_override(void) {
+    FILE *file = mytop_config_open("tablet-mode");
+    if (!file) {
+        return 0;
+    }
+    char word[16] = "";
+    if (fscanf(file, "%15s", word) != 1) {
+        word[0] = '\0';
+    }
+    fclose(file);
+    return !strcmp(word, "on") ? 1 : !strcmp(word, "off") ? 2 : 0;
+}
+
+static void form_factor_override_changed(void *data, uint32_t mode) {
+    (void)data;
+    static const char *const names[] = {"auto\n", "on\n", "off\n"};
+    if (mode < 3 && !mytop_config_write("tablet-mode", names[mode])) {
+        wlr_log(WLR_ERROR, "Could not save the tablet mode setting");
+    }
+}
+
 static void form_factor_state_changed(void *data) {
     struct server *server = data;
     if (!facade_tablet_mode(server)) {
@@ -7334,11 +7357,13 @@ int main(int argc, char *argv[]) {
             .data = &server,
             .authorized_client = private_shell_client,
             .state_changed = form_factor_state_changed,
+            .override_changed = form_factor_override_changed,
         };
         server.form_factor = form_factor_create(server.display, &form_factor_host);
         if (!server.form_factor) {
             goto cleanup;
         }
+        form_factor_load_override(server.form_factor, saved_tablet_mode_override());
         // Optional, like the shortcut service: no bus or a taken name means no facade.
         const struct kwin_facade_callbacks facade_callbacks = {
             .data = &server,

@@ -22,3 +22,5 @@ const struct output_settings *output_config_lookup(const struct output_config *c
 const char *output_config_primary(char *storage, size_t capacity);
 // Opens ${XDG_CONFIG_HOME:-$HOME/.config}/mytop/NAME for reading; NULL when absent.
 FILE *mytop_config_open(const char *name);
+// Replaces ${XDG_CONFIG_HOME:-$HOME/.config}/mytop/NAME with TEXT (write to a temporary file, then rename).
+bool mytop_config_write(const char *name, const char *text);
