@@ -374,6 +374,38 @@ jobs:
             >> repository/source-revisions.txt
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
+      - name: Include the verified Fedora 45 Lavender Settings RPM
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          api=https://api.github.com/repos/mytop-project/lavender-settings/actions
+          get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          get "runs/$LAVENDER_SETTINGS_RUN" | jq -e --arg sha "$LAVENDER_SETTINGS_SOURCE" '
+            .head_sha == $sha and .head_branch == "develop" and .conclusion == "success" and
+            .path == ".github/workflows/fedora-settings.yml"'
+          get "artifacts/$LAVENDER_SETTINGS_ARTIFACT" | jq -e \
+            --argjson run "$LAVENDER_SETTINGS_RUN" --arg digest "sha256:$LAVENDER_SETTINGS_ARCHIVE_SHA256" '
+            (.expired | not) and .name == "onii-lavender-settings-fedora-45-x86_64" and
+            .digest == $digest and .workflow_run.id == $run'
+          get "artifacts/$LAVENDER_SETTINGS_ARTIFACT/zip" > "$tmp/settings.zip"
+          printf '%s  %s\n' "$LAVENDER_SETTINGS_ARCHIVE_SHA256" "$tmp/settings.zip" | sha256sum -c
+          test "$(unzip -p "$tmp/settings.zip" source-revision.txt)" = "$LAVENDER_SETTINGS_SOURCE"
+          unzip -jq "$tmp/settings.zip" 'onii-lavender-settings-[0-9]*.rpm' -d "$tmp"
+          test "$(ls "$tmp"/onii-lavender-settings-[0-9]*.rpm | wc -l)" = 1
+          test "$(rpm -qp --qf '%{NAME} %{VERSION}' "$tmp"/onii-lavender-settings-[0-9]*.rpm)" \
+            = "onii-lavender-settings $LAVENDER_DESKTOP_PLASMA"
+          cp "$tmp"/onii-lavender-settings-[0-9]*.rpm repository/
+          printf 'lavender-settings %s\nlavender-settings-run %s\nlavender-settings-artifact %s\n' \
+            "$LAVENDER_SETTINGS_SOURCE" "$LAVENDER_SETTINGS_RUN" "$LAVENDER_SETTINGS_ARTIFACT" \
+            >> repository/source-revisions.txt
+          (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
+          createrepo_c --update repository
       - name: Stage pinned Fedora 45 release for in-place RPM upgrade
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true' && github.event_name == 'workflow_dispatch' && inputs.verify_pre_rename_upgrade
         shell: bash
