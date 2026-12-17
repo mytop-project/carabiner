@@ -323,7 +323,10 @@ Super+Tab cycles through visible windows on the active workspace. Hold
 Shift as well to cycle in reverse. Alt+F4 or Super+Shift+Q closes the
 focused window. Super+Up maximizes
 the focused window or restores its previous size. Super+F toggles fullscreen.
-Super+Shift+Right and Super+Shift+Left move the focused window, including fullscreen games, to the next or previous enabled display in layout order. Displays are
+Super+Left and Super+Right fill the left or right half of the display the
+window is on (the opposite key puts it back). Super+Down restores a maximized or
+half-tiled window and otherwise minimizes it. Dragging or resizing a tiled window
+frees it. Super+Shift+Right and Super+Shift+Left move the focused window, including fullscreen games, to the next or previous enabled display in layout order. Displays are
 ordered left to right and top to bottom when aligned, with wraparound at either
 end.
 

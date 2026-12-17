@@ -123,7 +123,7 @@ enum shortcut_key {
     NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17, ALT_CLOSE_KEY = 1 << 18,
     RUNNER_KEY = 1 << 19, LAVENDER_LOCK_KEY = 1 << 20,
     VOLUME_UP_KEY = 1 << 21, VOLUME_DOWN_KEY = 1 << 22, MUTE_KEY = 1 << 23, MIC_MUTE_KEY = 1 << 24,
-    RUNNER_F2_KEY = 1 << 25, CONTROL_KEY = 1 << 26,
+    RUNNER_F2_KEY = 1 << 25, CONTROL_KEY = 1 << 26, DOWN_KEY = 1 << 27,
 };
 
 #define WORKSPACE_COUNT 5
@@ -152,6 +152,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_C: return CONTROL_KEY;
     case KEY_P: return PANEL_KEY;
     case KEY_UP: return MAXIMIZE_KEY;
+    case KEY_DOWN: return DOWN_KEY;
     case KEY_RIGHT: return NEXT_DISPLAY_KEY;
     case KEY_LEFT: return PREVIOUS_DISPLAY_KEY;
     case KEY_F: return FULLSCREEN_KEY;
@@ -465,6 +466,8 @@ struct window {
     uint32_t resize_anchor_edges, resize_final_serial;
     bool resize_ending;
     bool maximized, fullscreen, minimized;
+    // Half-screen tile: -1 left, 1 right, 0 none. `restored` holds the floating box.
+    int tiled;
     bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
@@ -3529,7 +3532,10 @@ static void maximize_window(struct window *window, bool maximize) {
             if (window->server->grabbed_window == window) {
                 finish_window_grab(window->server);
             }
-            remember_floating_window(window);
+            if (!window->tiled) {
+                remember_floating_window(window);
+            }
+            window->tiled = 0;
             window->configured_area = (struct wlr_box){0};
             update_window_area(window);
         } else {
@@ -3537,6 +3543,47 @@ static void maximize_window(struct window *window, bool maximize) {
         }
     }
     window->ops->set_maximized(window, window->maximized);
+    sync_taskbar_window(window);
+}
+
+// Super+Left and Super+Right fill the left or right half of the display the
+// window is on; the opposite key (or Super+Down) puts it back where it floated.
+static void tile_window(struct window *window, int side) {
+    if (window->fullscreen) {
+        return;
+    }
+    if (side == 0) {
+        if (window->tiled) {
+            window->tiled = 0;
+            restore_floating_window(window);
+            sync_taskbar_window(window);
+        }
+        return;
+    }
+    if (window->tiled == side) {
+        return;
+    }
+    struct server *server = window->server;
+    const struct wlr_box current = window_layout_box(window);
+    struct output *output = usable_window_output(server, current.x + current.width / 2.0, current.y + current.height / 2.0);
+    if (!output || output->usable.width <= 0 || output->usable.height <= 0) {
+        return;
+    }
+    if (window->maximized) {
+        // Leaving maximize keeps the remembered floating box.
+        window->maximized = false;
+        window->ops->set_maximized(window, false);
+    } else if (!window->tiled) {
+        remember_floating_window(window);
+    }
+    const struct wlr_box area = output->usable;
+    const int half = area.width / 2;
+    const int x = side < 0 ? area.x : area.x + half;
+    const int width = side < 0 ? half : area.width - half;
+    window->tiled = side;
+    window->resize_anchor_edges = WLR_EDGE_NONE;
+    position_window(window, x, area.y);
+    window->ops->request_size(window, width, area.height);
     sync_taskbar_window(window);
 }
 
@@ -3640,6 +3687,7 @@ static bool begin_window_grab(struct window *window, struct wlr_seat_client *sea
         return false;
     }
     server->grabbed_window = window;
+    window->tiled = 0;
     window->resize_anchor_edges = WLR_EDGE_NONE;
     window->resize_ending = false;
     server->move_offset_x = server->cursor->x - window->tree->node.x;
@@ -4982,9 +5030,11 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         || (shortcut == ALT_CLOSE_KEY && modifiers == WLR_MODIFIER_ALT);
     const bool maximize = shortcut == MAXIMIZE_KEY && modifiers == WLR_MODIFIER_LOGO;
     const bool fullscreen = shortcut == FULLSCREEN_KEY && modifiers == WLR_MODIFIER_LOGO;
+    const bool tile = (shortcut == PREVIOUS_DISPLAY_KEY || shortcut == NEXT_DISPLAY_KEY || shortcut == DOWN_KEY)
+        && modifiers == WLR_MODIFIER_LOGO;
     const bool move_display = (shortcut == NEXT_DISPLAY_KEY || shortcut == PREVIOUS_DISPLAY_KEY) && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
     if (!server->locked && ((switch_window && can_navigate) ||
-            (!server->focused_layer && (close_window || maximize || fullscreen || move_display)))) {
+            (!server->focused_layer && (close_window || maximize || fullscreen || move_display || tile)))) {
         device->swallowed_shortcuts |= shortcut;
         struct window *current = switch_window ? next_workspace_window(server, &server->mapped_windows)
             : keyboard_focused_window(server);
@@ -4993,6 +5043,20 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         }
         if (close_window) {
             current->ops->request_close(current);
+        } else if (tile) {
+            if (shortcut == DOWN_KEY) {
+                if (current->maximized) {
+                    maximize_window(current, false);
+                } else if (current->tiled) {
+                    tile_window(current, 0);
+                } else {
+                    minimize_window(current);
+                }
+            } else if (current->tiled == (shortcut == NEXT_DISPLAY_KEY ? -1 : 1)) {
+                tile_window(current, 0);
+            } else {
+                tile_window(current, shortcut == NEXT_DISPLAY_KEY ? 1 : -1);
+            }
         } else if (maximize) {
             maximize_window(current, !current->maximized);
         } else if (move_display) {
