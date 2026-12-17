@@ -86,6 +86,7 @@
 #include "input_config.h"
 #include "kwin_facade.h"
 #include "screensaver_host.h"
+#include "auto_rotate.h"
 #include "form_factor.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -263,6 +264,9 @@ struct server {
     bool screensaver_inhibited;
     uint64_t last_activity_ms;
     struct form_factor *form_factor;
+    struct auto_rotate *auto_rotate;
+    bool sensor_valid;
+    int sensor_transform;
     struct wl_global *data_control_global, *ext_data_control_global;
     struct virtual_keyboard *virtual_keyboard;
     struct wlr_text_input_manager_v3 *text_input_manager;
@@ -549,6 +553,7 @@ static void update_window_area(struct window *window);
 static bool update_idle_inhibition(struct server *server);
 static void recover_floating_windows(struct server *server);
 static void apply_lid_policy(struct server *server);
+static void apply_auto_rotation(struct server *server);
 static bool place_shell_applet_popup(struct window *window);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
@@ -1265,6 +1270,7 @@ static void new_output(struct wl_listener *listener, void *data) {
     }
     start_output(server, handle, settings);
     apply_lid_policy(server);
+    apply_auto_rotation(server);
 }
 
 // Only the private desktop shell connection may read or change the display
@@ -7146,8 +7152,66 @@ static void form_factor_override_changed(void *data, uint32_t mode) {
     }
 }
 
+// Tablet mode turns the accelerometer on: the built-in panel then follows the
+// device orientation, as in KWin. Outside tablet mode, or with the rotation
+// locked (~/.config/mytop/rotation-lock holds "on"), it keeps its configured
+// rotation. Only the internal panel rotates.
+static bool rotation_locked(void) {
+    FILE *file = mytop_config_open("rotation-lock");
+    if (!file) {
+        return false;
+    }
+    char word[16] = "";
+    if (fscanf(file, "%15s", word) != 1) {
+        word[0] = '\0';
+    }
+    fclose(file);
+    return !strcmp(word, "on");
+}
+
+static void apply_auto_rotation(struct server *server) {
+    const bool wanted = server->auto_rotate && server->form_factor && form_factor_engaged(server->form_factor)
+        && !rotation_locked();
+    auto_rotate_set_wanted(server->auto_rotate, wanted);
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        struct wlr_output *handle = output->handle;
+        if (!output_is_internal_panel(handle) || !handle->enabled) {
+            continue;
+        }
+        const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
+        enum wl_output_transform wanted_transform = settings && settings->has_transform
+            ? settings->transform : WL_OUTPUT_TRANSFORM_NORMAL;
+        if (wanted && server->sensor_valid) {
+            wanted_transform = server->sensor_transform;
+        }
+        if (handle->transform == wanted_transform) {
+            continue;
+        }
+        struct wlr_output_state state;
+        wlr_output_state_init(&state);
+        wlr_output_state_set_transform(&state, wanted_transform);
+        const bool committed = wlr_output_commit_state(handle, &state);
+        wlr_output_state_finish(&state);
+        if (committed) {
+            wlr_log(WLR_INFO, "%s rotated (transform %d)", handle->name, wanted_transform);
+            output_arrangement_applied(output);
+        } else {
+            wlr_log(WLR_ERROR, "Could not rotate %s", handle->name);
+        }
+    }
+}
+
+static void sensor_orientation_changed(void *data, bool valid, int transform) {
+    struct server *server = data;
+    server->sensor_valid = valid;
+    server->sensor_transform = transform;
+    apply_auto_rotation(server);
+}
+
 static void form_factor_state_changed(void *data) {
     struct server *server = data;
+    apply_auto_rotation(server);
     if (!facade_tablet_mode(server)) {
         if (server->switcher_touch_output) cancel_switcher(server);
         else server->switcher_epoch++;
@@ -7364,6 +7428,8 @@ int main(int argc, char *argv[]) {
             goto cleanup;
         }
         form_factor_load_override(server.form_factor, saved_tablet_mode_override());
+        const struct auto_rotate_callbacks rotate_callbacks = {.data = &server, .changed = sensor_orientation_changed};
+        server.auto_rotate = auto_rotate_create(wl_display_get_event_loop(server.display), &rotate_callbacks);
         // Optional, like the shortcut service: no bus or a taken name means no facade.
         const struct kwin_facade_callbacks facade_callbacks = {
             .data = &server,
@@ -7666,6 +7732,8 @@ cleanup:
     screensaver_host_destroy(server.screensaver);
     server.screensaver = NULL;
     // Input devices are destroyed later and still call into the form factor.
+    auto_rotate_destroy(server.auto_rotate);
+    server.auto_rotate = NULL;
     form_factor_destroy(server.form_factor);
     server.form_factor = NULL;
     kglobalaccel_host_destroy(server.kglobalaccel);

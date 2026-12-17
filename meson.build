@@ -248,7 +248,7 @@ executable(
   ['main.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
-   'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'screensaver_host.c', 'virtual_keyboard.c',
+   'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'screensaver_host.c', 'virtual_keyboard.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
@@ -372,6 +372,15 @@ dpms_test = executable(
   include_directories: include_directories('.'),
 )
 test('dpms', dpms_test, timeout: 30)
+
+auto_rotate_test = executable(
+  'test-auto-rotate',
+  ['tests/test_auto_rotate.c', 'auto_rotate.c'],
+  dependencies: [wayland_server],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('auto-rotate', auto_rotate_test, timeout: 30)
 
 if systemd.found()
   screensaver_host_test = executable(

@@ -285,7 +285,10 @@ and the public socket never see them).
 * `mytop_form_factor_v1`: tablet mode (available, engaged) and a window
   profile (touch, docked, desktop). Tablet mode follows a tablet-mode switch
   that has reported a state, or touch hardware without a pointer, with a
-  500 ms debounce and an override. The override (auto, on or off) is kept in
+  500 ms debounce and an override. While tablet mode is engaged, the built-in
+  panel rotates with the device (accelerometer through iio-sensor-proxy, as in
+  KWin); `~/.config/mytop/rotation-lock` containing `on` freezes the rotation.
+  Outside tablet mode the panel keeps its configured rotation. The override (auto, on or off) is kept in
   `~/.config/mytop/tablet-mode` and restored at the next start. Under the touch profile new top-level
   windows open maximized. A switch is recognised from its first event, and
   docked is never detected, only requested.
