@@ -1471,3 +1471,132 @@ void output_management_destroy(struct output_management *om) {
     }
     free(om);
 }
+
+// ------------------------------------------------------- Lavender's own API
+
+void output_management_foreach(struct output_management *om, output_management_info_fn fn, void *data) {
+    struct output_management_info *info = calloc(1, sizeof(*info));
+    if (!info) return;
+    struct om_output *output;
+    wl_list_for_each(output, &om->outputs, link) {
+        memset(info, 0, sizeof(*info));
+        const struct wlr_output *wlr = output->wlr;
+        struct om_snapshot snapshot;
+        snapshot_take(output, &snapshot);
+        snprintf(info->name, sizeof(info->name), "%s", wlr->name);
+        snprintf(info->make, sizeof(info->make), "%s", wlr->make ? wlr->make : "");
+        snprintf(info->model, sizeof(info->model), "%s", wlr->model ? wlr->model : "");
+        info->enabled = snapshot.enabled;
+        info->internal = om->host.is_internal && om->host.is_internal(om->host.data, output->wlr);
+        info->x = snapshot.x;
+        info->y = snapshot.y;
+        info->width = snapshot.width;
+        info->height = snapshot.height;
+        info->refresh = snapshot.refresh;
+        info->scale = snapshot.scale;
+        info->transform = snapshot.transform;
+        info->vrr_policy = snapshot.vrr_policy;
+        info->priority = snapshot.priority;
+        info->physical_width_mm = wlr->phys_width;
+        info->physical_height_mm = wlr->phys_height;
+        struct om_mode *mode;
+        wl_list_for_each(mode, &output->modes, link) {
+            if (info->mode_count == OUTPUT_MANAGEMENT_MAX_MODES) break;
+            info->modes[info->mode_count++] = (struct output_management_mode_info){
+                .width = mode->width, .height = mode->height, .refresh = mode->refresh, .preferred = mode->preferred};
+        }
+        fn(data, info);
+    }
+    free(info);
+}
+
+static struct om_output *find_output_by_name(struct output_management *om, const char *name) {
+    struct om_output *output;
+    wl_list_for_each(output, &om->outputs, link) {
+        if (!strcmp(output->wlr->name, name)) return output;
+    }
+    return NULL;
+}
+
+bool output_management_apply_requests(struct output_management *om,
+        const struct output_management_request *requests, size_t count, char *reason, size_t reason_size) {
+    struct om_config config = {.om = om};
+    wl_list_init(&config.changes);
+    bool ok = true;
+    for (size_t i = 0; i < count && ok; i++) {
+        const struct output_management_request *request = &requests[i];
+        struct om_output *output = find_output_by_name(om, request->name);
+        if (!output) {
+            fail_reason(reason, reason_size, "There is no display named %s", request->name);
+            ok = false;
+            break;
+        }
+        struct om_change *change = calloc(1, sizeof(*change));
+        if (!change) {
+            fail_reason(reason, reason_size, "Out of memory");
+            ok = false;
+            break;
+        }
+        change->serial = output->serial;
+        change->has_enable = request->has_enable;
+        change->enable = request->enable;
+        change->has_mode = request->has_mode;
+        change->mode_width = request->mode_width;
+        change->mode_height = request->mode_height;
+        change->mode_refresh = request->mode_refresh;
+        change->has_transform = request->has_transform;
+        change->transform = request->transform;
+        change->has_position = request->has_position;
+        change->x = request->x;
+        change->y = request->y;
+        change->has_scale = request->has_scale;
+        change->scale = request->scale;
+        change->has_vrr = request->has_vrr;
+        change->vrr_policy = request->vrr_policy;
+        change->has_priority = request->has_priority;
+        change->priority = request->priority;
+        wl_list_insert(config.changes.prev, &change->link);
+    }
+    if (ok) {
+        ok = config_apply_changes(&config, reason, reason_size);
+    }
+    struct om_change *change, *next;
+    wl_list_for_each_safe(change, next, &config.changes, link) {
+        wl_list_remove(&change->link);
+        free(change);
+    }
+    return ok;
+}
+
+size_t output_management_capture(struct output_management *om, struct output_management_request *requests, size_t max) {
+    size_t count = 0;
+    struct om_output *output;
+    wl_list_for_each(output, &om->outputs, link) {
+        if (count == max) break;
+        struct om_snapshot snapshot;
+        snapshot_take(output, &snapshot);
+        struct output_management_request *request = &requests[count++];
+        memset(request, 0, sizeof(*request));
+        snprintf(request->name, sizeof(request->name), "%s", output->wlr->name);
+        request->has_enable = true;
+        request->enable = snapshot.enabled;
+        if (snapshot.enabled) {
+            request->has_mode = true;
+            request->mode_width = snapshot.width;
+            request->mode_height = snapshot.height;
+            request->mode_refresh = snapshot.refresh;
+            request->has_transform = true;
+            request->transform = snapshot.transform;
+            request->has_position = true;
+            request->x = snapshot.x;
+            request->y = snapshot.y;
+            request->has_scale = true;
+            request->scale = snapshot.scale;
+            request->has_vrr = true;
+            request->vrr_policy = snapshot.vrr_policy;
+        }
+        request->has_priority = true;
+        request->priority = (uint32_t)snapshot.priority;
+    }
+    return count;
+}

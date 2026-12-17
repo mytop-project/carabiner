@@ -37,6 +37,8 @@ struct output_management_host {
     void (*detach)(void *data, struct wlr_output *output);
     // Called once per output whose state changed, after a successful apply.
     void (*applied)(void *data, struct wlr_output *output);
+    // True for the computer's own panel. Optional.
+    bool (*is_internal)(void *data, struct wlr_output *output);
 };
 
 struct output_management;
@@ -56,3 +58,59 @@ void output_management_output_changed(struct output_management *management, stru
 // this module, and stores whether the client may see it.
 bool output_management_filter_global(const struct output_management *management,
     const struct wl_client *client, const struct wl_global *global, bool *visible);
+
+// ------------------------------------------------------- Lavender's own API
+// The same arrangement, read and changed without the Wayland protocol, for
+// org.mytop.Carabiner.Displays. A request goes through the same plan and apply
+// code as a kde_output_management_v2 configuration, so validation and rollback
+// are shared. The caller decides who may ask.
+
+#define OUTPUT_MANAGEMENT_MAX_MODES 128
+
+struct output_management_mode_info {
+    int32_t width, height, refresh;   // refresh in millihertz
+    bool preferred;
+};
+
+struct output_management_info {
+    char name[64], make[64], model[64];
+    bool enabled, internal;
+    int x, y;
+    int32_t width, height, refresh;   // the current mode, in pixels and millihertz
+    float scale;
+    int transform;                    // enum wl_output_transform
+    uint32_t vrr_policy;
+    int priority;
+    int32_t physical_width_mm, physical_height_mm;
+    size_t mode_count;
+    struct output_management_mode_info modes[OUTPUT_MANAGEMENT_MAX_MODES];
+};
+
+typedef void (*output_management_info_fn)(void *data, const struct output_management_info *info);
+void output_management_foreach(struct output_management *management, output_management_info_fn fn, void *data);
+
+struct output_management_request {
+    char name[64];
+    bool has_enable, enable;
+    bool has_mode;
+    int32_t mode_width, mode_height, mode_refresh;
+    bool has_transform;
+    int32_t transform;
+    bool has_position;
+    int32_t x, y;
+    bool has_scale;
+    double scale;
+    bool has_vrr;
+    uint32_t vrr_policy;
+    bool has_priority;
+    uint32_t priority;
+};
+
+// Applies the requests as one atomic change. On failure nothing is changed and
+// `reason` says why.
+bool output_management_apply_requests(struct output_management *management,
+    const struct output_management_request *requests, size_t count, char *reason, size_t reason_size);
+
+// The current state of every output as requests, to return to later.
+size_t output_management_capture(struct output_management *management,
+    struct output_management_request *requests, size_t max);

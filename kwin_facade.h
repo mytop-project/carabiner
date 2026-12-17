@@ -5,6 +5,7 @@
 #include <wayland-server-core.h>
 
 #include "nightlight.h"
+#include "output_management.h"
 
 // The few org.kde.KWin objects the Plasma shell queries at startup (audit
 // section 2 and item G3), answered by the compositor from state it really
@@ -45,6 +46,13 @@ struct kwin_facade_callbacks {
     // org.mytop.Carabiner.OpenSettings(page): open Lavender Settings with display control. The
     // page has already been checked to be a short module name.
     void (*open_settings)(void *data, const char *page);
+    // org.mytop.Carabiner.Displays. `authorized` says whether the D-Bus peer process may change
+    // displays: it must be the settings program the compositor started, with the session unlocked.
+    bool (*displays_authorized)(void *data, int pid);
+    void (*displays_foreach)(void *data, output_management_info_fn fn, void *fn_data);
+    bool (*displays_apply)(void *data, const struct output_management_request *requests, size_t count,
+        char *reason, size_t reason_size);
+    size_t (*displays_capture)(void *data, struct output_management_request *requests, size_t max);
     // org.kde.KWin.reconfigure(): settings files changed.
     void (*reconfigure)(void *data);
 };
@@ -67,3 +75,5 @@ void kwin_facade_showing_desktop_changed(struct kwin_facade *facade);
 bool kwin_facade_name_has_owner(struct kwin_facade *facade, const char *name);
 // Call when the Night Light status may have changed; announces only real changes.
 void kwin_facade_nightlight_changed(struct kwin_facade *facade);
+// Call when any display changed, so org.mytop.Carabiner.Displays announces it.
+void kwin_facade_displays_changed(struct kwin_facade *facade);

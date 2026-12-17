@@ -23,13 +23,18 @@ struct kwin_facade {
     sd_event *event;
     sd_bus_slot *kwin_slot, *tablet_slot;
     bool announced_available, announced_mode, announced_showing;
-    sd_bus_slot *nightlight_slot, *owner_slot, *schedule_slot, *carabiner_slot;
+    sd_bus_slot *nightlight_slot, *owner_slot, *schedule_slot, *carabiner_slot, *displays_slot;
     struct kwin_facade_nightlight announced_nightlight;
     struct { uint32_t cookie; char *sender; } *inhibitions;
     size_t inhibition_count;
     uint32_t next_cookie;
     struct bus_call_log call_log;
     sd_bus_slot *call_log_slot;
+    struct wl_event_loop *loop;
+    // A display change waits for Confirm() and is undone when it does not come.
+    struct wl_event_source *revert_timer;
+    struct output_management_request *revert_requests;
+    size_t revert_count;
 };
 
 static int method_active_output_name(sd_bus_message *m, void *userdata, sd_bus_error *error) {
@@ -187,6 +192,274 @@ static const sd_bus_vtable carabiner_vtable[] = {
     SD_BUS_METHOD("OpenSettings", "s", "", method_open_settings, SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_VTABLE_END
 };
+
+
+// ------------------------------------------------- org.mytop.Carabiner.Displays
+
+#define DISPLAYS_INTERFACE "org.mytop.Carabiner.Displays"
+#define DISPLAYS_REVERT_MS 15000
+#define DISPLAYS_MAX 16
+
+static void displays_clear_revert(struct kwin_facade *facade) {
+    if (facade->revert_timer) {
+        wl_event_source_timer_update(facade->revert_timer, 0);
+    }
+    free(facade->revert_requests);
+    facade->revert_requests = NULL;
+    facade->revert_count = 0;
+}
+
+struct list_context {
+    sd_bus_message *reply;
+    int error;
+};
+
+static void append_property_u(sd_bus_message *m, const char *key, const char *type, uint32_t value) {
+    sd_bus_message_open_container(m, 'e', "sv");
+    sd_bus_message_append(m, "s", key);
+    sd_bus_message_open_container(m, 'v', type);
+    sd_bus_message_append_basic(m, type[0], &value);
+    sd_bus_message_close_container(m);
+    sd_bus_message_close_container(m);
+}
+
+static void list_one(void *data, const struct output_management_info *info) {
+    struct list_context *context = data;
+    sd_bus_message *m = context->reply;
+    if (context->error < 0) return;
+    int r = sd_bus_message_open_container(m, 'r', "sa{sv}");
+    r = r < 0 ? r : sd_bus_message_append(m, "s", info->name);
+    r = r < 0 ? r : sd_bus_message_open_container(m, 'a', "{sv}");
+    if (r < 0) { context->error = r; return; }
+    const int32_t enabled = info->enabled, internal = info->internal;
+    append_property_u(m, "enabled", "b", (uint32_t)enabled);
+    append_property_u(m, "internal", "b", (uint32_t)internal);
+    append_property_u(m, "x", "i", (uint32_t)info->x);
+    append_property_u(m, "y", "i", (uint32_t)info->y);
+    append_property_u(m, "width", "i", (uint32_t)info->width);
+    append_property_u(m, "height", "i", (uint32_t)info->height);
+    append_property_u(m, "refresh", "i", (uint32_t)info->refresh);
+    append_property_u(m, "transform", "i", (uint32_t)info->transform);
+    append_property_u(m, "vrr", "u", info->vrr_policy);
+    append_property_u(m, "priority", "i", (uint32_t)info->priority);
+    append_property_u(m, "width_mm", "i", (uint32_t)info->physical_width_mm);
+    append_property_u(m, "height_mm", "i", (uint32_t)info->physical_height_mm);
+    sd_bus_message_open_container(m, 'e', "sv");
+    sd_bus_message_append(m, "s", "scale");
+    sd_bus_message_open_container(m, 'v', "d");
+    const double scale = info->scale;
+    sd_bus_message_append_basic(m, 'd', &scale);
+    sd_bus_message_close_container(m);
+    sd_bus_message_close_container(m);
+    sd_bus_message_open_container(m, 'e', "sv");
+    sd_bus_message_append(m, "s", "make");
+    sd_bus_message_open_container(m, 'v', "s");
+    sd_bus_message_append(m, "s", info->make);
+    sd_bus_message_close_container(m);
+    sd_bus_message_close_container(m);
+    sd_bus_message_open_container(m, 'e', "sv");
+    sd_bus_message_append(m, "s", "model");
+    sd_bus_message_open_container(m, 'v', "s");
+    sd_bus_message_append(m, "s", info->model);
+    sd_bus_message_close_container(m);
+    sd_bus_message_close_container(m);
+    sd_bus_message_open_container(m, 'e', "sv");
+    sd_bus_message_append(m, "s", "modes");
+    sd_bus_message_open_container(m, 'v', "a(iiib)");
+    sd_bus_message_open_container(m, 'a', "(iiib)");
+    for (size_t i = 0; i < info->mode_count; i++) {
+        sd_bus_message_append(m, "(iiib)", info->modes[i].width, info->modes[i].height,
+            info->modes[i].refresh, (int)info->modes[i].preferred);
+    }
+    sd_bus_message_close_container(m);
+    sd_bus_message_close_container(m);
+    sd_bus_message_close_container(m);
+    r = sd_bus_message_close_container(m);   // a{sv}
+    r = r < 0 ? r : sd_bus_message_close_container(m);   // struct
+    if (r < 0) context->error = r;
+}
+
+static int method_displays_list(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kwin_facade *facade = userdata;
+    sd_bus_message *reply = NULL;
+    if (sd_bus_message_new_method_return(m, &reply) < 0
+            || sd_bus_message_open_container(reply, 'a', "(sa{sv})") < 0) {
+        sd_bus_message_unref(reply);
+        return -ENOMEM;
+    }
+    struct list_context context = {.reply = reply};
+    if (facade->callbacks.displays_foreach) {
+        facade->callbacks.displays_foreach(facade->callbacks.data, list_one, &context);
+    }
+    sd_bus_message_close_container(reply);
+    int r = context.error < 0 ? context.error : sd_bus_send(NULL, reply, NULL);
+    sd_bus_message_unref(reply);
+    return r < 0 ? r : 1;
+}
+
+static bool displays_sender_allowed(struct kwin_facade *facade, sd_bus_message *m) {
+    if (!facade->callbacks.displays_authorized) return false;
+    sd_bus_creds *creds = NULL;
+    if (sd_bus_query_sender_creds(m, SD_BUS_CREDS_PID, &creds) < 0) return false;
+    pid_t pid = 0;
+    const bool known = sd_bus_creds_get_pid(creds, &pid) >= 0;
+    sd_bus_creds_unref(creds);
+    return known && facade->callbacks.displays_authorized(facade->callbacks.data, (int)pid);
+}
+
+// Reads a(sa{sv}) into requests. Unknown keys are an error, so a typo is never silently ignored.
+static int read_requests(sd_bus_message *m, struct output_management_request *requests, size_t *count) {
+    *count = 0;
+    int r = sd_bus_message_enter_container(m, 'a', "(sa{sv})");
+    if (r < 0) return r;
+    for (;;) {
+        r = sd_bus_message_enter_container(m, 'r', "sa{sv}");
+        if (r < 0) return r;
+        if (r == 0) break;
+        if (*count == DISPLAYS_MAX) return -E2BIG;
+        struct output_management_request *request = &requests[(*count)++];
+        memset(request, 0, sizeof(*request));
+        const char *name = NULL;
+        r = sd_bus_message_read(m, "s", &name);
+        if (r < 0) return r;
+        if (!name || strlen(name) >= sizeof(request->name)) return -EINVAL;
+        snprintf(request->name, sizeof(request->name), "%s", name);
+        r = sd_bus_message_enter_container(m, 'a', "{sv}");
+        if (r < 0) return r;
+        for (;;) {
+            r = sd_bus_message_enter_container(m, 'e', "sv");
+            if (r < 0) return r;
+            if (r == 0) break;
+            const char *key = NULL;
+            r = sd_bus_message_read(m, "s", &key);
+            if (r < 0) return r;
+            if (!strcmp(key, "enabled")) {
+                int v = 0; r = sd_bus_message_read(m, "v", "b", &v);
+                request->has_enable = true; request->enable = v;
+            } else if (!strcmp(key, "mode")) {
+                r = sd_bus_message_read(m, "v", "(iii)", &request->mode_width, &request->mode_height,
+                    &request->mode_refresh);
+                request->has_mode = true;
+            } else if (!strcmp(key, "position")) {
+                r = sd_bus_message_read(m, "v", "(ii)", &request->x, &request->y);
+                request->has_position = true;
+            } else if (!strcmp(key, "scale")) {
+                r = sd_bus_message_read(m, "v", "d", &request->scale);
+                request->has_scale = true;
+            } else if (!strcmp(key, "transform")) {
+                r = sd_bus_message_read(m, "v", "i", &request->transform);
+                request->has_transform = true;
+            } else if (!strcmp(key, "vrr")) {
+                r = sd_bus_message_read(m, "v", "u", &request->vrr_policy);
+                request->has_vrr = true;
+            } else if (!strcmp(key, "priority")) {
+                r = sd_bus_message_read(m, "v", "u", &request->priority);
+                request->has_priority = true;
+            } else {
+                return -EINVAL;
+            }
+            if (r < 0) return r;
+            r = sd_bus_message_exit_container(m);
+            if (r < 0) return r;
+        }
+        r = sd_bus_message_exit_container(m);   // a{sv}
+        r = r < 0 ? r : sd_bus_message_exit_container(m);   // struct
+        if (r < 0) return r;
+    }
+    return sd_bus_message_exit_container(m);
+}
+
+static void displays_announce(struct kwin_facade *facade) {
+    sd_bus_emit_signal(facade->bus, CARABINER_PATH, DISPLAYS_INTERFACE, "Changed", "");
+}
+
+static int displays_revert_now(void *data) {
+    struct kwin_facade *facade = data;
+    if (facade->revert_requests && facade->callbacks.displays_apply) {
+        char reason[160];
+        if (!facade->callbacks.displays_apply(facade->callbacks.data, facade->revert_requests,
+                facade->revert_count, reason, sizeof(reason))) {
+            wlr_log(WLR_ERROR, "Could not restore the previous displays: %s", reason);
+        }
+    }
+    displays_clear_revert(facade);
+    displays_announce(facade);
+    return 0;
+}
+
+static int reply_apply(sd_bus_message *m, bool ok, const char *reason) {
+    return sd_bus_reply_method_return(m, "bs", (int)ok, reason ? reason : "");
+}
+
+static int method_displays_apply(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    struct kwin_facade *facade = userdata;
+    if (!displays_sender_allowed(facade, m)) {
+        return sd_bus_error_set(error, SD_BUS_ERROR_ACCESS_DENIED, "Only Lavender Settings may change displays");
+    }
+    if (facade->revert_requests) {
+        return reply_apply(m, false, "A change is waiting to be confirmed");
+    }
+    struct output_management_request requests[DISPLAYS_MAX];
+    size_t count = 0;
+    if (read_requests(m, requests, &count) < 0 || count == 0) {
+        return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "Not a display configuration");
+    }
+    struct output_management_request *previous = calloc(DISPLAYS_MAX, sizeof(*previous));
+    if (!previous) return -ENOMEM;
+    const size_t previous_count = facade->callbacks.displays_capture
+        ? facade->callbacks.displays_capture(facade->callbacks.data, previous, DISPLAYS_MAX) : 0;
+    char reason[160] = "";
+    if (!facade->callbacks.displays_apply
+            || !facade->callbacks.displays_apply(facade->callbacks.data, requests, count, reason, sizeof(reason))) {
+        free(previous);
+        return reply_apply(m, false, reason[0] ? reason : "Displays cannot be changed");
+    }
+    facade->revert_requests = previous;
+    facade->revert_count = previous_count;
+    if (!facade->revert_timer) {
+        facade->revert_timer = wl_event_loop_add_timer(facade->loop, displays_revert_now, facade);
+    }
+    if (facade->revert_timer) {
+        wl_event_source_timer_update(facade->revert_timer, DISPLAYS_REVERT_MS);
+    }
+    displays_announce(facade);
+    return reply_apply(m, true, "");
+}
+
+static int method_displays_confirm(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    struct kwin_facade *facade = userdata;
+    if (!displays_sender_allowed(facade, m)) {
+        return sd_bus_error_set(error, SD_BUS_ERROR_ACCESS_DENIED, "Only Lavender Settings may change displays");
+    }
+    displays_clear_revert(facade);
+    return sd_bus_reply_method_return(m, "");
+}
+
+static int method_displays_revert(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    struct kwin_facade *facade = userdata;
+    if (!displays_sender_allowed(facade, m)) {
+        return sd_bus_error_set(error, SD_BUS_ERROR_ACCESS_DENIED, "Only Lavender Settings may change displays");
+    }
+    if (facade->revert_requests) {
+        displays_revert_now(facade);
+    }
+    return sd_bus_reply_method_return(m, "");
+}
+
+static const sd_bus_vtable displays_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("List", "", "a(sa{sv})", method_displays_list, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Apply", "a(sa{sv})", "bs", method_displays_apply, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Confirm", "", "", method_displays_confirm, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Revert", "", "", method_displays_revert, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_SIGNAL("Changed", "", 0),
+    SD_BUS_VTABLE_END
+};
+
+void kwin_facade_displays_changed(struct kwin_facade *facade) {
+    if (facade && facade->bus) displays_announce(facade);
+}
 
 #define NIGHTLIGHT_PATH "/org/kde/KWin/NightLight"
 #define NIGHTLIGHT_INTERFACE "org.kde.KWin.NightLight"
@@ -449,6 +722,7 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
     if (!facade) return NULL;
     facade->bus = sd_bus_ref(sd_bus_handle);
     if (callbacks) facade->callbacks = *callbacks;
+    facade->loop = loop;
     facade->announced_available = current_available(facade);
     facade->announced_mode = current_mode(facade);
     if (sd_event_new(&facade->event) < 0 || sd_bus_attach_event(facade->bus, facade->event, 0) < 0
@@ -458,6 +732,8 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
                 tablet_vtable, facade) < 0
             || sd_bus_add_object_vtable(facade->bus, &facade->carabiner_slot, CARABINER_PATH, CARABINER_INTERFACE,
                 carabiner_vtable, facade) < 0
+            || sd_bus_add_object_vtable(facade->bus, &facade->displays_slot, CARABINER_PATH, DISPLAYS_INTERFACE,
+                displays_vtable, facade) < 0
             || sd_bus_add_object_vtable(facade->bus, &facade->nightlight_slot, NIGHTLIGHT_PATH, NIGHTLIGHT_INTERFACE,
                 nightlight_vtable, facade) < 0
             || sd_bus_match_signal(facade->bus, &facade->owner_slot, "org.freedesktop.DBus", "/org/freedesktop/DBus",
@@ -521,6 +797,9 @@ void kwin_facade_destroy(struct kwin_facade *facade) {
     sd_bus_slot_unref(facade->owner_slot);
     sd_bus_slot_unref(facade->schedule_slot);
     sd_bus_slot_unref(facade->carabiner_slot);
+    sd_bus_slot_unref(facade->displays_slot);
+    if (facade->revert_timer) wl_event_source_remove(facade->revert_timer);
+    free(facade->revert_requests);
     for (size_t i = 0; i < facade->inhibition_count; i++) {
         free(facade->inhibitions[i].sender);
     }
@@ -555,6 +834,10 @@ bool kwin_facade_name_has_owner(struct kwin_facade *facade, const char *name) {
     (void)facade;
     (void)name;
     return false;
+}
+
+void kwin_facade_displays_changed(struct kwin_facade *facade) {
+    (void)facade;
 }
 
 void kwin_facade_destroy(struct kwin_facade *facade) {

@@ -856,6 +856,59 @@ static void test_registry_stop(struct test_client *reader) {
     CHECK(reader->finished);
 }
 
+struct api_seen {
+    size_t outputs;
+    bool found_fake;
+    size_t fake_modes;
+    float fake_scale;
+};
+
+static void api_visit(void *data, const struct output_management_info *info) {
+    struct api_seen *seen = data;
+    seen->outputs++;
+    if (!strcmp(info->name, "FAKE-1")) {
+        seen->found_fake = true;
+        seen->fake_modes = info->mode_count;
+        seen->fake_scale = info->scale;
+    }
+}
+
+static void test_lavender_api(void) {
+    struct api_seen seen = {0};
+    output_management_foreach(fixture.management, api_visit, &seen);
+    CHECK(seen.outputs == fixture.output_count);
+    CHECK(seen.found_fake && seen.fake_modes == 3);
+
+    struct output_management_request before[8];
+    const size_t before_count = output_management_capture(fixture.management, before, 8);
+    CHECK(before_count == fixture.output_count);
+
+    char reason[160] = "";
+    struct output_management_request change = {.has_scale = true, .scale = 1.5};
+    snprintf(change.name, sizeof(change.name), "FAKE-1");
+    CHECK(output_management_apply_requests(fixture.management, &change, 1, reason, sizeof(reason)));
+    memset(&seen, 0, sizeof(seen));
+    output_management_foreach(fixture.management, api_visit, &seen);
+    CHECK(seen.fake_scale > 1.49f && seen.fake_scale < 1.51f);
+
+    // An unknown display fails and changes nothing.
+    snprintf(change.name, sizeof(change.name), "NOPE-9");
+    CHECK(!output_management_apply_requests(fixture.management, &change, 1, reason, sizeof(reason)));
+    CHECK(strstr(reason, "NOPE-9") != NULL);
+
+    // A locked session refuses, like the protocol does.
+    fixture.locked = true;
+    snprintf(change.name, sizeof(change.name), "FAKE-1");
+    CHECK(!output_management_apply_requests(fixture.management, &change, 1, reason, sizeof(reason)));
+    fixture.locked = false;
+
+    // Capture then apply returns to the earlier state.
+    CHECK(output_management_apply_requests(fixture.management, before, before_count, reason, sizeof(reason)));
+    memset(&seen, 0, sizeof(seen));
+    output_management_foreach(fixture.management, api_visit, &seen);
+    CHECK(seen.fake_scale > 0.99f && seen.fake_scale < 1.01f);
+}
+
 int main(void) {
     wlr_log_init(WLR_SILENT, NULL);
     fixture.display = wl_display_create();
@@ -903,6 +956,7 @@ int main(void) {
     test_rollback(writer);
     test_priority(writer);
     test_locked_session(writer);
+    test_lavender_api();
     test_hotplug(writer, reader, stranger);
     test_registry_stop(reader);
     test_already_applied();

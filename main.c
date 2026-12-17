@@ -1406,6 +1406,7 @@ static void output_management_applied(void *data, struct wlr_output *handle) {
     if (output) {
         output_arrangement_applied(output);
     }
+    kwin_facade_displays_changed(server->kwin_facade);
 }
 
 static void keyboard_enter(struct server *server, struct wlr_surface *surface) {
@@ -7710,6 +7711,38 @@ static void facade_open_settings(void *data, const char *page) {
     open_settings_page(data, page);
 }
 
+// org.mytop.Carabiner.Displays: only the settings program this compositor started may change displays.
+static bool facade_displays_authorized(void *data, int pid) {
+    const struct server *server = data;
+    if (server->locked || !server->settings_client) {
+        return false;
+    }
+    pid_t client_pid = 0;
+    wl_client_get_credentials(server->settings_client, &client_pid, NULL, NULL);
+    return client_pid > 0 && client_pid == pid;
+}
+
+static void facade_displays_foreach(void *data, output_management_info_fn fn, void *fn_data) {
+    const struct server *server = data;
+    output_management_foreach(server->output_management, fn, fn_data);
+}
+
+static bool facade_displays_apply(void *data, const struct output_management_request *requests, size_t count,
+        char *reason, size_t reason_size) {
+    const struct server *server = data;
+    return output_management_apply_requests(server->output_management, requests, count, reason, reason_size);
+}
+
+static size_t facade_displays_capture(void *data, struct output_management_request *requests, size_t max) {
+    const struct server *server = data;
+    return output_management_capture(server->output_management, requests, max);
+}
+
+static bool output_management_is_internal(void *data, struct wlr_output *handle) {
+    (void)data;
+    return output_is_internal_panel(handle);
+}
+
 static void facade_nightlight_schedule(void *data, const struct nightlight_schedule *schedule) {
     struct server *server = data;
     server->nightlight_schedule = *schedule;
@@ -7980,6 +8013,7 @@ int main(int argc, char *argv[]) {
             .attach = output_management_attach,
             .detach = output_management_detach,
             .applied = output_management_applied,
+            .is_internal = output_management_is_internal,
         };
         server.output_management = output_management_create(server.display, server.layout, &management_host);
         if (!server.output_management) {
@@ -8091,6 +8125,10 @@ int main(int argc, char *argv[]) {
             .nightlight_preview = facade_nightlight_preview,
             .nightlight_schedule = facade_nightlight_schedule,
             .open_settings = facade_open_settings,
+            .displays_authorized = facade_displays_authorized,
+            .displays_foreach = facade_displays_foreach,
+            .displays_apply = facade_displays_apply,
+            .displays_capture = facade_displays_capture,
             .reconfigure = facade_reconfigure,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
