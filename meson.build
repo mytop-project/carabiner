@@ -265,6 +265,7 @@ screenshot_client_headers = []
 foreach spec : [
   ['ext-image-capture-source-v1', protocol_dir / 'ext-image-capture-source/ext-image-capture-source-v1.xml'],
   ['ext-image-copy-capture-v1', protocol_dir / 'ext-image-copy-capture/ext-image-copy-capture-v1.xml'],
+  ['ext-foreign-toplevel-list-v1', protocol_dir / 'ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml'],
 ]
   screenshot_client_headers += custom_target(
     spec[0] + '-client-header',
