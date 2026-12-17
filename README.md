@@ -624,4 +624,6 @@ machine can, otherwise sleep). It checks the battery in `/sys/class/power_supply
 every 30 seconds (every 10 seconds when low), shows a low and a critical
 notification, and carries out the action 30 seconds after the critical
 notification unless the charger is plugged in. It does nothing while Power Devil
-owns `org.kde.Solid.PowerManagement`.
+owns `org.kde.Solid.PowerManagement`, except as a backstop: if Power Devil is
+running but the battery still falls two points below the critical level (its
+action failed or was refused), the compositor sleeps or hibernates the machine.

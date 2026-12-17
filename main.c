@@ -7540,9 +7540,9 @@ static int nightlight_tick(void *data) {
 }
 
 // Power Devil owns battery warnings and the critical action. When it is not
-// running (it failed to start, or was removed), the compositor does the same
-// with Power Devil's own settings, because a laptop that runs flat without a
-// warning can lose its battery.
+// running, the compositor does the same with Power Devil's own settings; when
+// it is running, the compositor only steps in just below the critical level if
+// nothing happened. A laptop that runs flat without a warning can lose its battery.
 #define POWER_DEVIL_SERVICE "org.kde.Solid.PowerManagement"
 
 static void run_power_command(struct server *server, char *const command[]) {
@@ -7610,11 +7610,7 @@ static void battery_guard_act(struct server *server, int configured) {
 static int battery_tick(void *data) {
     struct server *server = data;
     int next_ms = 30000;
-    if (kwin_facade_name_has_owner(server->kwin_facade, POWER_DEVIL_SERVICE)) {
-        server->battery_state = (struct battery_guard_state){0};
-        wl_event_source_timer_update(server->battery_timer, next_ms);
-        return 0;
-    }
+    const bool power_devil = kwin_facade_name_has_owner(server->kwin_facade, POWER_DEVIL_SERVICE);
     struct battery_guard_config config;
     battery_guard_default_config(&config);
     const char *base = getenv("XDG_CONFIG_HOME");
@@ -7634,20 +7630,27 @@ static int battery_tick(void *data) {
         text[n] = '\0';
         battery_guard_parse_config(text, &config);
     }
+    if (power_devil) {
+        // Power Devil is responsible. This is only a backstop in case its own
+        // critical action did not happen (for example hibernation is refused):
+        // act a little below its critical level.
+        const int backstop = config.critical_level > 4 ? config.critical_level - 2 : 2;
+        config.low_level = config.critical_level = backstop;
+    }
     const struct battery_reading reading = battery_guard_read("/sys/class/power_supply");
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     switch (battery_guard_step(&server->battery_state, &config, reading, now.tv_sec)) {
     case BATTERY_EVENT_LOW:
-        wlr_log(WLR_INFO, "Battery low (%d%%); Power Devil is not running", reading.percent);
+        wlr_log(WLR_INFO, "Battery low (%d%%)%s", reading.percent, power_devil ? "" : "; Power Devil is not running");
         battery_guard_notify(server, false, reading.percent);
         break;
     case BATTERY_EVENT_CRITICAL:
-        wlr_log(WLR_INFO, "Battery critical (%d%%); Power Devil is not running", reading.percent);
+        wlr_log(WLR_INFO, "Battery critical (%d%%)%s", reading.percent, power_devil ? "" : "; Power Devil is not running");
         battery_guard_notify(server, true, reading.percent);
         break;
     case BATTERY_EVENT_ACT:
-        wlr_log(WLR_INFO, "Battery critical (%d%%): acting, Power Devil is not running", reading.percent);
+        wlr_log(WLR_INFO, "Battery critical (%d%%): acting%s", reading.percent, power_devil ? " as a backstop for Power Devil" : "; Power Devil is not running");
         battery_guard_act(server, config.action);
         break;
     case BATTERY_EVENT_NONE:
