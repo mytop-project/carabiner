@@ -105,6 +105,14 @@ The Fedora 45 package check uses the real, pinned Lavender Workspace RPMs
 and verifies that the dependency transaction and session registration succeed.
 Verify Lavender and the stock Plasma login entries separately on real hardware.
 
+### Touchpad gestures
+
+Carabiner serves `zwp_pointer_gestures_v1`, so applications get pinch zoom,
+hold, and swipes with other finger counts (browser back and forward, map and
+document zoom). A three-finger swipe is the compositor's: swipe left (more than
+a short distance) for the next workspace, right for the previous one. It never
+reaches a client and does nothing while the session is locked.
+
 ### Blanking displays (DPMS)
 
 Carabiner serves KDE's `org_kde_kwin_dpms` so Power Devil, through libkscreen,

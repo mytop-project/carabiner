@@ -39,6 +39,7 @@
 #include <wlr/types/wlr_cursor_shape_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_pointer_constraints_v1.h>
+#include <wlr/types/wlr_pointer_gestures_v1.h>
 #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_ext_image_capture_source_v1.h>
@@ -212,6 +213,12 @@ struct server {
     struct wlr_cursor *cursor;
     struct wlr_relative_pointer_manager_v1 *relative_pointer;
     struct wlr_pointer_constraints_v1 *pointer_constraints;
+    struct wlr_pointer_gestures_v1 *pointer_gestures;
+    struct wl_listener swipe_begin, swipe_update, swipe_end, pinch_begin, pinch_update, pinch_end,
+        hold_begin, hold_end;
+    // A three-finger swipe is the compositor's: it switches workspaces and never reaches a client.
+    bool swipe_consumed;
+    double swipe_travel;
     struct wlr_pointer_constraint_v1 *pointer_constraint;
     struct wl_listener new_pointer_constraint, pointer_constraint_destroy, pointer_constraint_surface_commit;
     struct wl_listener constraint_pointer_focus, constraint_keyboard_focus;
@@ -6083,6 +6090,91 @@ static void cursor_axis(struct wl_listener *listener, void *data) {
         event->delta, event->delta_discrete, event->source, event->relative_direction);
 }
 
+// Touchpad gestures. Pinch, hold and swipes with other finger counts go to the
+// focused client (pinch zoom, browser back and forward); three fingers move
+// between workspaces: left for the next one, right for the previous one.
+#define WORKSPACE_SWIPE_FINGERS 3
+#define WORKSPACE_SWIPE_DISTANCE 60.0
+
+static void gesture_swipe_begin(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, swipe_begin);
+    const struct wlr_pointer_swipe_begin_event *event = data;
+    note_input_activity(server);
+    server->swipe_travel = 0;
+    server->swipe_consumed = event->fingers == WORKSPACE_SWIPE_FINGERS && !server->locked;
+    if (!server->swipe_consumed) {
+        wlr_pointer_gestures_v1_send_swipe_begin(server->pointer_gestures, server->seat,
+            event->time_msec, event->fingers);
+    }
+}
+
+static void gesture_swipe_update(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, swipe_update);
+    const struct wlr_pointer_swipe_update_event *event = data;
+    if (server->swipe_consumed) {
+        server->swipe_travel += event->dx;
+        return;
+    }
+    wlr_pointer_gestures_v1_send_swipe_update(server->pointer_gestures, server->seat,
+        event->time_msec, event->dx, event->dy);
+}
+
+static void gesture_swipe_end(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, swipe_end);
+    const struct wlr_pointer_swipe_end_event *event = data;
+    if (!server->swipe_consumed) {
+        wlr_pointer_gestures_v1_send_swipe_end(server->pointer_gestures, server->seat,
+            event->time_msec, event->cancelled);
+        return;
+    }
+    server->swipe_consumed = false;
+    if (event->cancelled || server->locked) {
+        return;
+    }
+    if (server->swipe_travel <= -WORKSPACE_SWIPE_DISTANCE) {
+        select_workspace(server, server->workspace + 1, false);
+    } else if (server->swipe_travel >= WORKSPACE_SWIPE_DISTANCE && server->workspace > 0) {
+        select_workspace(server, server->workspace - 1, false);
+    }
+}
+
+static void gesture_pinch_begin(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, pinch_begin);
+    const struct wlr_pointer_pinch_begin_event *event = data;
+    note_input_activity(server);
+    wlr_pointer_gestures_v1_send_pinch_begin(server->pointer_gestures, server->seat,
+        event->time_msec, event->fingers);
+}
+
+static void gesture_pinch_update(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, pinch_update);
+    const struct wlr_pointer_pinch_update_event *event = data;
+    wlr_pointer_gestures_v1_send_pinch_update(server->pointer_gestures, server->seat,
+        event->time_msec, event->dx, event->dy, event->scale, event->rotation);
+}
+
+static void gesture_pinch_end(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, pinch_end);
+    const struct wlr_pointer_pinch_end_event *event = data;
+    wlr_pointer_gestures_v1_send_pinch_end(server->pointer_gestures, server->seat,
+        event->time_msec, event->cancelled);
+}
+
+static void gesture_hold_begin(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, hold_begin);
+    const struct wlr_pointer_hold_begin_event *event = data;
+    note_input_activity(server);
+    wlr_pointer_gestures_v1_send_hold_begin(server->pointer_gestures, server->seat,
+        event->time_msec, event->fingers);
+}
+
+static void gesture_hold_end(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, hold_end);
+    const struct wlr_pointer_hold_end_event *event = data;
+    wlr_pointer_gestures_v1_send_hold_end(server->pointer_gestures, server->seat,
+        event->time_msec, event->cancelled);
+}
+
 static void cursor_frame(struct wl_listener *listener, void *data) {
     (void)data;
     struct server *server = wl_container_of(listener, server, frame);
@@ -7259,6 +7351,17 @@ int main(int argc, char *argv[]) {
     listen_wayland(&server.cursor->events.button, &server.button, cursor_button);
     listen_wayland(&server.cursor->events.axis, &server.axis, cursor_axis);
     listen_wayland(&server.cursor->events.frame, &server.frame, cursor_frame);
+    server.pointer_gestures = wlr_pointer_gestures_v1_create(server.display);
+    if (server.pointer_gestures) {
+        listen_wayland(&server.cursor->events.swipe_begin, &server.swipe_begin, gesture_swipe_begin);
+        listen_wayland(&server.cursor->events.swipe_update, &server.swipe_update, gesture_swipe_update);
+        listen_wayland(&server.cursor->events.swipe_end, &server.swipe_end, gesture_swipe_end);
+        listen_wayland(&server.cursor->events.pinch_begin, &server.pinch_begin, gesture_pinch_begin);
+        listen_wayland(&server.cursor->events.pinch_update, &server.pinch_update, gesture_pinch_update);
+        listen_wayland(&server.cursor->events.pinch_end, &server.pinch_end, gesture_pinch_end);
+        listen_wayland(&server.cursor->events.hold_begin, &server.hold_begin, gesture_hold_begin);
+        listen_wayland(&server.cursor->events.hold_end, &server.hold_end, gesture_hold_end);
+    }
     listen_wayland(&server.seat->events.request_set_cursor, &server.set_cursor, set_cursor);
     listen_wayland(&cursor_shape->events.request_set_shape, &server.set_cursor_shape, set_cursor_shape);
     listen_wayland(&server.seat->events.request_set_selection, &server.set_selection, set_selection);
@@ -7446,6 +7549,16 @@ cleanup:
         wl_list_remove(&server.button.link);
         wl_list_remove(&server.axis.link);
         wl_list_remove(&server.frame.link);
+        if (server.pointer_gestures) {
+            wl_list_remove(&server.swipe_begin.link);
+            wl_list_remove(&server.swipe_update.link);
+            wl_list_remove(&server.swipe_end.link);
+            wl_list_remove(&server.pinch_begin.link);
+            wl_list_remove(&server.pinch_update.link);
+            wl_list_remove(&server.pinch_end.link);
+            wl_list_remove(&server.hold_begin.link);
+            wl_list_remove(&server.hold_end.link);
+        }
         wl_list_remove(&server.set_cursor.link);
         wl_list_remove(&server.set_cursor_shape.link);
         wl_list_remove(&server.set_selection.link);
