@@ -7,7 +7,8 @@
 // section 2 and item G3), answered by the compositor from state it really
 // has. Everything else KWin offers on this name is deliberately absent:
 //
-//   /KWin  org.kde.KWin  activeOutputName(), supportInformation()
+//   /KWin  org.kde.KWin  activeOutputName(), supportInformation(),
+//                  showingDesktop, showDesktop(), showingDesktopChanged
 //   /org/kde/KWin  org.kde.KWin.TabletModeManager  tabletModeAvailable,
 //                  tabletMode and their change signals
 //
@@ -23,6 +24,9 @@ struct kwin_facade_callbacks {
     const char *(*active_output_name)(void *data);
     bool (*tablet_mode_available)(void *data);
     bool (*tablet_mode)(void *data);
+    // Show desktop: minimize every window on the workspace, or bring them back.
+    bool (*showing_desktop)(void *data);
+    void (*set_showing_desktop)(void *data, bool showing);
 };
 
 struct kwin_facade;
@@ -37,3 +41,5 @@ void kwin_facade_destroy(struct kwin_facade *facade);
 
 // Call when the tablet-mode answers may have changed; announces only real changes.
 void kwin_facade_tablet_mode_changed(struct kwin_facade *facade);
+// Call when show-desktop may have changed; announces only real changes.
+void kwin_facade_showing_desktop_changed(struct kwin_facade *facade);

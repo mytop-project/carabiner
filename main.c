@@ -265,6 +265,7 @@ struct server {
     uint64_t last_activity_ms;
     struct form_factor *form_factor;
     struct auto_rotate *auto_rotate;
+    bool showing_desktop;
     bool sensor_valid;
     int sensor_transform;
     struct wl_global *data_control_global, *ext_data_control_global;
@@ -468,6 +469,7 @@ struct window {
     struct wlr_box configured_area;
     struct wlr_box resize_anchor;
     uint32_t resize_anchor_edges, resize_final_serial;
+    bool hidden_by_show_desktop;
     bool resize_ending;
     bool maximized, fullscreen, minimized;
     // Half-screen tile: -1 left, 1 right, 0 none. `restored` holds the floating box.
@@ -1630,6 +1632,11 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
         }
     }
     server->workspace = workspace;
+    if (server->showing_desktop) {
+        // Show desktop belongs to the workspace it was asked on.
+        server->showing_desktop = false;
+        kwin_facade_showing_desktop_changed(server->kwin_facade);
+    }
     revoke_activation_tokens(server);
     finish_window_grab(server);
     raise_fullscreen(server, NULL);
@@ -7171,6 +7178,45 @@ static bool facade_tablet_mode_available(void *data) {
     return server->form_factor && form_factor_available(server->form_factor);
 }
 
+// Show desktop (the panel's Show Desktop button): every window on this
+// workspace is minimized, and the same windows come back when it is toggled off.
+static bool facade_showing_desktop(void *data) {
+    const struct server *server = data;
+    return server->showing_desktop;
+}
+
+static void facade_set_showing_desktop(void *data, bool showing) {
+    struct server *server = data;
+    if (showing == server->showing_desktop || server->locked) {
+        return;
+    }
+    enum { MAX_SHOWN = 256 };
+    struct window *affected[MAX_SHOWN];
+    size_t count = 0;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (count < MAX_SHOWN && (showing
+                ? window->workspace == server->workspace && !window->minimized && window->surface->mapped
+                : window->hidden_by_show_desktop)) {
+            affected[count++] = window;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (showing) {
+            minimize_window(affected[i]);
+            affected[i]->hidden_by_show_desktop = affected[i]->minimized;
+        } else {
+            affected[i]->hidden_by_show_desktop = false;
+            restore_window(affected[i]);
+        }
+    }
+    server->showing_desktop = showing;
+    if (!showing && count > 0) {
+        focus_window(server, affected[0]);
+    }
+    kwin_facade_showing_desktop_changed(server->kwin_facade);
+}
+
 static bool facade_tablet_mode(void *data) {
     const struct server *server = data;
     return server->form_factor && form_factor_engaged(server->form_factor);
@@ -7483,6 +7529,8 @@ int main(int argc, char *argv[]) {
             .active_output_name = facade_active_output_name,
             .tablet_mode_available = facade_tablet_mode_available,
             .tablet_mode = facade_tablet_mode,
+            .showing_desktop = facade_showing_desktop,
+            .set_showing_desktop = facade_set_showing_desktop,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
         // Also optional: apps inhibit the screensaver here while a video plays.

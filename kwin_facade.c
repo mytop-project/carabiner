@@ -22,7 +22,7 @@ struct kwin_facade {
     sd_bus *bus;
     sd_event *event;
     sd_bus_slot *kwin_slot, *tablet_slot;
-    bool announced_available, announced_mode;
+    bool announced_available, announced_mode, announced_showing;
     struct bus_call_log call_log;
     sd_bus_slot *call_log_slot;
 };
@@ -46,8 +46,32 @@ static int method_support_information(sd_bus_message *m, void *userdata, sd_bus_
         "Mytop compositor: partial org.kde.KWin facade (activeOutputName, TabletModeManager)\n") < 0 ? -EIO : 1;
 }
 
+static int property_showing(sd_bus *bus, const char *path, const char *interface, const char *property,
+        sd_bus_message *reply, void *userdata, sd_bus_error *error) {
+    (void)bus; (void)path; (void)interface; (void)property; (void)error;
+    const struct kwin_facade *facade = userdata;
+    const int value = facade->callbacks.showing_desktop && facade->callbacks.showing_desktop(facade->callbacks.data);
+    return sd_bus_message_append(reply, "b", value);
+}
+
+static int method_show_desktop(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kwin_facade *facade = userdata;
+    int showing = 0;
+    if (sd_bus_message_read(m, "b", &showing) < 0) {
+        return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_INVALID_ARGS, "Expected a boolean");
+    }
+    if (facade->callbacks.set_showing_desktop) {
+        facade->callbacks.set_showing_desktop(facade->callbacks.data, showing);
+    }
+    return sd_bus_reply_method_return(m, NULL) < 0 ? -EIO : 1;
+}
+
 static const sd_bus_vtable kwin_vtable[] = {
     SD_BUS_VTABLE_START(0),
+    SD_BUS_PROPERTY("showingDesktop", "b", property_showing, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_METHOD("showDesktop", "b", "", method_show_desktop, 0),
+    SD_BUS_SIGNAL("showingDesktopChanged", "b", 0),
     SD_BUS_METHOD("activeOutputName", "", "s", method_active_output_name, 0),
     SD_BUS_METHOD("supportInformation", "", "s", method_support_information, 0),
     SD_BUS_VTABLE_END,
@@ -85,6 +109,15 @@ static bool current_available(const struct kwin_facade *facade) {
 
 static bool current_mode(const struct kwin_facade *facade) {
     return facade->callbacks.tablet_mode && facade->callbacks.tablet_mode(facade->callbacks.data);
+}
+
+void kwin_facade_showing_desktop_changed(struct kwin_facade *facade) {
+    if (!facade) return;
+    const bool showing = facade->callbacks.showing_desktop && facade->callbacks.showing_desktop(facade->callbacks.data);
+    if (showing == facade->announced_showing) return;
+    facade->announced_showing = showing;
+    sd_bus_emit_properties_changed(facade->bus, "/KWin", "org.kde.KWin", "showingDesktop", NULL);
+    sd_bus_emit_signal(facade->bus, "/KWin", "org.kde.KWin", "showingDesktopChanged", "b", (int)showing);
 }
 
 void kwin_facade_tablet_mode_changed(struct kwin_facade *facade) {
@@ -198,6 +231,10 @@ void kwin_facade_destroy(struct kwin_facade *facade) {
 }
 
 void kwin_facade_tablet_mode_changed(struct kwin_facade *facade) {
+    (void)facade;
+}
+
+void kwin_facade_showing_desktop_changed(struct kwin_facade *facade) {
     (void)facade;
 }
 
