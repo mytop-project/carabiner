@@ -555,6 +555,7 @@ static void recover_floating_windows(struct server *server);
 static void apply_lid_policy(struct server *server);
 static void apply_auto_rotation(struct server *server);
 static void update_form_factor_inputs(struct server *server);
+static bool output_is_internal_panel(const struct wlr_output *handle);
 static bool place_shell_applet_popup(struct window *window);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
