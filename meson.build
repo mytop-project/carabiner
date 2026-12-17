@@ -248,7 +248,7 @@ executable(
   ['main.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
-   'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'nightlight.c', 'screensaver_host.c', 'virtual_keyboard.c',
+   'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'nightlight.c', 'battery_guard.c', 'screensaver_host.c', 'virtual_keyboard.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
@@ -411,6 +411,14 @@ nightlight_test = executable(
   include_directories: include_directories('.'),
 )
 test('nightlight', nightlight_test, timeout: 30)
+
+battery_guard_test = executable(
+  'test-battery-guard',
+  ['tests/test_battery_guard.c', 'battery_guard.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('battery-guard', battery_guard_test, timeout: 30)
 
 auto_rotate_test = executable(
   'test-auto-rotate',

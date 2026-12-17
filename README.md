@@ -613,3 +613,15 @@ The compositor serves `org.mytop.Carabiner` on the session bus, object
 
 The Lavender Settings launcher calls this method and falls back to a plain start
 outside a Carabiner session.
+
+## Battery protection when Power Devil is missing
+
+Power Devil warns at a low battery level and hibernates or sleeps at a critical
+one. If it is not running in a Lavender session, the compositor does the same
+with Power Devil's own settings (`BatteryLowLevel`, `BatteryCriticalLevel` and
+`BatteryCriticalAction` in `powerdevilrc`; defaults 10, 5 and hibernate when the
+machine can, otherwise sleep). It checks the battery in `/sys/class/power_supply`
+every 30 seconds (every 10 seconds when low), shows a low and a critical
+notification, and carries out the action 30 seconds after the critical
+notification unless the charger is plugged in. It does nothing while Power Devil
+owns `org.kde.Solid.PowerManagement`.

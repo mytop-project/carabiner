@@ -79,6 +79,7 @@
 
 #include "output_config.h"
 #include "output_management.h"
+#include "battery_guard.h"
 #include "plasma_shell.h"
 #include "global_shortcuts.h"
 #include "kglobalaccel_host.h"
@@ -272,6 +273,8 @@ struct server {
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
     struct wl_event_source *nightlight_timer;
+    struct wl_event_source *battery_timer;
+    struct battery_guard_state battery_state;
     int nightlight_applied_k;       // what the outputs were last given; 0 before the first time
     uint32_t nightlight_preview_k;  // 0 when no preview runs
     int64_t nightlight_preview_end;
@@ -7536,6 +7539,127 @@ static int nightlight_tick(void *data) {
     return 0;
 }
 
+// Power Devil owns battery warnings and the critical action. When it is not
+// running (it failed to start, or was removed), the compositor does the same
+// with Power Devil's own settings, because a laptop that runs flat without a
+// warning can lose its battery.
+#define POWER_DEVIL_SERVICE "org.kde.Solid.PowerManagement"
+
+static void run_power_command(struct server *server, char *const command[]) {
+    struct child_process *child = calloc(1, sizeof(*child));
+    if (!child) return;
+    const int result = spawn_session_client(&child->pid, command, server->display_socket, NULL, -1, -1, false);
+    if (result) {
+        free(child);
+        wlr_log(WLR_ERROR, "Could not run %s: %s", command[0], strerror(result));
+        return;
+    }
+    wl_list_insert(&server->children, &child->link);
+}
+
+static bool file_contains(const char *path, const char *needle) {
+    char text[256] = "";
+    FILE *file = fopen(path, "r");
+    if (!file) return false;
+    const size_t n = fread(text, 1, sizeof(text) - 1, file);
+    fclose(file);
+    text[n] = '\0';
+    return strstr(text, needle) != NULL;
+}
+
+// Needs a resume device, hibernation in the kernel and no lockdown.
+static bool can_hibernate(void) {
+    char resume[64] = "";
+    FILE *file = fopen("/sys/power/resume", "r");
+    if (!file) return false;
+    if (!fgets(resume, sizeof(resume), file)) resume[0] = '\0';
+    fclose(file);
+    return file_contains("/sys/power/state", "disk") && resume[0] != '\0' && strncmp(resume, "0:0", 3) != 0
+        && !file_contains("/sys/kernel/security/lockdown", "[integrity]")
+        && !file_contains("/sys/kernel/security/lockdown", "[confidentiality]");
+}
+
+static void battery_guard_notify(struct server *server, bool critical, int percent) {
+    char body[160];
+    snprintf(body, sizeof(body), critical
+        ? "Battery at %d%%. The computer will go to sleep soon. Plug in the charger now."
+        : "Battery at %d%%. Plug in the charger.", percent);
+    char *command[] = {"/usr/bin/notify-send", "-u", "critical", "-i",
+        critical ? "battery-caution" : "battery-low", critical ? "Battery critical" : "Battery low", body, NULL};
+    run_power_command(server, command);
+}
+
+static void battery_guard_act(struct server *server, int configured) {
+    int action = configured;
+    if (action == BATTERY_ACTION_AUTO) {
+        action = can_hibernate() ? BATTERY_ACTION_HIBERNATE : BATTERY_ACTION_SLEEP;
+    }
+    if (action == BATTERY_ACTION_HIBERNATE) {
+        // Fall back to sleep when the machine cannot hibernate after all.
+        char *command[] = {"/bin/sh", "-c", "systemctl hibernate || systemctl suspend", NULL};
+        run_power_command(server, command);
+    } else if (action == BATTERY_ACTION_SLEEP) {
+        char *command[] = {"/usr/bin/systemctl", "suspend", NULL};
+        run_power_command(server, command);
+    } else if (action == BATTERY_ACTION_SHUTDOWN) {
+        char *command[] = {"/usr/bin/systemctl", "poweroff", NULL};
+        run_power_command(server, command);
+    }
+}
+
+static int battery_tick(void *data) {
+    struct server *server = data;
+    int next_ms = 30000;
+    if (kwin_facade_name_has_owner(server->kwin_facade, POWER_DEVIL_SERVICE)) {
+        server->battery_state = (struct battery_guard_state){0};
+        wl_event_source_timer_update(server->battery_timer, next_ms);
+        return 0;
+    }
+    struct battery_guard_config config;
+    battery_guard_default_config(&config);
+    const char *base = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    char path[PATH_MAX];
+    path[0] = '\0';
+    if (base && *base == '/') {
+        snprintf(path, sizeof(path), "%s/powerdevilrc", base);
+    } else if (home && *home == '/') {
+        snprintf(path, sizeof(path), "%s/.config/powerdevilrc", home);
+    }
+    FILE *file = path[0] ? fopen(path, "r") : NULL;
+    if (file) {
+        char text[8192];
+        const size_t n = fread(text, 1, sizeof(text) - 1, file);
+        fclose(file);
+        text[n] = '\0';
+        battery_guard_parse_config(text, &config);
+    }
+    const struct battery_reading reading = battery_guard_read("/sys/class/power_supply");
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    switch (battery_guard_step(&server->battery_state, &config, reading, now.tv_sec)) {
+    case BATTERY_EVENT_LOW:
+        wlr_log(WLR_INFO, "Battery low (%d%%); Power Devil is not running", reading.percent);
+        battery_guard_notify(server, false, reading.percent);
+        break;
+    case BATTERY_EVENT_CRITICAL:
+        wlr_log(WLR_INFO, "Battery critical (%d%%); Power Devil is not running", reading.percent);
+        battery_guard_notify(server, true, reading.percent);
+        break;
+    case BATTERY_EVENT_ACT:
+        wlr_log(WLR_INFO, "Battery critical (%d%%): acting, Power Devil is not running", reading.percent);
+        battery_guard_act(server, config.action);
+        break;
+    case BATTERY_EVENT_NONE:
+        break;
+    }
+    if (reading.present && reading.discharging && reading.percent <= config.low_level) {
+        next_ms = 10000;
+    }
+    wl_event_source_timer_update(server->battery_timer, next_ms);
+    return 0;
+}
+
 static void facade_nightlight_status(void *data, struct kwin_facade_nightlight *status) {
     struct server *server = data;
     bool daylight;
@@ -7956,6 +8080,12 @@ int main(int argc, char *argv[]) {
         if (server.nightlight_timer) {
             wl_event_source_timer_update(server.nightlight_timer, 1000);
         }
+        if (server.private_desktop_session) {
+            server.battery_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.display), battery_tick, &server);
+            if (server.battery_timer) {
+                wl_event_source_timer_update(server.battery_timer, 45000);
+            }
+        }
         // Also optional: apps inhibit the screensaver here while a video plays.
         server.last_activity_ms = activity_clock_ms();
         const struct screensaver_host_callbacks screensaver_callbacks = {
@@ -8247,6 +8377,9 @@ cleanup:
     server.virtual_keyboard = NULL;
     if (server.nightlight_timer) {
         wl_event_source_remove(server.nightlight_timer);
+    }
+    if (server.battery_timer) {
+        wl_event_source_remove(server.battery_timer);
     }
     kwin_facade_destroy(server.kwin_facade);
     server.kwin_facade = NULL;

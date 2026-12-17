@@ -63,5 +63,7 @@ void kwin_facade_destroy(struct kwin_facade *facade);
 void kwin_facade_tablet_mode_changed(struct kwin_facade *facade);
 // Call when show-desktop may have changed; announces only real changes.
 void kwin_facade_showing_desktop_changed(struct kwin_facade *facade);
+// True when some process currently owns the given well-known name on the session bus.
+bool kwin_facade_name_has_owner(struct kwin_facade *facade, const char *name);
 // Call when the Night Light status may have changed; announces only real changes.
 void kwin_facade_nightlight_changed(struct kwin_facade *facade);

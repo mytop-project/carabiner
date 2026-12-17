@@ -504,6 +504,14 @@ struct kwin_facade *kwin_facade_create(struct wl_event_loop *loop, const struct 
     return facade;
 }
 
+bool kwin_facade_name_has_owner(struct kwin_facade *facade, const char *name) {
+    if (!facade || !facade->bus) return false;
+    sd_bus_creds *creds = NULL;
+    const int r = sd_bus_get_name_creds(facade->bus, name, SD_BUS_CREDS_UNIQUE_NAME, &creds);
+    sd_bus_creds_unref(creds);
+    return r >= 0;
+}
+
 void kwin_facade_destroy(struct kwin_facade *facade) {
     if (!facade) return;
     if (facade->source) wl_event_source_remove(facade->source);
@@ -541,6 +549,12 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
     (void)sd_bus_handle;
     (void)callbacks;
     return NULL;
+}
+
+bool kwin_facade_name_has_owner(struct kwin_facade *facade, const char *name) {
+    (void)facade;
+    (void)name;
+    return false;
 }
 
 void kwin_facade_destroy(struct kwin_facade *facade) {
