@@ -22,6 +22,7 @@ BuildRequires:  pkgconfig(libdrm)
 BuildRequires:  pkgconfig(libsystemd)
 BuildRequires:  pkgconfig(pixman-1)
 BuildRequires:  pkgconfig(pangocairo)
+BuildRequires:  pkgconfig(cairo)
 BuildRequires:  pkgconfig(wayland-client)
 BuildRequires:  pkgconfig(wayland-protocols) >= 1.39
 BuildRequires:  pkgconfig(wayland-scanner)
@@ -235,6 +236,7 @@ grep -Fx 'TryExec=%{lavender_prefix}/bin/plasmashell' "$preview_entry"
 grep -Fx 'DesktopNames=Mytop-Lavender;Mytop;KDE;' "$preview_entry"
 test -x %{buildroot}%{_bindir}/mytop-session
 test -x %{buildroot}%{_bindir}/mytop-compositor
+test -x %{buildroot}%{_libexecdir}/mytop-screenshot
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-launcher
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-lock
@@ -282,6 +284,7 @@ fi
 %license LICENSE protocols/MIT-CMU.txt protocols/LGPL-2.1-or-later.txt
 %doc README.md
 %{_bindir}/mytop-compositor
+%{_libexecdir}/mytop-screenshot
 
 %files -n rainbow-session-common
 %license LICENSE windowcast/LICENSE

@@ -125,7 +125,7 @@ enum shortcut_key {
     NEXT_DISPLAY_KEY = 1 << 16, PREVIOUS_DISPLAY_KEY = 1 << 17, ALT_CLOSE_KEY = 1 << 18,
     RUNNER_KEY = 1 << 19, LAVENDER_LOCK_KEY = 1 << 20,
     VOLUME_UP_KEY = 1 << 21, VOLUME_DOWN_KEY = 1 << 22, MUTE_KEY = 1 << 23, MIC_MUTE_KEY = 1 << 24,
-    RUNNER_F2_KEY = 1 << 25, CONTROL_KEY = 1 << 26, DOWN_KEY = 1 << 27,
+    RUNNER_F2_KEY = 1 << 25, CONTROL_KEY = 1 << 26, DOWN_KEY = 1 << 27, SCREENSHOT_KEY = 1 << 28,
 };
 
 #define WORKSPACE_COUNT 5
@@ -155,6 +155,7 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_P: return PANEL_KEY;
     case KEY_UP: return MAXIMIZE_KEY;
     case KEY_DOWN: return DOWN_KEY;
+    case KEY_SYSRQ: return SCREENSHOT_KEY;   // the Print key
     case KEY_RIGHT: return NEXT_DISPLAY_KEY;
     case KEY_LEFT: return PREVIOUS_DISPLAY_KEY;
     case KEY_F: return FULLSCREEN_KEY;
@@ -316,6 +317,12 @@ struct server {
     int compartment_socket;
     struct wl_event_source *compartment_requests;
     const char *portal_launcher, *portal_backend;
+    // The Print key helper and the capture globals only it can see.
+    const char *screenshot_tool;
+    struct wlr_ext_output_image_capture_source_manager_v1 *screenshot_source;
+    struct wlr_ext_image_copy_capture_manager_v1 *screenshot_copy;
+    struct wl_client *screenshot_client;
+    struct wl_listener screenshot_client_destroy;
     struct wlr_ext_output_image_capture_source_manager_v1 *portal_output_source;
     struct wlr_ext_image_copy_capture_manager_v1 *portal_copy;
     struct wl_global *portal_indicator_manager;
@@ -603,6 +610,7 @@ static void reset_portal_for_output_change(struct server *server) {
     stop_portal(server);
 }
 static void update_portal_indicators(struct server *server);
+static void start_screenshot(struct server *server);
 
 static struct wlr_box window_layout_box(const struct window *window) {
     struct wlr_box box = window->ops->get_geometry(window);
@@ -5137,6 +5145,11 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         }
         return true;
     }
+    if (!server->locked && server->screenshot_copy && modifiers == 0 && shortcut == SCREENSHOT_KEY) {
+        device->swallowed_shortcuts |= shortcut;
+        start_screenshot(server);
+        return true;
+    }
     if (!server->locked && server->wpctl && modifiers == 0 &&
             (shortcut & (VOLUME_UP_KEY | VOLUME_DOWN_KEY | MUTE_KEY | MIC_MUTE_KEY))) {
         enum child_kind kind;
@@ -6516,6 +6529,18 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
             return compartment_view_global(global);
         }
     }
+    // The screenshot helper's private connection sees the capture globals and
+    // the outputs, and nothing else; nobody else sees the capture globals.
+    const bool screenshot_global = (server->screenshot_source && global == server->screenshot_source->global)
+        || (server->screenshot_copy && global == server->screenshot_copy->global);
+    if (server->screenshot_client && client == server->screenshot_client) {
+        const struct wl_interface *interface = wl_global_get_interface(global);
+        return !server->locked && (screenshot_global || interface == &wl_output_interface
+            || interface == &wl_shm_interface);
+    }
+    if (screenshot_global) {
+        return false;
+    }
     bool plasma_shell_visible = false;
     if (plasma_shell_filter_global(server->plasma_shell, client, global, &plasma_shell_visible)) {
         return plasma_shell_visible;
@@ -6950,6 +6975,91 @@ static void start_portal(struct server *server) {
     wl_list_insert(&server->children, &child->link);
 }
 
+static void screenshot_client_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, screenshot_client_destroy);
+    server->screenshot_client = NULL;
+    wl_list_remove(&server->screenshot_client_destroy.link);
+}
+
+static bool make_directory_path(char *path) {
+    for (char *p = path + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            const int result = mkdir(path, 0755);
+            *p = '/';
+            if (result < 0 && errno != EEXIST) {
+                return false;
+            }
+        }
+    }
+    return mkdir(path, 0755) == 0 || errno == EEXIST;
+}
+
+// Print key: the helper saves the display under the pointer to
+// ~/Pictures/Screenshots/Screenshot_DATE_TIME.png.
+static void start_screenshot(struct server *server) {
+    const char *home = getenv("HOME");
+    if (!server->screenshot_tool || server->screenshot_client || server->locked || !home || *home != '/') {
+        return;
+    }
+    struct wlr_output *target = wlr_output_layout_output_at(server->layout, server->cursor->x, server->cursor->y);
+    if (!target) {
+        struct output *first;
+        wl_list_for_each(first, &server->outputs, link) {
+            if (first->handle->enabled) {
+                target = first->handle;
+                break;
+            }
+        }
+    }
+    if (!target) {
+        return;
+    }
+    char directory[PATH_MAX], file[PATH_MAX + 64];
+    snprintf(directory, sizeof(directory), "%s/Pictures/Screenshots", home);
+    time_t now = time(NULL);
+    struct tm local;
+    char stamp[32];
+    localtime_r(&now, &local);
+    strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
+    snprintf(file, sizeof(file), "%s/Screenshot_%s.png", directory, stamp);
+    if (!make_directory_path(directory)) {
+        wlr_log(WLR_ERROR, "Cannot create %s", directory);
+        return;
+    }
+    struct child_process *child = calloc(1, sizeof(*child));
+    int connection[2];
+    if (!child || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
+        free(child);
+        return;
+    }
+    server->screenshot_client = attach_private_client(server->display, connection[0], "--screenshot-tool");
+    if (!server->screenshot_client) {
+        close(connection[1]);
+        free(child);
+        return;
+    }
+    server->screenshot_client_destroy.notify = screenshot_client_destroyed;
+    wl_client_add_destroy_listener(server->screenshot_client, &server->screenshot_client_destroy);
+    char *command[] = {(char *)server->screenshot_tool, target->name, file, NULL};
+    const int result = spawn_session_client(&child->pid, command, NULL, NULL, connection[0], connection[1], true);
+    close(connection[1]);
+    if (result) {
+        wl_client_destroy(server->screenshot_client);
+        free(child);
+        wlr_log(WLR_ERROR, "Could not start the screenshot tool: %s", strerror(result));
+        return;
+    }
+    wl_list_insert(&server->children, &child->link);
+}
+
+static bool install_screenshot_capture(struct server *server) {
+    server->screenshot_source = wlr_ext_output_image_capture_source_manager_v1_create(server->display, 1);
+    server->screenshot_copy = wlr_ext_image_copy_capture_manager_v1_create(server->display, 1);
+    return server->screenshot_source && server->screenshot_copy;
+}
+
 static bool install_session_lock(struct server *server, int fd) {
     server->lock_manager = wlr_session_lock_manager_v1_create(server->display);
     if (!server->lock_manager) {
@@ -7155,6 +7265,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 if (strcmp(server->shares[share].command, value) == 0) return false;
             }
             server->shares[server->share_count++].command = value;
+        } else if (strcmp(name, "--screenshot-tool") == 0 && !server->screenshot_tool) {
+            server->screenshot_tool = value;
         } else if (strcmp(name, "--portal-capture-launcher") == 0 && !server->portal_launcher) {
             server->portal_launcher = value;
         } else if (strcmp(name, "--portal-capture-backend") == 0 && !server->portal_backend) {
@@ -7612,6 +7724,13 @@ int main(int argc, char *argv[]) {
         wlr_log(WLR_ERROR, "Could not initialize the private portal capture connection");
         goto cleanup;
     }
+    if (!server.screenshot_tool && !server.portal_launcher && access("/usr/libexec/mytop-screenshot", X_OK) == 0) {
+        server.screenshot_tool = "/usr/libexec/mytop-screenshot";
+    }
+    if (server.screenshot_tool && !server.portal_launcher && !install_screenshot_capture(&server)) {
+        wlr_log(WLR_ERROR, "Could not set up screenshots; the Print key stays off");
+        server.screenshot_tool = NULL;
+    }
     if (server.panel || server.private_desktop_session) {
         server.taskbar = wlr_foreign_toplevel_manager_v1_create(server.display);
         if (!server.taskbar) {
@@ -7742,7 +7861,7 @@ int main(int argc, char *argv[]) {
     }
 #endif
     if (server.output_management || server.lock_manager || server.workspaces || server.taskbar || server.share_count > 0
-            || server.portal_copy || server.x11_display || server.compartment_view_count > 0 || server.compartment_viewer) {
+            || server.portal_copy || server.screenshot_copy || server.x11_display || server.compartment_view_count > 0 || server.compartment_viewer) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
     for (size_t i = 0; i < server.compartment_view_count; i++) {

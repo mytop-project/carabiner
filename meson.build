@@ -259,6 +259,35 @@ executable(
   install: true,
 )
 
+
+# The Print key helper: a Wayland client that saves one display as a PNG.
+screenshot_client_headers = []
+foreach spec : [
+  ['ext-image-capture-source-v1', protocol_dir / 'ext-image-capture-source/ext-image-capture-source-v1.xml'],
+  ['ext-image-copy-capture-v1', protocol_dir / 'ext-image-copy-capture/ext-image-copy-capture-v1.xml'],
+]
+  screenshot_client_headers += custom_target(
+    spec[0] + '-client-header',
+    input: spec[1],
+    output: spec[0] + '-client-protocol.h',
+    command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+  )
+  screenshot_client_headers += custom_target(
+    spec[0] + '-client-code',
+    input: spec[1],
+    output: spec[0] + '-client-protocol.c',
+    command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+  )
+endforeach
+cairo_dep = dependency('cairo')
+executable(
+  'mytop-screenshot',
+  ['tools/mytop-screenshot.c'] + screenshot_client_headers,
+  dependencies: [wayland_client, cairo_dep],
+  install: true,
+  install_dir: get_option('libexecdir'),
+)
+
 # Protocol tests on wlroots' headless backend. Run with `meson test`.
 test_c_args = ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L']
 window_switcher_test = executable(
