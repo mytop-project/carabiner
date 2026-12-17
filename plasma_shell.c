@@ -24,6 +24,17 @@ struct plasma_surface {
     bool positioned;
 };
 
+// Roles the shell positions itself: applet popups, the volume and brightness
+// OSD, notifications and tooltips. They stay out of the task list and the
+// window switcher, and the compositor places them where the shell asks.
+static bool role_is_shell_popup(uint32_t role) {
+    return role == ORG_KDE_PLASMA_SURFACE_ROLE_APPLETPOPUP
+        || role == ORG_KDE_PLASMA_SURFACE_ROLE_ONSCREENDISPLAY
+        || role == ORG_KDE_PLASMA_SURFACE_ROLE_NOTIFICATION
+        || role == ORG_KDE_PLASMA_SURFACE_ROLE_CRITICALNOTIFICATION
+        || role == ORG_KDE_PLASMA_SURFACE_ROLE_TOOLTIP;
+}
+
 static struct plasma_surface *find_surface(struct plasma_shell *shell,
         const struct wlr_surface *surface) {
     if (!shell) return NULL;
@@ -36,13 +47,13 @@ static struct plasma_surface *find_surface(struct plasma_shell *shell,
 
 bool plasma_shell_is_applet_popup(struct plasma_shell *shell, const struct wlr_surface *surface) {
     const struct plasma_surface *entry = find_surface(shell, surface);
-    return entry && entry->role == ORG_KDE_PLASMA_SURFACE_ROLE_APPLETPOPUP;
+    return entry && role_is_shell_popup(entry->role);
 }
 
 bool plasma_shell_applet_position(struct plasma_shell *shell, const struct wlr_surface *surface,
         int *x, int *y) {
     const struct plasma_surface *entry = find_surface(shell, surface);
-    if (!entry || !entry->positioned || entry->role != ORG_KDE_PLASMA_SURFACE_ROLE_APPLETPOPUP) return false;
+    if (!entry || !entry->positioned || !role_is_shell_popup(entry->role)) return false;
     *x = entry->x;
     *y = entry->y;
     return true;
@@ -72,7 +83,7 @@ static void position_request(struct wl_client *client, struct wl_resource *resou
     entry->positioned = true;
     entry->x = x;
     entry->y = y;
-    if (entry->role == ORG_KDE_PLASMA_SURFACE_ROLE_APPLETPOPUP) {
+    if (role_is_shell_popup(entry->role)) {
         entry->shell->host.changed(entry->shell->host.data, entry->surface);
     }
 }
@@ -81,9 +92,9 @@ static void role_request(struct wl_client *client, struct wl_resource *resource,
     (void)client;
     struct plasma_surface *entry = wl_resource_get_user_data(resource);
     if (entry->role == role) return;
-    const bool was_applet = entry->role == ORG_KDE_PLASMA_SURFACE_ROLE_APPLETPOPUP;
+    const bool was_applet = role_is_shell_popup(entry->role);
     entry->role = role;
-    if (was_applet || role == ORG_KDE_PLASMA_SURFACE_ROLE_APPLETPOPUP) {
+    if (was_applet || role_is_shell_popup(role)) {
         entry->shell->host.changed(entry->shell->host.data, entry->surface);
     }
 }
