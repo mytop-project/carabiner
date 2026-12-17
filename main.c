@@ -84,6 +84,7 @@
 #include "dpms.h"
 #include "input_config.h"
 #include "kwin_facade.h"
+#include "screensaver_host.h"
 #include "form_factor.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -250,6 +251,9 @@ struct server {
     struct plasma_shell *plasma_shell;
     struct kglobalaccel_host *kglobalaccel;
     struct kwin_facade *kwin_facade;
+    struct screensaver_host *screensaver;
+    bool screensaver_inhibited;
+    uint64_t last_activity_ms;
     struct form_factor *form_factor;
     struct wl_global *data_control_global, *ext_data_control_global;
     struct virtual_keyboard *virtual_keyboard;
@@ -1806,7 +1810,14 @@ static void dpms_request(void *data, void *key, bool on) {
     output_set_dpms(key, on);
 }
 
+static uint64_t activity_clock_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
 static void note_input_activity(struct server *server) {
+    server->last_activity_ms = activity_clock_ms();
     wake_blanked_outputs(server);
     update_idle_inhibition(server);
     wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
@@ -1850,6 +1861,7 @@ static void set_locked(struct server *server, bool locked) {
     const bool lock_changed = server->locked != locked;
     server->locked = locked;
     if (lock_changed) {
+        screensaver_host_set_active(server->screensaver, locked);
         global_shortcuts_lock_changed(server->global_shortcuts);
         struct wl_resource *resource;
         wl_resource_for_each(resource, &server->shell_lock_resources) {
@@ -2172,7 +2184,8 @@ static bool idle_surface_visible(struct server *server, struct wlr_surface *surf
 }
 
 static bool update_idle_inhibition_except(struct server *server, const struct wlr_idle_inhibitor_v1 *except) {
-    bool inhibited = false;
+    // A client that called org.freedesktop.ScreenSaver.Inhibit keeps the screen awake.
+    bool inhibited = !server->locked && server->screensaver_inhibited;
     if (!server->locked) {
         struct wlr_idle_inhibitor_v1 *inhibitor;
         wl_list_for_each(inhibitor, &server->idle_inhibit->inhibitors, link) {
@@ -6181,6 +6194,29 @@ static void start_drag(struct wl_listener *listener, void *data) {
     }
 }
 
+static void screensaver_inhibit_changed(void *data, bool inhibited) {
+    struct server *server = data;
+    server->screensaver_inhibited = inhibited;
+    update_idle_inhibition(server);
+}
+
+static void screensaver_lock(void *data) {
+    struct server *server = data;
+    if (!server->locked && server->locker) {
+        start_child(server, server->locker, LOCKER_CHILD);
+    }
+}
+
+static void screensaver_activity(void *data) {
+    note_input_activity(data);
+}
+
+static uint64_t screensaver_idle_ms(void *data) {
+    const struct server *server = data;
+    const uint64_t now = activity_clock_ms();
+    return now > server->last_activity_ms ? now - server->last_activity_ms : 0;
+}
+
 static void shell_lock_request(struct wl_client *client, struct wl_resource *resource) {
     struct server *server = wl_resource_get_user_data(resource);
     if (client == server->panel_client && server->private_desktop_session && server->locker) {
@@ -7155,6 +7191,17 @@ int main(int argc, char *argv[]) {
             .tablet_mode = facade_tablet_mode,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
+        // Also optional: apps inhibit the screensaver here while a video plays.
+        server.last_activity_ms = activity_clock_ms();
+        const struct screensaver_host_callbacks screensaver_callbacks = {
+            .data = &server,
+            .inhibit_changed = screensaver_inhibit_changed,
+            .lock = screensaver_lock,
+            .activity = screensaver_activity,
+            .idle_ms = screensaver_idle_ms,
+        };
+        server.screensaver = screensaver_host_create(wl_display_get_event_loop(server.display),
+            &screensaver_callbacks);
     }
     for (size_t i = 0; i < server.share_count; i++) {
         struct window_share *share = &server.shares[i];
@@ -7414,6 +7461,8 @@ cleanup:
     server.virtual_keyboard = NULL;
     kwin_facade_destroy(server.kwin_facade);
     server.kwin_facade = NULL;
+    screensaver_host_destroy(server.screensaver);
+    server.screensaver = NULL;
     // Input devices are destroyed later and still call into the form factor.
     form_factor_destroy(server.form_factor);
     server.form_factor = NULL;

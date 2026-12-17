@@ -115,6 +115,20 @@ its place in the layout and its windows stay where they are. Any keyboard,
 pointer or touch input wakes every blanked display, and a locked session wakes
 with a fresh lock-screen frame. Blanking is not offered to compartment clients.
 
+### Keeping the screen awake during video
+
+In a private desktop session Carabiner also answers `org.freedesktop.ScreenSaver`
+(and `org.kde.screensaver`) on the session bus, as kscreenlocker does in KWin.
+A player or browser that calls `Inhibit` holds the compositor's idle state, so
+the idle lock and idle notifications wait, and the call is forwarded to Power
+Devil's policy agent so it does not dim or suspend either. The inhibition ends
+on `UnInhibit` or when the client leaves the bus; only the client that took one
+may release it. `Lock` and `SetActive(true)` start the session locker,
+`SimulateUserActivity` counts as input, `GetSessionIdleTime` reports time since
+the last input, and `ActiveChanged` follows the lock. Nothing can unlock through
+this interface. Inhibitions are not offered while the session is locked. Any
+process of the same user on the bus may call it.
+
 ### Closing the lid
 
 With the lid closed and another display in use, the built-in panel (`eDP-*`,
