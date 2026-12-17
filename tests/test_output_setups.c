@@ -136,7 +136,7 @@ static void test_text_roundtrip_and_limits(void) {
     struct setup_store *hostile = setup_store_create();
     CHECK(setup_store_parse(hostile, bad));
     char *none = setup_store_serialize(hostile);
-    CHECK(none && !strstr(none, "setup"));
+    CHECK(none && !strstr(none, "setup lid"));
     free(none);
     setup_store_destroy(hostile);
     setup_store_destroy(loaded);

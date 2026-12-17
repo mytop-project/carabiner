@@ -230,7 +230,7 @@ static bool lid_closed_from_open(const struct setup_output *outputs, size_t coun
         logical_size(&states[i], &w, &h);
         bool overlap = false;
         for (size_t j = 0; j < count && !overlap; j++) {
-            if (j == i) continue;
+            if (j == i || !states[j].enabled) continue;
             int ow, oh;
             logical_size(&states[j], &ow, &oh);
             overlap = rects_overlap(states[j].x, states[j].y, ow, oh, x, y, w, h);
