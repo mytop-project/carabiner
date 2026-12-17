@@ -1,9 +1,10 @@
 <!--
-
-Landed here 2026-12-17 from review branch `review/kwin-dependency-audit` of `lavender-workspace`, unchanged. Carabiner was named `mytop-compositor` when this was written.
 SPDX-FileCopyrightText: 2026 Mytop contributors
 SPDX-License-Identifier: GPL-2.0-or-later
 -->
+
+Landed here 2026-12-17 from review branch `review/kwin-dependency-audit` of `lavender-workspace`, unchanged. Carabiner was named `mytop-compositor` when this was written.
+
 
 # KWin dependency audit for the Lavender and Lilac session
 
