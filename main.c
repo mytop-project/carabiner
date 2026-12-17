@@ -3708,11 +3708,26 @@ static bool begin_window_grab(struct window *window, struct wlr_seat_client *sea
         return false;
     }
     server->grabbed_window = window;
+    const bool was_tiled = window->tiled != 0;
+    const struct wlr_box tiled_box = window_layout_box(window);
     window->tiled = 0;
     window->resize_anchor_edges = WLR_EDGE_NONE;
     window->resize_ending = false;
     server->move_offset_x = server->cursor->x - window->tree->node.x;
     server->move_offset_y = server->cursor->y - window->tree->node.y;
+    if (was_tiled && tiled_box.width > 0) {
+        // Dragging a tiled window away gives it back its old size, held at
+        // the same place under the pointer, as in Plasma.
+        const double fraction = server->move_offset_x / tiled_box.width;
+        restore_floating_window(window);
+        const struct wlr_box restored = window->restored;
+        if (restored.width > 0) {
+            server->move_offset_x = fraction * restored.width;
+            if (restored.height > 0 && server->move_offset_y > restored.height) {
+                server->move_offset_y = restored.height / 2.0;
+            }
+        }
+    }
     return true;
 }
 
