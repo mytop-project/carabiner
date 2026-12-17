@@ -564,14 +564,14 @@ static void test_atomic_apply(struct test_client *client) {
     int applied_before = fixture.applied_count;
     struct test_config config;
     config_begin(client, &config);
-    kde_output_configuration_v2_scale(config.proxy, second->proxy, wl_fixed_from_double(1.5));
+    kde_output_configuration_v2_scale(config.proxy, second->proxy, wl_fixed_from_double(1.3333));   // rounds to 160/120
     kde_output_configuration_v2_transform(config.proxy, third->proxy, WL_OUTPUT_TRANSFORM_90);
     kde_output_configuration_v2_position(config.proxy, third->proxy, 0, 1200);
     kde_output_configuration_v2_position(config.proxy, first->proxy, 100, 0);
     CHECK(config_finish(&config) == 1);
     kde_output_configuration_v2_destroy(config.proxy);
 
-    CHECK(second_output->scale > 1.49f && second_output->scale < 1.51f);
+    CHECK(second_output->scale > 1.3332f && second_output->scale < 1.3335f);
     CHECK(third_output->transform == WL_OUTPUT_TRANSFORM_90);
     struct wlr_output_layout_output *placement = wlr_output_layout_get(fixture.layout, third_output);
     REQUIRE(placement != NULL);
@@ -581,7 +581,7 @@ static void test_atomic_apply(struct test_client *client) {
     CHECK(placement->x == 100);
     CHECK(fixture.applied_count > applied_before);
     // The device objects report the new state.
-    CHECK(second->scale > 1.49 && second->scale < 1.51);
+    CHECK(second->scale > 1.3332 && second->scale < 1.3335);
     CHECK(third->transform == WL_OUTPUT_TRANSFORM_90);
     CHECK(third->x == 0 && third->y == 1200);
     CHECK(first->x == 100);

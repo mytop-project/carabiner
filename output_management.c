@@ -743,6 +743,15 @@ static bool plan_change(struct output_management *om, struct om_change *change, 
         fail_reason(reason, reason_size, "Scale %.3f of %s is out of range", change->scale, wlr->name);
         return false;
     }
+    if (change->has_scale) {
+        // Clients learn the scale in 120ths (wp_fractional_scale_v1). Use the same
+        // value, so what the compositor applies is what clients draw for.
+        plan->scale = roundf(plan->scale * 120.0f) / 120.0f;
+        if (!(plan->scale > 0.0f)) {
+            fail_reason(reason, reason_size, "Scale %.3f of %s is too small", change->scale, wlr->name);
+            return false;
+        }
+    }
     plan->transform = change->has_transform ? change->transform : (int)wlr->transform;
     if (plan->transform < WL_OUTPUT_TRANSFORM_NORMAL || plan->transform > WL_OUTPUT_TRANSFORM_FLIPPED_270) {
         fail_reason(reason, reason_size, "Transform %d of %s is not valid", plan->transform, wlr->name);
