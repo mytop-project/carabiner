@@ -122,6 +122,26 @@ output_order_code = custom_target(
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+dpms_xml = files('protocols/dpms.xml')
+dpms_header = custom_target(
+  'dpms-header',
+  input: dpms_xml,
+  output: 'dpms-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+dpms_client_header = custom_target(
+  'dpms-client-header',
+  input: dpms_xml,
+  output: 'dpms-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+dpms_code = custom_target(
+  'dpms-code',
+  input: dpms_xml,
+  output: 'dpms-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 kde_output_device_xml = files('protocols/kde-output-device-v2.xml')
 kde_output_management_xml = files('protocols/kde-output-management-v2.xml')
 kde_output_server_headers = []
@@ -226,7 +246,7 @@ plasma_shell_code = custom_target(
 executable(
   'mytop-compositor',
   ['main.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
-   'window_capture.c', 'output_config.c', 'input_config.c', 'output_order.c', 'output_management.c', 'plasma_shell.c',
+   'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'virtual_keyboard.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
@@ -343,3 +363,12 @@ input_config_test = executable(
   include_directories: include_directories('.'),
 )
 test('input-config', input_config_test, timeout: 30)
+
+dpms_test = executable(
+  'test-dpms',
+  ['tests/test_dpms.c', 'dpms.c', dpms_header, dpms_client_header, dpms_code],
+  dependencies: [wayland_server, wayland_client],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('dpms', dpms_test, timeout: 30)

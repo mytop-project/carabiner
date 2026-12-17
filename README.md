@@ -105,6 +105,16 @@ The Fedora 45 package check uses the real, pinned Lavender Workspace RPMs
 and verifies that the dependency transaction and session registration succeed.
 Verify Lavender and the stock Plasma login entries separately on real hardware.
 
+### Blanking displays (DPMS)
+
+Carabiner serves KDE's `org_kde_kwin_dpms` so Power Devil, through libkscreen,
+can blank and wake displays on idle, from the power menu and from the lid
+action. Standby and suspend blank like off. Only real panels (DRM outputs)
+report support; nested and headless displays do not. A blanked display keeps
+its place in the layout and its windows stay where they are. Any keyboard,
+pointer or touch input wakes every blanked display, and a locked session wakes
+with a fresh lock-screen frame. Blanking is not offered to compartment clients.
+
 ### Display arrangement
 
 To carry over a stock Plasma Wayland layout, run `kscreen-doctor --json`

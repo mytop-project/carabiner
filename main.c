@@ -19,6 +19,7 @@
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
 #include <wlr/backend.h>
+#include <wlr/backend/drm.h>
 #include <wlr/backend/wayland.h>
 #ifdef MYTOP_HAVE_LIBINPUT
 #include <libinput.h>
@@ -80,6 +81,7 @@
 #include "plasma_shell.h"
 #include "global_shortcuts.h"
 #include "kglobalaccel_host.h"
+#include "dpms.h"
 #include "input_config.h"
 #include "kwin_facade.h"
 #include "form_factor.h"
@@ -221,6 +223,7 @@ struct server {
     int idle_lock_delay_ms;
     int keyboard_repeat_rate, keyboard_repeat_delay;
     struct input_config input_config;
+    struct dpms *dpms;
     struct wlr_seat *seat;
     struct wl_list devices;
     struct wl_list touch_contacts;
@@ -348,6 +351,9 @@ struct output {
     struct output_order_entry order_entry;
     uint32_t lock_frame_seq;
     bool lock_frame_pending, lock_frame_presented, deferred_enable;
+    // Blanked by a DPMS request. The wlr_output is disabled but the display
+    // stays in the layout and its windows stay where they are.
+    bool dpms_off;
     struct wl_listener frame, present, request_state, destroy;
 };
 
@@ -695,8 +701,9 @@ static void arrange_layers(struct server *server) {
                     bool mapped = layer->handle->surface->mapped;
                     bool reserves_space = mapped && layer->handle->current.exclusive_zone > 0;
                     if (reserves_space == (pass == 0)) {
-                        wlr_scene_node_set_enabled(&layer->scene->tree->node, output->handle->enabled);
-                        if (!output->handle->enabled) {
+                        const bool present = output->handle->enabled || output->dpms_off;
+                        wlr_scene_node_set_enabled(&layer->scene->tree->node, present);
+                        if (!present) {
                             struct wlr_surface *pointer = server->seat->pointer_state.focused_surface;
                             if (popup_root_surface(pointer) == layer->handle->surface) {
                                 wlr_seat_pointer_end_grab(server->seat);
@@ -920,6 +927,12 @@ static void output_request_state(struct wl_listener *listener, void *data) {
         wlr_log(WLR_ERROR, "Could not apply requested state for %s", output->handle->name);
         return;
     }
+    if (output->dpms_off && output->handle->enabled) {
+        output->dpms_off = false;
+        if (output->server->dpms) {
+            dpms_output_changed(output->server->dpms, output);
+        }
+    }
     if (!output->server->locked && changes_enabled) {
         // A fresh backend decision supersedes an enable that failed at unlock.
         output->deferred_enable = false;
@@ -1001,6 +1014,9 @@ static void output_destroy(struct wl_listener *listener, void *data) {
         if (layer->output == output) {
             wlr_layer_surface_v1_destroy(layer->handle);
         }
+    }
+    if (output->server->dpms) {
+        dpms_output_gone(output->server->dpms, output);
     }
     wl_list_remove(&output->frame.link);
     wl_list_remove(&output->present.link);
@@ -1692,7 +1708,100 @@ static void reset_idle_lock(struct server *server) {
     }
 }
 
+static bool output_commit_dpms(struct output *output, bool on) {
+    struct server *server = output->server;
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, on);
+    bool committed;
+    if (!on) {
+        committed = wlr_output_commit_state(output->handle, &state);
+    } else {
+        if (!output->handle->current_mode && !wl_list_empty(&output->handle->modes)) {
+            wlr_output_state_set_mode(&state, wlr_output_preferred_mode(output->handle));
+        }
+        struct wlr_scene_output *view = wlr_scene_get_scene_output(server->scene, output->handle);
+        if (view) {
+            wlr_damage_ring_add_whole(&view->damage_ring);
+        }
+        if (server->locked) {
+            // The desktop layers are hidden. Wake with a fresh buffer so the
+            // first frame cannot show a pre-lock desktop buffer.
+            committed = view && wlr_scene_output_build_state(view, &state, NULL)
+                && (state.committed & WLR_OUTPUT_STATE_BUFFER) && state.buffer
+                && wlr_output_commit_state(output->handle, &state);
+        } else {
+            committed = wlr_output_commit_state(output->handle, &state);
+        }
+    }
+    wlr_output_state_finish(&state);
+    return committed;
+}
+
+static void output_set_dpms(struct output *output, bool on) {
+    struct server *server = output->server;
+    if (on == !output->dpms_off) {
+        return;
+    }
+    if (!on && !output->handle->enabled) {
+        return; // already off for another reason
+    }
+    if (!output_commit_dpms(output, on)) {
+        wlr_log(WLR_ERROR, "Could not %s display %s", on ? "wake" : "blank", output->handle->name);
+        return;
+    }
+    output->dpms_off = !on;
+    output->lock_frame_pending = false;
+    output->lock_frame_presented = false;
+    if (on) {
+        arrange_layers(server);
+        recover_floating_windows(server);
+        arrange_lock_surfaces(server);
+        wlr_output_schedule_frame(output->handle);
+    } else if (server->focused_layer && server->focused_layer->output == output) {
+        release_layer_focus(server->focused_layer);
+    }
+    wlr_log(WLR_INFO, "Display %s %s", output->handle->name, on ? "woke" : "blanked");
+    sync_taskbar_windows(server);
+    acknowledge_lock(server);
+    if (server->dpms) {
+        dpms_output_changed(server->dpms, output);
+    }
+}
+
+static void wake_blanked_outputs(struct server *server) {
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->dpms_off) {
+            output_set_dpms(output, true);
+        }
+    }
+}
+
+static void *dpms_lookup(void *data, struct wl_resource *resource) {
+    struct server *server = data;
+    struct wlr_output *handle = wlr_output_from_resource(resource);
+    return handle ? output_for(server, handle) : NULL;
+}
+
+static bool dpms_supported(void *data, void *key) {
+    (void)data;
+    // Nested and headless displays are windows or fakes, not panels.
+    return wlr_output_is_drm(((struct output *)key)->handle);
+}
+
+static bool dpms_is_on(void *data, void *key) {
+    (void)data;
+    return !((struct output *)key)->dpms_off;
+}
+
+static void dpms_request(void *data, void *key, bool on) {
+    (void)data;
+    output_set_dpms(key, on);
+}
+
 static void note_input_activity(struct server *server) {
+    wake_blanked_outputs(server);
     update_idle_inhibition(server);
     wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
     if (!server->locked) {
@@ -3196,7 +3305,21 @@ static void recover_floating_window(struct window *window) {
     }
 }
 
+static bool any_output_blanked(const struct server *server) {
+    const struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->dpms_off) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void recover_floating_windows(struct server *server) {
+    // A blanked display is only asleep. Do not move windows off it.
+    if (any_output_blanked(server)) {
+        return;
+    }
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
         if (!window->maximized && !window->fullscreen && !place_shell_applet_popup(window)) {
@@ -6835,6 +6958,10 @@ int main(int argc, char *argv[]) {
         goto cleanup;
     }
     server.output_config = output_config_load();
+    {
+        const struct dpms_host dpms_host = {dpms_lookup, dpms_supported, dpms_is_on, dpms_request, &server};
+        server.dpms = dpms_create(server.display, &dpms_host);
+    }
     server.output_order = output_order_create(server.display,
         output_config_primary(preferred_connector, sizeof(preferred_connector)));
     if (!server.output_order) {
@@ -7215,6 +7342,8 @@ cleanup:
     if (backend) {
         wlr_backend_destroy(backend);
     }
+    dpms_destroy(server.dpms);
+    server.dpms = NULL;
     output_order_destroy(server.output_order);
     output_config_destroy(server.output_config);
     if (server.cursor) {
