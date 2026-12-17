@@ -320,6 +320,9 @@ struct server {
     const char *portal_launcher, *portal_backend;
     // The Print key helper and the capture globals only it can see.
     const char *screenshot_tool;
+    const char *settings_app;
+    struct wl_client *settings_client;
+    struct wl_listener settings_client_destroy;
     struct wlr_ext_output_image_capture_source_manager_v1 *screenshot_source;
     struct wlr_ext_image_copy_capture_manager_v1 *screenshot_copy;
     struct wl_client *screenshot_client;
@@ -613,6 +616,7 @@ static void reset_portal_for_output_change(struct server *server) {
 static void update_portal_indicators(struct server *server);
 static void start_screenshot(struct server *server);
 static void update_snap_preview(struct server *server);
+static void open_settings_page(struct server *server, const char *page);
 static void hide_snap_preview(struct server *server);
 
 static struct wlr_box window_layout_box(const struct window *window) {
@@ -1307,6 +1311,12 @@ static enum output_management_tier output_management_tier_of(void *data, const s
     if (server->panel_client && client == server->panel_client) {
         return OUTPUT_MANAGEMENT_WRITE;
     }
+    // The settings app the compositor started itself, over its own private
+    // connection, so the display page can change the arrangement. Nobody else
+    // gets it: a settings window opened any other way sees no displays.
+    if (server->settings_client && client == server->settings_client && !server->locked) {
+        return OUTPUT_MANAGEMENT_WRITE;
+    }
     return OUTPUT_MANAGEMENT_NONE;
 }
 
@@ -1925,6 +1935,9 @@ static void set_locked(struct server *server, bool locked) {
     }
     if (locked) {
         revoke_activation_tokens(server);
+        if (server->settings_client) {
+            wl_client_destroy(server->settings_client);
+        }
     }
     update_idle_inhibition(server);
     reset_idle_lock(server);
@@ -7102,6 +7115,59 @@ static void start_screenshot(struct server *server) {
     wl_list_insert(&server->children, &child->link);
 }
 
+static void settings_client_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, settings_client_destroy);
+    server->settings_client = NULL;
+    wl_list_remove(&server->settings_client_destroy.link);
+}
+
+// Opens Lavender Settings. The first window runs on a private connection that
+// is allowed to read and change the displays (see output_management_tier_of).
+// While it is open, later requests only raise it through the application's own
+// single-instance service. The program path is fixed at start-up and the page
+// has been checked to be a plain module name.
+static void open_settings_page(struct server *server, const char *page) {
+    if (!server->settings_app || server->locked) {
+        return;
+    }
+    struct child_process *child = calloc(1, sizeof(*child));
+    if (!child) {
+        return;
+    }
+    char *command[] = {(char *)server->settings_app, (char *)(page && *page ? page : NULL), NULL};
+    int connection[2] = {-1, -1};
+    int result;
+    if (server->settings_client) {
+        result = spawn_session_client(&child->pid, command, server->display_socket, NULL, -1, -1, false);
+    } else {
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
+            free(child);
+            return;
+        }
+        server->settings_client = attach_private_client(server->display, connection[0], "--settings-app");
+        if (!server->settings_client) {
+            close(connection[0]);
+            close(connection[1]);
+            free(child);
+            return;
+        }
+        server->settings_client_destroy.notify = settings_client_destroyed;
+        wl_client_add_destroy_listener(server->settings_client, &server->settings_client_destroy);
+        result = spawn_session_client(&child->pid, command, NULL, NULL, connection[0], connection[1], true);
+        close(connection[1]);
+        if (result) {
+            wl_client_destroy(server->settings_client);
+        }
+    }
+    if (result) {
+        free(child);
+        wlr_log(WLR_ERROR, "Could not start Lavender Settings: %s", strerror(result));
+        return;
+    }
+    wl_list_insert(&server->children, &child->link);
+}
+
 static bool install_screenshot_capture(struct server *server) {
     server->screenshot_source = wlr_ext_output_image_capture_source_manager_v1_create(server->display, 1);
     server->screenshot_copy = wlr_ext_image_copy_capture_manager_v1_create(server->display, 1);
@@ -7313,6 +7379,8 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 if (strcmp(server->shares[share].command, value) == 0) return false;
             }
             server->shares[server->share_count++].command = value;
+        } else if (strcmp(name, "--settings-app") == 0 && !server->settings_app && value[0] == '/') {
+            server->settings_app = value;
         } else if (strcmp(name, "--screenshot-tool") == 0 && !server->screenshot_tool) {
             server->screenshot_tool = value;
         } else if (strcmp(name, "--portal-capture-launcher") == 0 && !server->portal_launcher) {
@@ -7494,6 +7562,10 @@ static void facade_nightlight_preview(void *data, uint32_t kelvin) {
     server->nightlight_preview_k = kelvin >= NIGHTLIGHT_MIN_K && kelvin <= NIGHTLIGHT_MAX_K ? kelvin : 0;
     server->nightlight_preview_end = wall_clock_ms() + 15000;
     nightlight_apply(server, false);
+}
+
+static void facade_open_settings(void *data, const char *page) {
+    open_settings_page(data, page);
 }
 
 static void facade_nightlight_schedule(void *data, const struct nightlight_schedule *schedule) {
@@ -7778,6 +7850,9 @@ int main(int argc, char *argv[]) {
         wlr_log(WLR_ERROR, "Could not initialize the private portal capture connection");
         goto cleanup;
     }
+    if (!server.settings_app && access("/usr/bin/lavender-settings", X_OK) == 0) {
+        server.settings_app = "/usr/bin/lavender-settings";
+    }
     if (!server.screenshot_tool && !server.portal_launcher && access("/usr/libexec/mytop-screenshot", X_OK) == 0) {
         server.screenshot_tool = "/usr/libexec/mytop-screenshot";
     }
@@ -7872,6 +7947,7 @@ int main(int argc, char *argv[]) {
             .nightlight_inhibit_changed = facade_nightlight_inhibit_changed,
             .nightlight_preview = facade_nightlight_preview,
             .nightlight_schedule = facade_nightlight_schedule,
+            .open_settings = facade_open_settings,
             .reconfigure = facade_reconfigure,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);

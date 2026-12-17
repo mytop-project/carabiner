@@ -23,7 +23,7 @@ struct kwin_facade {
     sd_event *event;
     sd_bus_slot *kwin_slot, *tablet_slot;
     bool announced_available, announced_mode, announced_showing;
-    sd_bus_slot *nightlight_slot, *owner_slot, *schedule_slot;
+    sd_bus_slot *nightlight_slot, *owner_slot, *schedule_slot, *carabiner_slot;
     struct kwin_facade_nightlight announced_nightlight;
     struct { uint32_t cookie; char *sender; } *inhibitions;
     size_t inhibition_count;
@@ -153,6 +153,41 @@ void kwin_facade_tablet_mode_changed(struct kwin_facade *facade) {
 }
 
 // org.kde.KWin.NightLight at /org/kde/KWin/NightLight.
+// Lavender's own interface, for things only this compositor can do.
+#define CARABINER_SERVICE "org.mytop.Carabiner"
+#define CARABINER_PATH "/org/mytop/Carabiner"
+#define CARABINER_INTERFACE "org.mytop.Carabiner"
+
+// A page is a settings module name such as kcm_kscreen, or empty for the front page.
+static bool valid_settings_page(const char *page) {
+    size_t length = strlen(page);
+    if (length > 64) return false;
+    for (size_t i = 0; i < length; i++) {
+        const char c = page[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static int method_open_settings(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    struct kwin_facade *facade = userdata;
+    const char *page = NULL;
+    if (sd_bus_message_read(m, "s", &page) < 0 || !valid_settings_page(page)) {
+        return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "Not a settings page name");
+    }
+    if (facade->callbacks.open_settings) {
+        facade->callbacks.open_settings(facade->callbacks.data, page);
+    }
+    return sd_bus_reply_method_return(m, "");
+}
+
+static const sd_bus_vtable carabiner_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("OpenSettings", "s", "", method_open_settings, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_VTABLE_END
+};
+
 #define NIGHTLIGHT_PATH "/org/kde/KWin/NightLight"
 #define NIGHTLIGHT_INTERFACE "org.kde.KWin.NightLight"
 
@@ -421,6 +456,8 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
                 kwin_vtable, facade) < 0
             || sd_bus_add_object_vtable(facade->bus, &facade->tablet_slot, TABLET_PATH, TABLET_INTERFACE,
                 tablet_vtable, facade) < 0
+            || sd_bus_add_object_vtable(facade->bus, &facade->carabiner_slot, CARABINER_PATH, CARABINER_INTERFACE,
+                carabiner_vtable, facade) < 0
             || sd_bus_add_object_vtable(facade->bus, &facade->nightlight_slot, NIGHTLIGHT_PATH, NIGHTLIGHT_INTERFACE,
                 nightlight_vtable, facade) < 0
             || sd_bus_match_signal(facade->bus, &facade->owner_slot, "org.freedesktop.DBus", "/org/freedesktop/DBus",
@@ -460,6 +497,9 @@ struct kwin_facade *kwin_facade_create(struct wl_event_loop *loop, const struct 
         kwin_facade_destroy(facade);
         return NULL;
     }
+    if (sd_bus_request_name(facade->bus, CARABINER_SERVICE, 0) < 0) {
+        wlr_log(WLR_INFO, "Not serving " CARABINER_SERVICE "; settings cannot be opened through the compositor");
+    }
     wlr_log(WLR_INFO, "Serving a partial " KWIN_SERVICE " on the session bus");
     return facade;
 }
@@ -472,6 +512,7 @@ void kwin_facade_destroy(struct kwin_facade *facade) {
     sd_bus_slot_unref(facade->nightlight_slot);
     sd_bus_slot_unref(facade->owner_slot);
     sd_bus_slot_unref(facade->schedule_slot);
+    sd_bus_slot_unref(facade->carabiner_slot);
     for (size_t i = 0; i < facade->inhibition_count; i++) {
         free(facade->inhibitions[i].sender);
     }

@@ -42,6 +42,9 @@ struct kwin_facade_callbacks {
     void (*nightlight_preview)(void *data, uint32_t kelvin);   // 0 stops the preview
     // Sunrise and sunset from the Night Time service (org.kde.NightTime); called on every refresh.
     void (*nightlight_schedule)(void *data, const struct nightlight_schedule *schedule);
+    // org.mytop.Carabiner.OpenSettings(page): open Lavender Settings with display control. The
+    // page has already been checked to be a short module name.
+    void (*open_settings)(void *data, const char *page);
     // org.kde.KWin.reconfigure(): settings files changed.
     void (*reconfigure)(void *data);
 };

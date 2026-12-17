@@ -594,3 +594,22 @@ KDE menu open the same native manager. **Open legacy environment controls**
 continues to open the old dialog explicitly. Builds without the native
 manager continue to use the legacy controls. User overrides that point at
 another executable are not rewritten.
+
+## Display settings (Lavender Settings)
+
+Reading and changing the display arrangement (`kde_output_device_v2`,
+`kde_output_management_v2`) is limited to the private shell connection and to
+one Lavender Settings process that the compositor starts itself. Any other
+settings window sees no displays.
+
+The compositor serves `org.mytop.Carabiner` on the session bus, object
+`/org/mytop/Carabiner`, with one method:
+
+* `OpenSettings(s page)` starts `/usr/bin/lavender-settings` (or the path given
+  with `--settings-app`) over a private Wayland connection that may configure the
+  displays. `page` is empty or a plain module name such as `kcm_kscreen`; the
+  program and its other arguments are fixed. While that window is open, later
+  calls only raise it. The connection is dropped when the session locks.
+
+The Lavender Settings launcher calls this method and falls back to a plain start
+outside a Carabiner session.
