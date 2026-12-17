@@ -23,6 +23,11 @@ struct kwin_facade {
     sd_event *event;
     sd_bus_slot *kwin_slot, *tablet_slot;
     bool announced_available, announced_mode, announced_showing;
+    sd_bus_slot *nightlight_slot, *owner_slot;
+    struct kwin_facade_nightlight announced_nightlight;
+    struct { uint32_t cookie; char *sender; } *inhibitions;
+    size_t inhibition_count;
+    uint32_t next_cookie;
     struct bus_call_log call_log;
     sd_bus_slot *call_log_slot;
 };
@@ -67,8 +72,18 @@ static int method_show_desktop(sd_bus_message *m, void *userdata, sd_bus_error *
     return sd_bus_reply_method_return(m, NULL) < 0 ? -EIO : 1;
 }
 
+static int method_reconfigure(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kwin_facade *facade = userdata;
+    if (facade->callbacks.reconfigure) {
+        facade->callbacks.reconfigure(facade->callbacks.data);
+    }
+    return sd_bus_reply_method_return(m, NULL) < 0 ? -EIO : 1;
+}
+
 static const sd_bus_vtable kwin_vtable[] = {
     SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("reconfigure", "", "", method_reconfigure, 0),
     SD_BUS_PROPERTY("showingDesktop", "b", property_showing, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_METHOD("showDesktop", "b", "", method_show_desktop, 0),
     SD_BUS_SIGNAL("showingDesktopChanged", "b", 0),
@@ -137,6 +152,167 @@ void kwin_facade_tablet_mode_changed(struct kwin_facade *facade) {
     }
 }
 
+// org.kde.KWin.NightLight at /org/kde/KWin/NightLight.
+#define NIGHTLIGHT_PATH "/org/kde/KWin/NightLight"
+#define NIGHTLIGHT_INTERFACE "org.kde.KWin.NightLight"
+
+static struct kwin_facade_nightlight nightlight_now(const struct kwin_facade *facade) {
+    struct kwin_facade_nightlight status = {0};
+    if (facade->callbacks.nightlight_status) {
+        facade->callbacks.nightlight_status(facade->callbacks.data, &status);
+    }
+    return status;
+}
+
+static int nightlight_property(sd_bus *bus, const char *path, const char *interface, const char *property,
+        sd_bus_message *reply, void *userdata, sd_bus_error *error) {
+    (void)bus; (void)path; (void)interface; (void)error;
+    const struct kwin_facade_nightlight s = nightlight_now(userdata);
+    if (!strcmp(property, "inhibited")) return sd_bus_message_append(reply, "b", (int)s.inhibited);
+    if (!strcmp(property, "enabled")) return sd_bus_message_append(reply, "b", (int)s.enabled);
+    if (!strcmp(property, "running")) return sd_bus_message_append(reply, "b", (int)s.running);
+    if (!strcmp(property, "available")) return sd_bus_message_append(reply, "b", (int)s.available);
+    if (!strcmp(property, "daylight")) return sd_bus_message_append(reply, "b", (int)s.daylight);
+    if (!strcmp(property, "currentTemperature")) return sd_bus_message_append(reply, "u", s.current_k);
+    if (!strcmp(property, "targetTemperature")) return sd_bus_message_append(reply, "u", s.target_k);
+    if (!strcmp(property, "mode")) return sd_bus_message_append(reply, "u", s.mode);
+    if (!strcmp(property, "previousTransitionDateTime") || !strcmp(property, "scheduledTransitionDateTime")) {
+        return sd_bus_message_append(reply, "t", (uint64_t)0);
+    }
+    return sd_bus_message_append(reply, "u", (uint32_t)0);   // the two transition durations
+}
+
+static void inhibitions_changed(struct kwin_facade *facade, bool was) {
+    const bool now = facade->inhibition_count > 0;
+    if (now != was && facade->callbacks.nightlight_inhibit_changed) {
+        facade->callbacks.nightlight_inhibit_changed(facade->callbacks.data, now);
+    }
+    kwin_facade_nightlight_changed(facade);
+}
+
+static int method_nl_inhibit(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kwin_facade *facade = userdata;
+    const bool was = facade->inhibition_count > 0;
+    if (facade->inhibition_count >= 256) {
+        return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_LIMITS_EXCEEDED, "Too many inhibitions");
+    }
+    void *grown = realloc(facade->inhibitions, (facade->inhibition_count + 1) * sizeof(facade->inhibitions[0]));
+    if (!grown) {
+        return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_NO_MEMORY, "Out of memory");
+    }
+    facade->inhibitions = grown;
+    const char *sender = sd_bus_message_get_sender(m);
+    const uint32_t cookie = ++facade->next_cookie;
+    facade->inhibitions[facade->inhibition_count].cookie = cookie;
+    facade->inhibitions[facade->inhibition_count].sender = strdup(sender ? sender : "");
+    facade->inhibition_count++;
+    inhibitions_changed(facade, was);
+    return sd_bus_reply_method_return(m, "u", cookie) < 0 ? -EIO : 1;
+}
+
+static void drop_inhibition(struct kwin_facade *facade, size_t index) {
+    free(facade->inhibitions[index].sender);
+    facade->inhibitions[index] = facade->inhibitions[--facade->inhibition_count];
+}
+
+static int method_nl_uninhibit(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kwin_facade *facade = userdata;
+    uint32_t cookie = 0;
+    if (sd_bus_message_read(m, "u", &cookie) < 0) {
+        return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_INVALID_ARGS, "Expected a cookie");
+    }
+    const char *sender = sd_bus_message_get_sender(m);
+    const bool was = facade->inhibition_count > 0;
+    for (size_t i = 0; i < facade->inhibition_count; i++) {
+        if (facade->inhibitions[i].cookie == cookie && (!sender || !strcmp(facade->inhibitions[i].sender, sender))) {
+            drop_inhibition(facade, i);
+            break;
+        }
+    }
+    inhibitions_changed(facade, was);
+    return sd_bus_reply_method_return(m, NULL) < 0 ? -EIO : 1;
+}
+
+static int method_nl_preview(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kwin_facade *facade = userdata;
+    uint32_t kelvin = 0;
+    if (sd_bus_message_read(m, "u", &kelvin) < 0) {
+        return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_INVALID_ARGS, "Expected a temperature");
+    }
+    if (facade->callbacks.nightlight_preview) {
+        facade->callbacks.nightlight_preview(facade->callbacks.data, kelvin);
+    }
+    return sd_bus_reply_method_return(m, NULL) < 0 ? -EIO : 1;
+}
+
+static int method_nl_stop_preview(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kwin_facade *facade = userdata;
+    if (facade->callbacks.nightlight_preview) {
+        facade->callbacks.nightlight_preview(facade->callbacks.data, 0);
+    }
+    return sd_bus_reply_method_return(m, NULL) < 0 ? -EIO : 1;
+}
+
+static const sd_bus_vtable nightlight_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("inhibit", "", "u", method_nl_inhibit, 0),
+    SD_BUS_METHOD("uninhibit", "u", "", method_nl_uninhibit, 0),
+    SD_BUS_METHOD("preview", "u", "", method_nl_preview, 0),
+    SD_BUS_METHOD("stopPreview", "", "", method_nl_stop_preview, 0),
+    SD_BUS_PROPERTY("inhibited", "b", nightlight_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("enabled", "b", nightlight_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("running", "b", nightlight_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("available", "b", nightlight_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("currentTemperature", "u", nightlight_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("targetTemperature", "u", nightlight_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("mode", "u", nightlight_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("daylight", "b", nightlight_property, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("previousTransitionDateTime", "t", nightlight_property, 0, 0),
+    SD_BUS_PROPERTY("previousTransitionDuration", "u", nightlight_property, 0, 0),
+    SD_BUS_PROPERTY("scheduledTransitionDateTime", "t", nightlight_property, 0, 0),
+    SD_BUS_PROPERTY("scheduledTransitionDuration", "u", nightlight_property, 0, 0),
+    SD_BUS_VTABLE_END,
+};
+
+// An inhibition ends when the client that took it leaves the bus.
+static int owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kwin_facade *facade = userdata;
+    const char *name, *old_owner, *new_owner;
+    if (sd_bus_message_read(m, "sss", &name, &old_owner, &new_owner) < 0 || *new_owner || !*old_owner) {
+        return 0;
+    }
+    const bool was = facade->inhibition_count > 0;
+    for (size_t i = 0; i < facade->inhibition_count;) {
+        if (!strcmp(facade->inhibitions[i].sender, old_owner)) {
+            drop_inhibition(facade, i);
+        } else {
+            i++;
+        }
+    }
+    if (was && facade->inhibition_count == 0) {
+        inhibitions_changed(facade, true);
+    }
+    return 0;
+}
+
+void kwin_facade_nightlight_changed(struct kwin_facade *facade) {
+    if (!facade) return;
+    const struct kwin_facade_nightlight now = nightlight_now(facade), *was = &facade->announced_nightlight;
+    if (now.available == was->available && now.enabled == was->enabled && now.running == was->running
+            && now.inhibited == was->inhibited && now.daylight == was->daylight && now.current_k == was->current_k
+            && now.target_k == was->target_k && now.mode == was->mode) {
+        return;
+    }
+    facade->announced_nightlight = now;
+    sd_bus_emit_properties_changed(facade->bus, NIGHTLIGHT_PATH, NIGHTLIGHT_INTERFACE, "inhibited", "enabled",
+        "running", "available", "currentTemperature", "targetTemperature", "mode", "daylight", NULL);
+}
+
 static int bus_ready(int fd, uint32_t mask, void *data) {
     (void)fd;
     (void)mask;
@@ -158,7 +334,11 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
             || sd_bus_add_object_vtable(facade->bus, &facade->kwin_slot, "/KWin", "org.kde.KWin",
                 kwin_vtable, facade) < 0
             || sd_bus_add_object_vtable(facade->bus, &facade->tablet_slot, TABLET_PATH, TABLET_INTERFACE,
-                tablet_vtable, facade) < 0) {
+                tablet_vtable, facade) < 0
+            || sd_bus_add_object_vtable(facade->bus, &facade->nightlight_slot, NIGHTLIGHT_PATH, NIGHTLIGHT_INTERFACE,
+                nightlight_vtable, facade) < 0
+            || sd_bus_match_signal(facade->bus, &facade->owner_slot, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "NameOwnerChanged", owner_changed, facade) < 0) {
         kwin_facade_destroy(facade);
         return NULL;
     }
@@ -200,6 +380,12 @@ void kwin_facade_destroy(struct kwin_facade *facade) {
     if (facade->source) wl_event_source_remove(facade->source);
     sd_bus_slot_unref(facade->kwin_slot);
     sd_bus_slot_unref(facade->tablet_slot);
+    sd_bus_slot_unref(facade->nightlight_slot);
+    sd_bus_slot_unref(facade->owner_slot);
+    for (size_t i = 0; i < facade->inhibition_count; i++) {
+        free(facade->inhibitions[i].sender);
+    }
+    free(facade->inhibitions);
     sd_bus_slot_unref(facade->call_log_slot);
     bus_call_log_finish(&facade->call_log);
     if (facade->bus) {
@@ -235,6 +421,10 @@ void kwin_facade_tablet_mode_changed(struct kwin_facade *facade) {
 }
 
 void kwin_facade_showing_desktop_changed(struct kwin_facade *facade) {
+    (void)facade;
+}
+
+void kwin_facade_nightlight_changed(struct kwin_facade *facade) {
     (void)facade;
 }
 

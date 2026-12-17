@@ -88,6 +88,7 @@
 #include "screensaver_host.h"
 #include "auto_rotate.h"
 #include "form_factor.h"
+#include "nightlight.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
 #include "mytop-form-factor-v1-server-protocol.h"
@@ -266,6 +267,13 @@ struct server {
     struct form_factor *form_factor;
     struct auto_rotate *auto_rotate;
     bool showing_desktop;
+    struct nightlight_config nightlight_config;
+    struct nightlight_schedule nightlight_schedule;
+    struct wl_event_source *nightlight_timer;
+    int nightlight_applied_k;       // what the outputs were last given; 0 before the first time
+    uint32_t nightlight_preview_k;  // 0 when no preview runs
+    int64_t nightlight_preview_end;
+    bool nightlight_inhibited;
     bool sensor_valid;
     int sensor_transform;
     struct wl_global *data_control_global, *ext_data_control_global;
@@ -557,6 +565,7 @@ static void recover_floating_windows(struct server *server);
 static void apply_lid_policy(struct server *server);
 static void apply_auto_rotation(struct server *server);
 static void update_form_factor_inputs(struct server *server);
+static void nightlight_apply(struct server *server, bool force);
 static bool output_is_internal_panel(const struct wlr_output *handle);
 static bool place_shell_applet_popup(struct window *window);
 static void sync_taskbar_windows(struct server *server);
@@ -1012,6 +1021,7 @@ static void output_arrangement_applied(struct output *output) {
         log_output_configuration(server, output->handle);
     }
     update_portal_indicators(server);
+    nightlight_apply(server, true);
     update_form_factor_inputs(server);
     cancel_layout_gestures(server);
     arrange_layers(server);
@@ -1806,11 +1816,16 @@ static void output_set_dpms(struct output *output, bool on) {
 }
 
 static void wake_blanked_outputs(struct server *server) {
+    bool woke = false;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
         if (output->dpms_off) {
             output_set_dpms(output, true);
+            woke = true;
         }
+    }
+    if (woke) {
+        nightlight_apply(server, true);
     }
 }
 
@@ -7193,6 +7208,140 @@ static bool facade_tablet_mode_available(void *data) {
     return server->form_factor && form_factor_available(server->form_factor);
 }
 
+// Night Light. The settings are the `[NightColor]` group of kwinrc, which the
+// Night Light settings page writes before it calls org.kde.KWin.reconfigure.
+// Colour is applied as a gamma ramp on every output that has one.
+static int64_t wall_clock_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int64_t local_ms_of_day(void) {
+    time_t now = time(NULL);
+    struct tm local;
+    localtime_r(&now, &local);
+    return ((int64_t)local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec) * 1000;
+}
+
+static void nightlight_reload(struct server *server) {
+    char path[PATH_MAX];
+    const char *root = getenv("XDG_CONFIG_HOME");
+    if (root && *root == '/') {
+        snprintf(path, sizeof(path), "%s/kwinrc", root);
+    } else if (getenv("HOME")) {
+        snprintf(path, sizeof(path), "%s/.config/kwinrc", getenv("HOME"));
+    } else {
+        path[0] = '\0';
+    }
+    char *text = NULL;
+    FILE *file = path[0] ? fopen(path, "r") : NULL;
+    if (file) {
+        text = calloc(1, 65536);
+        if (text && fread(text, 1, 65535, file) == 0) {
+            text[0] = '\0';
+        }
+        fclose(file);
+    }
+    nightlight_parse_config(text, &server->nightlight_config);
+    free(text);
+}
+
+static int nightlight_target(struct server *server, bool *daylight) {
+    if (server->nightlight_preview_k && wall_clock_ms() < server->nightlight_preview_end) {
+        *daylight = false;
+        return (int)server->nightlight_preview_k;
+    }
+    server->nightlight_preview_k = 0;
+    if (server->nightlight_inhibited) {
+        *daylight = true;
+        return NIGHTLIGHT_NEUTRAL_K;
+    }
+    return nightlight_temperature(&server->nightlight_config, &server->nightlight_schedule,
+        wall_clock_ms(), local_ms_of_day(), daylight);
+}
+
+static void nightlight_apply(struct server *server, bool force) {
+    bool daylight;
+    const int kelvin = nightlight_target(server, &daylight);
+    if (!force && kelvin == server->nightlight_applied_k) {
+        kwin_facade_nightlight_changed(server->kwin_facade);
+        return;
+    }
+    if (kelvin == NIGHTLIGHT_NEUTRAL_K && server->nightlight_applied_k == 0) {
+        // Never changed anything: leave the outputs' own gamma alone.
+        server->nightlight_applied_k = kelvin;
+        kwin_facade_nightlight_changed(server->kwin_facade);
+        return;
+    }
+    float white[3];
+    nightlight_white_point(kelvin, white);
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        struct wlr_output *handle = output->handle;
+        const size_t size = handle->enabled ? wlr_output_get_gamma_size(handle) : 0;
+        if (size == 0) {
+            continue;
+        }
+        uint16_t *ramps = calloc(size * 3, sizeof(uint16_t));
+        if (!ramps) {
+            continue;
+        }
+        nightlight_fill_ramp(ramps, ramps + size, ramps + 2 * size, size, white);
+        struct wlr_output_state state;
+        wlr_output_state_init(&state);
+        wlr_output_state_set_gamma_lut(&state, size, ramps, ramps + size, ramps + 2 * size);
+        if (!wlr_output_commit_state(handle, &state)) {
+            wlr_log(WLR_DEBUG, "Could not set the colour temperature on %s", handle->name);
+        }
+        wlr_output_state_finish(&state);
+        free(ramps);
+    }
+    server->nightlight_applied_k = kelvin;
+    kwin_facade_nightlight_changed(server->kwin_facade);
+}
+
+static int nightlight_tick(void *data) {
+    struct server *server = data;
+    nightlight_apply(server, false);
+    wl_event_source_timer_update(server->nightlight_timer, 60000);
+    return 0;
+}
+
+static void facade_nightlight_status(void *data, struct kwin_facade_nightlight *status) {
+    struct server *server = data;
+    bool daylight;
+    const int target = nightlight_target(server, &daylight);
+    status->available = true;
+    status->enabled = server->nightlight_config.active;
+    status->running = server->nightlight_config.active && !server->nightlight_inhibited
+        && target != NIGHTLIGHT_NEUTRAL_K;
+    status->inhibited = server->nightlight_inhibited;
+    status->daylight = daylight;
+    status->current_k = server->nightlight_applied_k ? (uint32_t)server->nightlight_applied_k : NIGHTLIGHT_NEUTRAL_K;
+    status->target_k = (uint32_t)target;
+    status->mode = (uint32_t)server->nightlight_config.mode;
+}
+
+static void facade_nightlight_inhibit_changed(void *data, bool inhibited) {
+    struct server *server = data;
+    server->nightlight_inhibited = inhibited;
+    nightlight_apply(server, false);
+}
+
+static void facade_nightlight_preview(void *data, uint32_t kelvin) {
+    struct server *server = data;
+    server->nightlight_preview_k = kelvin >= NIGHTLIGHT_MIN_K && kelvin <= NIGHTLIGHT_MAX_K ? kelvin : 0;
+    server->nightlight_preview_end = wall_clock_ms() + 15000;
+    nightlight_apply(server, false);
+}
+
+static void facade_reconfigure(void *data) {
+    struct server *server = data;
+    nightlight_reload(server);
+    nightlight_apply(server, false);
+}
+
 // Show desktop (the panel's Show Desktop button): every window on this
 // workspace is minimized, and the same windows come back when it is toggled off.
 static bool facade_showing_desktop(void *data) {
@@ -7546,8 +7695,17 @@ int main(int argc, char *argv[]) {
             .tablet_mode = facade_tablet_mode,
             .showing_desktop = facade_showing_desktop,
             .set_showing_desktop = facade_set_showing_desktop,
+            .nightlight_status = facade_nightlight_status,
+            .nightlight_inhibit_changed = facade_nightlight_inhibit_changed,
+            .nightlight_preview = facade_nightlight_preview,
+            .reconfigure = facade_reconfigure,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
+        nightlight_reload(&server);
+        server.nightlight_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.display), nightlight_tick, &server);
+        if (server.nightlight_timer) {
+            wl_event_source_timer_update(server.nightlight_timer, 1000);
+        }
         // Also optional: apps inhibit the screensaver here while a video plays.
         server.last_activity_ms = activity_clock_ms();
         const struct screensaver_host_callbacks screensaver_callbacks = {
@@ -7837,6 +7995,9 @@ cleanup:
     }
     virtual_keyboard_destroy(server.virtual_keyboard);
     server.virtual_keyboard = NULL;
+    if (server.nightlight_timer) {
+        wl_event_source_remove(server.nightlight_timer);
+    }
     kwin_facade_destroy(server.kwin_facade);
     server.kwin_facade = NULL;
     screensaver_host_destroy(server.screensaver);

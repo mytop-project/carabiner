@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <wayland-server-core.h>
 
 // The few org.kde.KWin objects the Plasma shell queries at startup (audit
@@ -17,6 +18,12 @@
 // here (window effects, ScreenShot2, input devices) and get an error reply
 // instead of finding no service. The README lists what is missing.
 
+// What org.kde.KWin.NightLight reports.
+struct kwin_facade_nightlight {
+    bool available, enabled, running, inhibited, daylight;
+    uint32_t current_k, target_k, mode;
+};
+
 struct kwin_facade_callbacks {
     void *data;
     // Name of the output with the pointer, or NULL when there is none. The
@@ -27,6 +34,12 @@ struct kwin_facade_callbacks {
     // Show desktop: minimize every window on the workspace, or bring them back.
     bool (*showing_desktop)(void *data);
     void (*set_showing_desktop)(void *data, bool showing);
+    // org.kde.KWin.NightLight. Inhibitions are counted here and dropped when their client leaves the bus.
+    void (*nightlight_status)(void *data, struct kwin_facade_nightlight *status);
+    void (*nightlight_inhibit_changed)(void *data, bool inhibited);
+    void (*nightlight_preview)(void *data, uint32_t kelvin);   // 0 stops the preview
+    // org.kde.KWin.reconfigure(): settings files changed.
+    void (*reconfigure)(void *data);
 };
 
 struct kwin_facade;
@@ -43,3 +56,5 @@ void kwin_facade_destroy(struct kwin_facade *facade);
 void kwin_facade_tablet_mode_changed(struct kwin_facade *facade);
 // Call when show-desktop may have changed; announces only real changes.
 void kwin_facade_showing_desktop_changed(struct kwin_facade *facade);
+// Call when the Night Light status may have changed; announces only real changes.
+void kwin_facade_nightlight_changed(struct kwin_facade *facade);

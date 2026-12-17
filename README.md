@@ -330,7 +330,16 @@ the focused window or restores its previous size. Super+F toggles fullscreen.
 Super+Left and Super+Right fill the left or right half of the display the
 window is on (the opposite key puts it back). Super+Down restores a maximized or
 half-tiled window and otherwise minimizes it. Dragging or resizing a tiled window
-frees it. The panel's Show Desktop button works through `org.kde.KWin` (`showDesktop`,
+frees it. Night Light follows the `[NightColor]` group of `~/.config/kwinrc`
+(`Active`, `Mode` 0 constant or 1 day and night, `DayTemperature`,
+`NightTemperature`) and is applied as a gamma ramp on every output that has
+one. Carabiner serves `org.kde.KWin.NightLight` (`inhibit`, `uninhibit`,
+`preview`, `stopPreview` and the status properties) and
+`org.kde.KWin.reconfigure`, which the Night Light settings page calls after
+writing the file. Day and night mode uses fixed times (night 20:00 to 07:00,
+half-hour transitions) until the sunrise and sunset schedule from the Night
+Time service is wired in.
+The panel's Show Desktop button works through `org.kde.KWin` (`showDesktop`,
 `showingDesktop`): every window on the workspace is minimized and the same
 windows return when it is toggled off.
 Dragging a tiled window away from its half restores its earlier size under the pointer.
