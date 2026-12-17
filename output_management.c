@@ -1486,6 +1486,7 @@ void output_management_foreach(struct output_management *om, output_management_i
         snprintf(info->name, sizeof(info->name), "%s", wlr->name);
         snprintf(info->make, sizeof(info->make), "%s", wlr->make ? wlr->make : "");
         snprintf(info->model, sizeof(info->model), "%s", wlr->model ? wlr->model : "");
+        snprintf(info->serial, sizeof(info->serial), "%s", wlr->serial ? wlr->serial : "");
         info->enabled = snapshot.enabled;
         info->internal = om->host.is_internal && om->host.is_internal(om->host.data, output->wlr);
         info->x = snapshot.x;

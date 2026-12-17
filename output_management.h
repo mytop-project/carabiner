@@ -73,7 +73,7 @@ struct output_management_mode_info {
 };
 
 struct output_management_info {
-    char name[64], make[64], model[64];
+    char name[64], make[64], model[64], serial[64];
     bool enabled, internal;
     int x, y;
     int32_t width, height, refresh;   // the current mode, in pixels and millihertz

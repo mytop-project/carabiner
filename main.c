@@ -79,6 +79,7 @@
 
 #include "output_config.h"
 #include "output_management.h"
+#include "output_setups.h"
 #include "battery_guard.h"
 #include "plasma_shell.h"
 #include "global_shortcuts.h"
@@ -260,6 +261,9 @@ struct server {
     struct wl_list outputs;
     struct output_order *output_order;
     struct output_management *output_management;
+    struct setup_store *setups;
+    struct wl_event_source *setups_idle;
+    bool setups_idle_remember, setups_idle_reconcile, setups_skip_remember;
     struct global_shortcuts *global_shortcuts;
     struct plasma_shell *plasma_shell;
     struct kglobalaccel_host *kglobalaccel;
@@ -1054,6 +1058,179 @@ static void output_arrangement_applied(struct output *output) {
     acknowledge_lock(server);
 }
 
+
+// ------------------------------------------------ saved layouts per set of outputs
+// After KWin's OutputConfigurationStore (see output_setups.h). What the user last chose for a
+// set of connected displays is stored by the compositor and comes back when the same set is
+// connected again. A set it has not seen keeps the compositor's own placement.
+
+static bool lid_is_closed(const struct server *server);
+
+struct setups_snapshot {
+    struct setup_output outputs[SETUPS_MAX_OUTPUTS];
+    struct setup_state current[SETUPS_MAX_OUTPUTS];
+    char names[SETUPS_MAX_OUTPUTS][64];
+    size_t count;
+};
+
+static void setups_visit(void *data, const struct output_management_info *info) {
+    struct setups_snapshot *snapshot = data;
+    if (snapshot->count == SETUPS_MAX_OUTPUTS) return;
+    const size_t i = snapshot->count++;
+    struct setup_output *out = &snapshot->outputs[i];
+    memset(out, 0, sizeof(*out));
+    if (info->make[0] || info->model[0] || info->serial[0]) {
+        snprintf(out->id, sizeof(out->id), "%s-%s-%s", info->make, info->model, info->serial);
+    } else {
+        snprintf(out->id, sizeof(out->id), "%s", info->name);
+    }
+    out->internal = info->internal;
+    out->can_disable = true;
+    out->width_mm = info->physical_width_mm;
+    out->height_mm = info->physical_height_mm;
+    out->laptop_lid = info->internal;
+    for (size_t m = 0; m < info->mode_count && out->mode_count < SETUPS_MAX_MODES; m++) {
+        out->modes[out->mode_count++] = (struct setup_mode){info->modes[m].width, info->modes[m].height,
+            info->modes[m].refresh, info->modes[m].preferred};
+    }
+    snprintf(snapshot->names[i], sizeof(snapshot->names[i]), "%s", info->name);
+    snapshot->current[i] = (struct setup_state){.enabled = info->enabled, .x = info->x, .y = info->y,
+        .width = info->width, .height = info->height, .refresh = info->refresh, .scale = info->scale,
+        .transform = info->transform, .vrr = info->vrr_policy, .priority = info->priority};
+}
+
+static void setups_save(struct server *server) {
+    char *text = setup_store_serialize(server->setups);
+    if (text) {
+        if (!mytop_config_write("output-setups", text)) {
+            wlr_log(WLR_ERROR, "Could not store the display setups");
+        }
+        free(text);
+    }
+}
+
+static void setups_remember(struct server *server) {
+    if (!server->setups || server->locked) return;
+    struct setups_snapshot snapshot = {0};
+    output_management_foreach(server->output_management, setups_visit, &snapshot);
+    if (snapshot.count == 0) return;
+    setup_store_remember(server->setups, snapshot.outputs, snapshot.current, snapshot.count, lid_is_closed(server));
+    setups_save(server);
+}
+
+// Applies the saved setup for the displays now connected, when there is one.
+static void setups_reconcile(struct server *server) {
+    if (!server->setups || server->locked) return;
+    struct setups_snapshot snapshot = {0};
+    output_management_foreach(server->output_management, setups_visit, &snapshot);
+    if (snapshot.count == 0) return;
+    const bool lid = lid_is_closed(server);
+    struct setup_state wanted[SETUPS_MAX_OUTPUTS];
+    if (setup_store_query(server->setups, snapshot.outputs, snapshot.count, lid, wanted) != SETUP_SAVED) {
+        return;
+    }
+    struct output_management_request requests[SETUPS_MAX_OUTPUTS];
+    size_t count = 0;
+    for (size_t i = 0; i < snapshot.count; i++) {
+        const struct setup_state *have = &snapshot.current[i], *want = &wanted[i];
+        // The lid policy decides whether the built-in panel is on.
+        const bool keep_enable = snapshot.outputs[i].internal && lid;
+        struct output_management_request request = {0};
+        snprintf(request.name, sizeof(request.name), "%s", snapshot.names[i]);
+        bool changed = false;
+        if (!keep_enable && have->enabled != want->enabled) {
+            request.has_enable = true;
+            request.enable = want->enabled;
+            changed = true;
+        }
+        const bool will_be_on = keep_enable ? have->enabled : want->enabled;
+        if (will_be_on) {
+            if (want->width != have->width || want->height != have->height || want->refresh != have->refresh) {
+                request.has_mode = true;
+                request.mode_width = want->width;
+                request.mode_height = want->height;
+                request.mode_refresh = want->refresh;
+                changed = true;
+            }
+            if (want->x != have->x || want->y != have->y) {
+                request.has_position = true;
+                request.x = want->x;
+                request.y = want->y;
+                changed = true;
+            }
+            if (fabs(want->scale - have->scale) > 0.0005) {
+                request.has_scale = true;
+                request.scale = want->scale;
+                changed = true;
+            }
+            if (want->transform != have->transform) {
+                request.has_transform = true;
+                request.transform = want->transform;
+                changed = true;
+            }
+        }
+        if (want->priority != have->priority) {
+            request.has_priority = true;
+            request.priority = (uint32_t)want->priority;
+            changed = true;
+        }
+        if (changed) {
+            requests[count++] = request;
+        }
+    }
+    if (count == 0) return;
+    char reason[160] = "";
+    server->setups_skip_remember = true;
+    if (output_management_apply_requests(server->output_management, requests, count, reason, sizeof(reason))) {
+        wlr_log(WLR_INFO, "Applied the saved display layout for these %zu display(s)", snapshot.count);
+    } else {
+        server->setups_skip_remember = false;
+        wlr_log(WLR_ERROR, "The saved display layout could not be applied: %s", reason);
+    }
+}
+
+static void setups_idle_run(void *data) {
+    struct server *server = data;
+    server->setups_idle = NULL;
+    const bool reconcile = server->setups_idle_reconcile;
+    const bool remember = server->setups_idle_remember;
+    server->setups_idle_reconcile = server->setups_idle_remember = false;
+    if (reconcile) {
+        setups_reconcile(server);
+    }
+    if (remember) {
+        if (server->setups_skip_remember) {
+            server->setups_skip_remember = false;
+        } else {
+            setups_remember(server);
+        }
+    }
+}
+
+static void setups_schedule(struct server *server, bool reconcile, bool remember) {
+    if (!server->setups || !server->display) return;
+    server->setups_idle_reconcile |= reconcile;
+    server->setups_idle_remember |= remember;
+    if (!server->setups_idle) {
+        server->setups_idle = wl_event_loop_add_idle(wl_display_get_event_loop(server->display),
+            setups_idle_run, server);
+    }
+}
+
+static void setups_load(struct server *server) {
+    server->setups = setup_store_create();
+    FILE *file = server->setups ? mytop_config_open("output-setups") : NULL;
+    if (!file) return;
+    char *text = calloc(1, 256 * 1024);
+    if (text) {
+        const size_t used = fread(text, 1, 256 * 1024 - 1, file);
+        text[used] = 0;
+        setup_store_parse(server->setups, text);
+        free(text);
+    }
+    fclose(file);
+}
+
 static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
@@ -1080,6 +1257,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&output->request_state.link);
     wl_list_remove(&output->destroy.link);
     apply_lid_policy(output->server);
+    setups_schedule(output->server, true, false);
     arrange_layers(output->server);
     recover_floating_windows(output->server);
     sync_taskbar_windows(output->server);
@@ -1318,6 +1496,7 @@ static void new_output(struct wl_listener *listener, void *data) {
     }
     start_output(server, handle, settings);
     apply_lid_policy(server);
+    setups_schedule(server, true, false);
     apply_auto_rotation(server);
 }
 
@@ -1407,6 +1586,7 @@ static void output_management_applied(void *data, struct wlr_output *handle) {
         output_arrangement_applied(output);
     }
     kwin_facade_displays_changed(server->kwin_facade);
+    setups_schedule(server, false, true);
 }
 
 static void keyboard_enter(struct server *server, struct wlr_surface *surface) {
@@ -7993,6 +8173,7 @@ int main(int argc, char *argv[]) {
         goto cleanup;
     }
     server.output_config = output_config_load();
+    setups_load(&server);
     {
         const struct dpms_host dpms_host = {dpms_lookup, dpms_supported, dpms_is_on, dpms_request, &server};
         server.dpms = dpms_create(server.display, &dpms_host);
@@ -8460,6 +8641,12 @@ cleanup:
     dpms_destroy(server.dpms);
     server.dpms = NULL;
     output_order_destroy(server.output_order);
+    if (server.setups_idle) {
+        wl_event_source_remove(server.setups_idle);
+        server.setups_idle = NULL;
+    }
+    setup_store_destroy(server.setups);
+    server.setups = NULL;
     output_config_destroy(server.output_config);
     if (server.cursor) {
         wlr_cursor_destroy(server.cursor);
