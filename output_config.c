@@ -1,3 +1,4 @@
+#include <math.h>
 #include "output_config.h"
 
 #include <errno.h>
@@ -329,4 +330,19 @@ const char *output_config_primary(char *storage, size_t capacity) {
     free(line);
     fclose(file);
     return valid && found ? storage : NULL;
+}
+
+float mytop_recommended_scale(int width_mm, int height_mm, int width_px, int height_px, bool internal) {
+    if (width_mm < 20 || height_mm < 20 || width_px <= 0 || height_px <= 0) {
+        return 1.0f;
+    }
+    // Some firmware reports a placeholder size such as 16:9 or 16:10 in centimetres.
+    const double diagonal_mm = sqrt((double)width_mm * width_mm + (double)height_mm * height_mm);
+    const double diagonal_px = sqrt((double)width_px * width_px + (double)height_px * height_px);
+    const double dpi = diagonal_px / (diagonal_mm / 25.4);
+    if (!internal && dpi <= 150.0) {
+        return 1.0f;
+    }
+    double scale = floor(dpi / 96.0 * 4.0 + 0.5) / 4.0;
+    return (float)(scale < 1.0 ? 1.0 : scale > 3.0 ? 3.0 : scale);
 }

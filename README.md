@@ -627,3 +627,11 @@ notification unless the charger is plugged in. It does nothing while Power Devil
 owns `org.kde.Solid.PowerManagement`, except as a backstop: if Power Devil is
 running but the battery still falls two points below the critical level (its
 action failed or was refused), the compositor sleeps or hibernates the machine.
+
+## Default display scale
+
+A display with no saved setting starts at a scale from its pixel density, as in
+KWin: density against 96 dpi, rounded to a quarter, between 1 and 3. An external
+monitor stays at 1 unless it is denser than 150 dpi, and a display that does not
+report its size stays at 1. `--output-scale` overrides this for every display.
+A scale set through KScreen is rounded to 120ths, the unit clients are told.

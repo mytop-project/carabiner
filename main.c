@@ -207,6 +207,7 @@ struct window_share {
 
 struct server {
     float output_scale;
+    bool output_scale_explicit;
     const char *touch_output;
     struct wl_display *display;
     struct wlr_renderer *renderer;
@@ -1087,6 +1088,20 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     free(output);
 }
 
+// Scale for a display with no saved setting: the --output-scale option when
+// given, otherwise the density of the panel (see mytop_recommended_scale).
+static float default_scale_for(const struct server *server, struct wlr_output *output) {
+    if (server->output_scale_explicit) {
+        return server->output_scale;
+    }
+    const struct wlr_output_mode *mode = wlr_output_preferred_mode(output);
+    if (!mode) {
+        return server->output_scale;
+    }
+    return mytop_recommended_scale(output->phys_width, output->phys_height, mode->width, mode->height,
+        output_is_internal_panel(output));
+}
+
 static bool commit_output_configuration(struct wlr_output *output, bool enabled, float default_scale,
         const struct output_settings *settings, struct wlr_output_mode *mode) {
     struct wlr_output_state state;
@@ -1278,7 +1293,7 @@ static void start_output(struct server *server, struct wlr_output *handle,
         wlr_log(WLR_ERROR, "Could not initialize %s", handle->name);
         return;
     }
-    if (!configure_output(handle, !server->locked, server->output_scale, settings)) {
+    if (!configure_output(handle, !server->locked, default_scale_for(server, handle), settings)) {
         remember_unmanaged_output(server, handle);
         free(output);
         wlr_log(WLR_ERROR, "Could not enable %s", handle->name);
@@ -1966,7 +1981,7 @@ static void set_locked(struct server *server, bool locked) {
         output->lock_frame_presented = false;
         if (!locked && output->deferred_enable) {
             const struct output_settings *settings = output_config_lookup(server->output_config, output->handle->name);
-            if (configure_output(output->handle, true, server->output_scale, settings)) {
+            if (configure_output(output->handle, true, default_scale_for(server, output->handle), settings)) {
                 output->deferred_enable = false;
                 output_order_update(server->output_order, &output->order_entry,
                     output->handle->name, output->handle->global != NULL, true);
@@ -5443,7 +5458,7 @@ static void apply_lid_policy(struct server *server) {
         } else if (!want_off && output->lid_disabled) {
             output->lid_disabled = false;
             const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
-            if (!configure_output(handle, !server->locked, server->output_scale, settings)) {
+            if (!configure_output(handle, !server->locked, default_scale_for(server, handle), settings)) {
                 wlr_log(WLR_ERROR, "Could not switch %s back on", handle->name);
                 continue;
             }
@@ -7861,6 +7876,7 @@ int main(int argc, char *argv[]) {
             "\n");
         return help ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+    server.output_scale_explicit = server.output_scale != 0;
     if (!server.output_scale) {
         server.output_scale = 1.0f;
     }

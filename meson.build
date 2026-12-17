@@ -388,7 +388,7 @@ test('input-method-v1', input_method_test, timeout: 60)
 input_config_test = executable(
   'test-input-config',
   ['tests/test_input_config.c', 'input_config.c', 'output_config.c'],
-  dependencies: [wlroots],
+  dependencies: [wlroots, cc.find_library('m', required: false)],
   c_args: test_c_args,
   include_directories: include_directories('.'),
 )

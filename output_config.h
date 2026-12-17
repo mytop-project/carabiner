@@ -24,3 +24,9 @@ const char *output_config_primary(char *storage, size_t capacity);
 FILE *mytop_config_open(const char *name);
 // Replaces ${XDG_CONFIG_HOME:-$HOME/.config}/mytop/NAME with TEXT (write to a temporary file, then rename).
 bool mytop_config_write(const char *name, const char *text);
+
+// Scale for a display that has no saved setting, after KWin: the pixel density
+// of the panel (from its physical size and mode) against 96 dpi, rounded to a
+// quarter and kept between 1 and 3. An external monitor stays at 1 unless it is
+// denser than 150 dpi. Unknown physical size gives 1.
+float mytop_recommended_scale(int width_mm, int height_mm, int width_px, int height_px, bool internal);
