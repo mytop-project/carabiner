@@ -354,6 +354,9 @@ struct output {
     // Blanked by a DPMS request. The wlr_output is disabled but the display
     // stays in the layout and its windows stay where they are.
     bool dpms_off;
+    // Switched off because the lid is closed and another display is in use.
+    bool lid_disabled;
+    int lid_x, lid_y;
     struct wl_listener frame, present, request_state, destroy;
 };
 
@@ -377,7 +380,7 @@ struct device {
 struct tablet_switch {
     struct server *server;
     struct wl_list link;
-    bool reported, on;
+    bool reported, on, lid_closed;
     struct wl_listener toggle, destroy;
 };
 
@@ -531,6 +534,7 @@ static enum scene_layer layer_of(const struct layer *layer) {
 static void update_window_area(struct window *window);
 static bool update_idle_inhibition(struct server *server);
 static void recover_floating_windows(struct server *server);
+static void apply_lid_policy(struct server *server);
 static bool place_shell_applet_popup(struct window *window);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
@@ -1022,6 +1026,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&output->present.link);
     wl_list_remove(&output->request_state.link);
     wl_list_remove(&output->destroy.link);
+    apply_lid_policy(output->server);
     arrange_layers(output->server);
     recover_floating_windows(output->server);
     sync_taskbar_windows(output->server);
@@ -1245,6 +1250,7 @@ static void new_output(struct wl_listener *listener, void *data) {
         return;
     }
     start_output(server, handle, settings);
+    apply_lid_policy(server);
 }
 
 // Only the private desktop shell connection may read or change the display
@@ -5203,9 +5209,87 @@ static void device_destroy(struct wl_listener *listener, void *data) {
     free(device);
 }
 
+static bool output_is_internal_panel(const struct wlr_output *handle) {
+    static const char *const prefixes[] = {"eDP", "LVDS", "DSI"};
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        if (strncmp(handle->name, prefixes[i], strlen(prefixes[i])) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool lid_is_closed(const struct server *server) {
+    const struct tablet_switch *tablet_switch;
+    wl_list_for_each(tablet_switch, &server->tablet_switches, link) {
+        if (tablet_switch->lid_closed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Docked use: with the lid closed and another display in use, the built-in
+// panel is switched off and its windows move to the other display. Opening the
+// lid, or unplugging the last other display, brings it back where it was. With
+// no other display the lid does nothing here; suspend belongs to Power Devil.
+static void apply_lid_policy(struct server *server) {
+    bool external = false;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!output_is_internal_panel(output->handle) && (output->handle->enabled || output->dpms_off)
+                && wlr_output_layout_get(server->layout, output->handle)) {
+            external = true;
+        }
+    }
+    const bool want_off = external && lid_is_closed(server);
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!output_is_internal_panel(output->handle)) {
+            continue;
+        }
+        struct wlr_output *handle = output->handle;
+        if (want_off && !output->lid_disabled && (handle->enabled || output->dpms_off)
+                && wlr_output_layout_get(server->layout, handle)) {
+            struct wlr_box box;
+            wlr_output_layout_get_box(server->layout, handle, &box);
+            output->lid_x = box.x;
+            output->lid_y = box.y;
+            if (!configure_output(handle, false, server->output_scale, NULL)) {
+                wlr_log(WLR_ERROR, "Could not switch off %s for the closed lid", handle->name);
+                continue;
+            }
+            output->dpms_off = false;
+            output->lid_disabled = true;
+            wlr_output_layout_remove(server->layout, handle);
+            wlr_log(WLR_INFO, "Lid closed with another display in use: %s switched off", handle->name);
+            output_arrangement_applied(output);
+            if (server->dpms) {
+                dpms_output_changed(server->dpms, output);
+            }
+        } else if (!want_off && output->lid_disabled) {
+            output->lid_disabled = false;
+            const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
+            if (!configure_output(handle, !server->locked, server->output_scale, settings)) {
+                wlr_log(WLR_ERROR, "Could not switch %s back on", handle->name);
+                continue;
+            }
+            output->deferred_enable = server->locked;
+            if (output_management_attach(server, handle, output->lid_x, output->lid_y)) {
+                wlr_log(WLR_INFO, "Lid open or no other display: %s switched back on", handle->name);
+                output_arrangement_applied(output);
+            }
+        }
+    }
+}
+
 static void tablet_switch_toggled(struct wl_listener *listener, void *data) {
     struct tablet_switch *tablet_switch = wl_container_of(listener, tablet_switch, toggle);
     const struct wlr_switch_toggle_event *event = data;
+    if (event->switch_type == WLR_SWITCH_TYPE_LID) {
+        tablet_switch->lid_closed = event->switch_state == WLR_SWITCH_STATE_ON;
+        apply_lid_policy(tablet_switch->server);
+        return;
+    }
     if (event->switch_type != WLR_SWITCH_TYPE_TABLET_MODE) {
         return;
     }
@@ -5223,6 +5307,7 @@ static void tablet_switch_destroyed(struct wl_listener *listener, void *data) {
     wl_list_remove(&tablet_switch->link);
     free(tablet_switch);
     update_form_factor_inputs(server);
+    apply_lid_policy(server);
 }
 
 static void new_input(struct wl_listener *listener, void *data) {

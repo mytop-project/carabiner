@@ -115,6 +115,15 @@ its place in the layout and its windows stay where they are. Any keyboard,
 pointer or touch input wakes every blanked display, and a locked session wakes
 with a fresh lock-screen frame. Blanking is not offered to compartment clients.
 
+### Closing the lid
+
+With the lid closed and another display in use, the built-in panel (`eDP-*`,
+`LVDS-*` or `DSI-*`) is switched off and its windows move to the other display.
+Opening the lid, or unplugging the last other display, brings the panel back at
+its old position. With no other display, Carabiner does nothing on lid close;
+suspend is Power Devil's decision through logind. Any displays you disabled
+yourself stay as you left them.
+
 ### Display arrangement
 
 To carry over a stock Plasma Wayland layout, run `kscreen-doctor --json`
