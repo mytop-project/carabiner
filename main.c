@@ -554,6 +554,7 @@ static bool update_idle_inhibition(struct server *server);
 static void recover_floating_windows(struct server *server);
 static void apply_lid_policy(struct server *server);
 static void apply_auto_rotation(struct server *server);
+static void update_form_factor_inputs(struct server *server);
 static bool place_shell_applet_popup(struct window *window);
 static void sync_taskbar_windows(struct server *server);
 static void sync_taskbar_window(struct window *window);
@@ -1008,6 +1009,7 @@ static void output_arrangement_applied(struct output *output) {
         log_output_configuration(server, output->handle);
     }
     update_portal_indicators(server);
+    update_form_factor_inputs(server);
     cancel_layout_gestures(server);
     arrange_layers(server);
     recover_floating_windows(server);
@@ -4719,6 +4721,12 @@ static void update_form_factor_inputs(struct server *server) {
             inputs.pointer_devices++;
         } else if (device->handle->type == WLR_INPUT_DEVICE_TOUCH) {
             inputs.touch_devices++;
+        }
+    }
+    const struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->handle->enabled && !output_is_internal_panel(output->handle)) {
+            inputs.external_display = true;
         }
     }
     const struct tablet_switch *tablet_switch;

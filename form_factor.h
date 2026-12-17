@@ -17,6 +17,7 @@ enum form_factor_profile {
 struct form_factor_inputs {
     bool has_tablet_switch;      // a switch device reported a tablet-mode state
     bool tablet_switch_on;
+    bool external_display;       // a display other than the built-in panel is in use
     unsigned touch_devices;
     unsigned pointer_devices;
 };

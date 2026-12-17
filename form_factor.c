@@ -42,6 +42,10 @@ static enum form_factor_profile effective_profile(const struct form_factor *form
     case MYTOP_FORM_FACTOR_V1_PROFILE_DOCKED: return FORM_FACTOR_PROFILE_DOCKED;
     case MYTOP_FORM_FACTOR_V1_PROFILE_DESKTOP: return FORM_FACTOR_PROFILE_DESKTOP;
     default:
+        // Tablet hardware with a monitor attached is used like a desktop, as Plasma's convergence does.
+        if (form_factor->engaged && form_factor->settled.external_display) {
+            return FORM_FACTOR_PROFILE_DOCKED;
+        }
         return form_factor->engaged ? FORM_FACTOR_PROFILE_TOUCH : FORM_FACTOR_PROFILE_DESKTOP;
     }
 }

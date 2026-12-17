@@ -171,6 +171,16 @@ int main(void) {
     settle();
     CHECK(seen.available == 1 && seen.engaged == 0 && seen.profile == MYTOP_FORM_FACTOR_V1_PROFILE_DESKTOP);
 
+    // Tablet mode with a monitor attached is the docked profile.
+    struct form_factor_inputs docked = {.has_tablet_switch = true, .tablet_switch_on = true,
+        .touch_devices = 1, .pointer_devices = 1, .external_display = true};
+    form_factor_set_inputs(module, &docked);
+    settle();
+    CHECK(seen.engaged == 1 && seen.profile == MYTOP_FORM_FACTOR_V1_PROFILE_DOCKED);
+    form_factor_set_inputs(module, &switch_off);
+    settle();
+    CHECK(seen.engaged == 0 && seen.profile == MYTOP_FORM_FACTOR_V1_PROFILE_DESKTOP);
+
     // Invalid values are protocol errors, and a late joiner gets the full state.
     struct harness_client *late = harness_connect(&shell_server_side);
     struct seen late_seen = {.available = -1, .engaged = -1, .profile = -1};
