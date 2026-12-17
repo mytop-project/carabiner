@@ -423,7 +423,9 @@ test('battery-guard', battery_guard_test, timeout: 30)
 output_setups_test = executable(
   'test-output-setups',
   ['tests/test_output_setups.c', 'output_setups.c'],
+  c_args: test_c_args,
   dependencies: [cc.find_library('m', required: false)],
+  include_directories: include_directories('.'),
 )
 test('output-setups', output_setups_test, timeout: 30)
 
