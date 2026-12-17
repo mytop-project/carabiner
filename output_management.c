@@ -1207,7 +1207,14 @@ UNSUPPORTED_UINT(config_set_auto_brightness, "Automatic brightness")
 UNSUPPORTED_UINT(config_set_hdr_color_profile_source, "HDR color profile selection")
 UNSUPPORTED_UINT(config_set_abm_level, "Adaptive backlight")
 UNSUPPORTED_STRING(config_set_icc_profile_path, "ICC profiles")
-UNSUPPORTED_STRING(config_set_replication_source, "Output replication")
+static void config_set_replication_source(struct wl_client *client, struct wl_resource *resource,
+        struct wl_resource *device, const char *value) {
+    (void)client; (void)device;
+    // KScreen sends this for every output; an empty source means "not replicating", which is supported.
+    if (value && *value) {
+        config_problem(wl_resource_get_user_data(resource), "Output replication is not supported");
+    }
+}
 UNSUPPORTED_STRING(config_set_hdr_icc_profile_path, "HDR ICC profiles")
 
 static void config_set_brightness_overrides(struct wl_client *client, struct wl_resource *resource,
