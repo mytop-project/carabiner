@@ -38,12 +38,14 @@ jobs:
           github-token: ${{ github.token }}
           run-id: 50133487325
           artifact-ids: 17152727531
+          merge-multiple: true
           path: previous
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           github-token: ${{ github.token }}
           run-id: 50143716883
           artifact-ids: 17157857910
+          merge-multiple: true
           path: fedora45
       - name: Replace only Fedora 45 in the last published site
         shell: bash
