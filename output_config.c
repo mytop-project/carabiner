@@ -20,7 +20,7 @@ struct output_config {
     struct output_entry *entries;
 };
 
-static FILE *open_config(const char *name) {
+FILE *mytop_config_open(const char *name) {
     const char *root = getenv("XDG_CONFIG_HOME");
     const char *subdir = "/mytop/";
     if (!root || *root != '/') {
@@ -188,7 +188,7 @@ static bool save_settings(struct output_config *config, const char *name, const 
 }
 
 struct output_config *output_config_load(void) {
-    FILE *file = open_config("output-layout");
+    FILE *file = mytop_config_open("output-layout");
     if (!file) {
         return NULL;
     }
@@ -264,7 +264,7 @@ const char *output_config_primary(char *storage, size_t capacity) {
         }
         wlr_log(WLR_ERROR, "Ignoring MYTOP_NATIVE_PRIMARY_OUTPUT: expected one connector name");
     }
-    FILE *file = open_config("primary-output");
+    FILE *file = mytop_config_open("primary-output");
     if (!file) {
         return NULL;
     }

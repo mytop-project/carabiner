@@ -80,6 +80,7 @@
 #include "plasma_shell.h"
 #include "global_shortcuts.h"
 #include "kglobalaccel_host.h"
+#include "input_config.h"
 #include "kwin_facade.h"
 #include "form_factor.h"
 #include "virtual_keyboard.h"
@@ -219,6 +220,7 @@ struct server {
     struct wl_event_source *idle_lock_timer;
     int idle_lock_delay_ms;
     int keyboard_repeat_rate, keyboard_repeat_delay;
+    struct input_config input_config;
     struct wlr_seat *seat;
     struct wl_list devices;
     struct wl_list touch_contacts;
@@ -5137,6 +5139,7 @@ static void new_input(struct wl_listener *listener, void *data) {
     device->server = server;
     device->handle = handle;
     if (handle->type == WLR_INPUT_DEVICE_POINTER) {
+        input_config_apply(&server->input_config, handle);
         wlr_cursor_attach_input_device(server->cursor, handle);
     } else if (handle->type == WLR_INPUT_DEVICE_TOUCH) {
         attach_touch_device(device);
@@ -6753,6 +6756,7 @@ int main(int argc, char *argv[]) {
         server.output_scale = 1.0f;
     }
     wlr_log_init(WLR_INFO, NULL);
+    input_config_load(&server.input_config);
     server.keyboard_repeat_rate = integer_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 0, 100);
     server.keyboard_repeat_delay = integer_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 0, 5000);
     int status = EXIT_FAILURE;

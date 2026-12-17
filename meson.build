@@ -226,7 +226,7 @@ plasma_shell_code = custom_target(
 executable(
   'mytop-compositor',
   ['main.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
-   'window_capture.c', 'output_config.c', 'output_order.c', 'output_management.c', 'plasma_shell.c',
+   'window_capture.c', 'output_config.c', 'input_config.c', 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'virtual_keyboard.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
@@ -334,3 +334,12 @@ input_method_test = executable(
   include_directories: include_directories('.'),
 )
 test('input-method-v1', input_method_test, timeout: 60)
+
+input_config_test = executable(
+  'test-input-config',
+  ['tests/test_input_config.c', 'input_config.c', 'output_config.c'],
+  dependencies: [wlroots],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-config', input_config_test, timeout: 30)

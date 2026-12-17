@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <wayland-server-protocol.h>
 
@@ -19,3 +20,5 @@ struct output_config *output_config_load(void);
 void output_config_destroy(struct output_config *config);
 const struct output_settings *output_config_lookup(const struct output_config *config, const char *name);
 const char *output_config_primary(char *storage, size_t capacity);
+// Opens ${XDG_CONFIG_HOME:-$HOME/.config}/mytop/NAME for reading; NULL when absent.
+FILE *mytop_config_open(const char *name);
