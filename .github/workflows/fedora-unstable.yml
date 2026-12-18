@@ -708,9 +708,53 @@ jobs:
           name: manager-upgrade-proof
           path: proof/
           if-no-files-found: error
-  publish:
-    needs: rpm
+  apk:
+    name: apk (${{ matrix.arch }}, Alpine ${{ matrix.release }})
     if: github.ref == 'refs/heads/unstable'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04, release: "3.23"}
+          - {arch: aarch64, runner: ubuntu-24.04-arm, release: "3.23"}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    # The signing key is the secret APK_SIGNING_KEY of this environment, which only the unstable branch may use.
+    environment: unstable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and sign the apk repository with the Onii Rainbow key
+        env:
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+        run: |
+          set -eu
+          umask 077
+          keydir=$(mktemp -d)
+          trap 'rm -rf "$keydir"' EXIT
+          printf '%s\n' "$APK_SIGNING_KEY" > "$keydir/onii-rainbow.rsa"
+          # The published public key must be the one that belongs to the secret.
+          openssl rsa -in "$keydir/onii-rainbow.rsa" -pubout 2>/dev/null > "$keydir/derived.pub"
+          cmp "$keydir/derived.pub" packaging/apk/onii-rainbow.rsa.pub
+          cp packaging/apk/onii-rainbow.rsa.pub "$keydir/onii-rainbow.rsa.pub"
+          chmod 644 "$keydir/onii-rainbow.rsa.pub"
+          docker run --rm -v "$PWD:/w" -v "$keydir:/keys:ro" -w /w -e ONII_APK_RELEASE=${{ matrix.release }} \
+            -e OUT=/w/out -e ONII_APK_KEY_DIR=/keys alpine:${{ matrix.release }} sh /w/packaging/apk/ci-build.sh
+      - name: Install from it in a clean Alpine container
+        run: |
+          set -eu
+          docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: onii-apk-${{ matrix.arch }}-${{ matrix.release }}
+          path: out/
+          if-no-files-found: error
+  publish:
+    needs: [rpm, apk]
+    # A failed apk build must not stop the Fedora repository from publishing.
+    if: ${{ !cancelled() && needs.rpm.result == 'success' && github.ref == 'refs/heads/unstable' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -727,6 +771,10 @@ jobs:
         with:
           pattern: mytop-fedora-*-x86_64-unstable
           path: packages
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: onii-apk-*
+          path: packages-apk
       - name: Prepare the DNF repository site
         run: |
           for release in 44 45; do
@@ -734,6 +782,16 @@ jobs:
             cp -R "packages/mytop-fedora-$release-x86_64-unstable/." "site/unstable/$release/x86_64/"
           done
           cp packaging/onii-rainbow-unstable.repo packaging/mytop-unstable.repo site/
+          # postmarketOS apk repository: apk/unstable/v<release>/<arch>/, with the public key beside it.
+          for dir in packages-apk/onii-apk-*; do
+            [ -d "$dir" ] || continue
+            name=${dir##*/onii-apk-}
+            arch=${name%-*}
+            release=${name##*-}
+            mkdir -p "site/apk/unstable/v$release/$arch"
+            cp "$dir/$arch/"* "site/apk/unstable/v$release/$arch/"
+            cp "$dir/onii-rainbow.rsa.pub" site/apk/onii-rainbow.rsa.pub
+          done
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
         with:
           path: site
