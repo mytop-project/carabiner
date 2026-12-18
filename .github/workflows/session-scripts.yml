@@ -1,0 +1,22 @@
+name: session scripts
+
+on:
+  push:
+    branches: [develop]
+    paths: ['session/**', 'tests/session/**', '.github/workflows/session-scripts.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax of the session scripts
+        run: |
+          set -eu
+          for f in session/mytop-session; do /bin/sh -n "$f"; done
+      - name: Session placement logic (tracker 994)
+        run: sh tests/session/user-scope.sh

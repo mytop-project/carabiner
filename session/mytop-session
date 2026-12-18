@@ -39,6 +39,36 @@ run_session() {
     exit 1
 }
 
+# begin user-scope
+# The login puts the session in the logind session scope, which the user does
+# not own. Rootless Podman and Distrobox place containers under
+# user@UID.service, and cgroup v2 then refuses the move (tracker #994).
+# The Lavender session therefore runs inside a scope of the user manager.
+# Design: coordination/design/lavender/distrobox-and-session-placement.md
+user_manager_owns_cgroup() {
+    while read -r cgroup_line; do
+        case $cgroup_line in
+            *'/user@'*'.service/'*) return 0 ;;
+        esac
+    done < "${MYTOP_PROC_CGROUP:-/proc/self/cgroup}" 2>/dev/null
+    return 1
+}
+
+exec_in_user_manager() {
+    if [ "${MYTOP_LAVENDER_NO_SCOPE:-}" != 1 ] && [ "${MYTOP_SESSION_SCOPED:-}" != 1 ] &&
+        command -v systemd-run >/dev/null 2>&1 && ! user_manager_owns_cgroup; then
+        if systemd-run --user --scope --quiet --collect true >/dev/null 2>&1; then
+            MYTOP_SESSION_SCOPED=1
+            export MYTOP_SESSION_SCOPED
+            exec systemd-run --user --scope --quiet --collect --slice=session.slice \
+                "--unit=lavender-session-$$" --property=Delegate=yes -- "$@"
+        fi
+        printf '%s\n' 'Lavender could not reach the user service manager. Starting in the login scope; rootless containers may not start from this session.' >&2
+    fi
+    exec "$@"
+}
+# end user-scope
+
 supports_windowcast() {
     "$1" --help 2>/dev/null | grep -Fq -- 'droidtop-agent share-granted-window --listen'
 }
@@ -621,7 +651,7 @@ EOF
             # A private bus keeps D-Bus activation on Lavender's service
             # directories and away from the user bus a stock Plasma session
             # may be using. The address was unset in the environment above.
-            exec dbus-run-session -- "$@"
+            exec_in_user_manager dbus-run-session -- "$@"
         fi
         run_session "$@"
         ;;
