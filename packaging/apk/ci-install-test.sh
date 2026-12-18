@@ -8,6 +8,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 apk --version
 echo "--- repository layout"; (cd "$out" && find . -type f | sort)
 # Serve the repository like GitHub Pages would.
+apk add --no-cache busybox-extras >/dev/null
 httpd -p 127.0.0.1:8080 -h "$out"
 repo=http://127.0.0.1:8080
 sleep 1
