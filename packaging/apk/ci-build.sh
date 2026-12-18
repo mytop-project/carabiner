@@ -24,12 +24,15 @@ work=/root/build
 rm -rf "$work"; mkdir -p "$work"
 cp -R "$here/onii" "$work/onii"
 cp /root/.abuild/onii-rainbow.rsa.pub "$work/onii/onii-rainbow-keys/"
+# -d: do not install runtime dependencies for the build (onii-rainbow-repos depends on the keys package, and removing that
+# afterwards would take the build container's trust in its own key with it). The index is made and signed explicitly below.
 for pkg in onii-rainbow-keys onii-rainbow-repos; do
-    (cd "$work/onii/$pkg" && abuild -F checksum && abuild -F -r)
+    (cd "$work/onii/$pkg" && abuild -F checksum && abuild -F -d)
 done
 arch=$(apk --print-arch)
 mkdir -p "$out/$arch"
-cp /root/packages/onii/"$arch"/*.apk /root/packages/onii/"$arch"/APKINDEX.tar.gz "$out/$arch/"
+cp /root/packages/onii/"$arch"/*.apk "$out/$arch/"
+(cd "$out/$arch" && apk index -o APKINDEX.tar.gz ./*.apk && abuild-sign -k /root/.abuild/onii-rainbow.rsa APKINDEX.tar.gz)
 # noarch packages are indexed under the build architecture; the public key is published beside the repository.
 cp /root/.abuild/onii-rainbow.rsa.pub "$out/onii-rainbow.rsa.pub"
 ls -l "$out/$arch"
