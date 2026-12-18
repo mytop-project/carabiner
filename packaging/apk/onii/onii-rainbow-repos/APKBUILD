@@ -1,0 +1,20 @@
+# Maintainer: Onii Rainbow <droidtop-development@users.noreply.github.com>
+pkgname=onii-rainbow-repos
+pkgver=1
+pkgrel=0
+pkgdesc="Onii Rainbow apk repository definition (unstable channel)"
+url="https://github.com/mytop-project/carabiner"
+arch="noarch"
+license="MIT"
+options="!check"
+depends="onii-rainbow-keys"
+# The Alpine/postmarketOS release this build targets; CI sets it, the repository URL follows it.
+source="onii-rainbow.list.in"
+
+build() {
+	sed "s|@RELEASE@|${ONII_APK_RELEASE:-3.23}|" "$srcdir"/onii-rainbow.list.in > "$builddir"/onii-rainbow.list
+}
+
+package() {
+	install -Dm644 "$builddir"/onii-rainbow.list "$pkgdir"/etc/apk/repositories.d/onii-rainbow.list
+}

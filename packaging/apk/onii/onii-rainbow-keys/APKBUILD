@@ -1,0 +1,15 @@
+# Maintainer: Onii Rainbow <droidtop-development@users.noreply.github.com>
+pkgname=onii-rainbow-keys
+pkgver=1
+pkgrel=0
+pkgdesc="Public key that signs the Onii Rainbow apk repository"
+url="https://github.com/mytop-project/carabiner"
+arch="noarch"
+license="MIT"
+options="!check"
+# CI copies the public half of the signing key next to this file as onii-rainbow.rsa.pub before building.
+source="onii-rainbow.rsa.pub"
+
+package() {
+	install -Dm644 "$srcdir"/onii-rainbow.rsa.pub "$pkgdir"/etc/apk/keys/onii-rainbow.rsa.pub
+}

@@ -1,0 +1,41 @@
+name: apk repository
+
+# Test build of Onii Rainbow's apk repository for postmarketOS (design: tracker coordination/design/lavender/postmarketos-apk-repo.md).
+# Signs with a throwaway key and publishes nothing. The published repository, with the real key, is a separate step Mech approves.
+on:
+  push:
+    branches: [develop]
+    paths: ["packaging/apk/**", ".github/workflows/apk-repo.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: apk (${{ matrix.arch }}, Alpine ${{ matrix.release }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04, release: "3.23"}
+          - {arch: aarch64, runner: ubuntu-24.04-arm, release: "3.23"}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build the packages and the signed index in an Alpine container
+        run: |
+          set -eu
+          docker run --rm -v "$PWD:/w" -w /w -e ONII_APK_RELEASE=${{ matrix.release }} -e OUT=/w/out \
+            alpine:${{ matrix.release }} sh /w/packaging/apk/ci-build.sh
+      - name: Install from it in a clean Alpine container
+        run: |
+          set -eu
+          docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: onii-apk-test-${{ matrix.arch }}-${{ matrix.release }}
+          path: out/
+          if-no-files-found: error
