@@ -10,7 +10,8 @@ rm -f /etc/apk/keys/onii-rainbow*
 if apk add --no-cache --repository "$out" onii-rainbow-keys >/tmp/untrusted.log 2>&1; then fail "an untrusted repository was accepted"; fi
 grep -qi "untrusted\|signature" /tmp/untrusted.log || { cat /tmp/untrusted.log; fail "refusal did not name the signature"; }
 # 2. With the key the keys package installs and its key is the published one.
-cp "$out/onii-rainbow.rsa.pub" /etc/apk/keys/bootstrap.rsa.pub
+# First-time setup on a device: the key is fetched once under its own name, then the keys package takes it over.
+cp "$out/onii-rainbow.rsa.pub" /etc/apk/keys/onii-rainbow.rsa.pub
 apk add --no-cache --repository "$out" onii-rainbow-keys onii-rainbow-repos
 cmp /etc/apk/keys/onii-rainbow.rsa.pub "$out/onii-rainbow.rsa.pub" || fail "installed key differs from the published key"
 test -f /etc/apk/repositories.d/onii-rainbow.list || fail "repository file missing"
