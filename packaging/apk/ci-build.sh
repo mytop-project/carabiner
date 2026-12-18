@@ -18,6 +18,8 @@ else
     cp "$key.pub" /root/.abuild/onii-rainbow.rsa.pub
     echo "PACKAGER_PRIVKEY=/root/.abuild/onii-rainbow.rsa" > /root/.abuild/abuild.conf
 fi
+# abuild verifies what it just built, so the build container trusts its own key.
+cp /root/.abuild/onii-rainbow.rsa.pub /etc/apk/keys/onii-rainbow.rsa.pub
 work=/root/build
 rm -rf "$work"; mkdir -p "$work"
 cp -R "$here/onii" "$work/onii"
