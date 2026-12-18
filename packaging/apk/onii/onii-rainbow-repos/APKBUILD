@@ -12,9 +12,9 @@ depends="onii-rainbow-keys"
 source="onii-rainbow.list.in"
 
 build() {
-	sed "s|@RELEASE@|${ONII_APK_RELEASE:-3.23}|" "$srcdir"/onii-rainbow.list.in > "$builddir"/onii-rainbow.list
+	sed "s|@RELEASE@|${ONII_APK_RELEASE:-3.23}|" "$srcdir"/onii-rainbow.list.in > "$srcdir"/onii-rainbow.list
 }
 
 package() {
-	install -Dm644 "$builddir"/onii-rainbow.list "$pkgdir"/etc/apk/repositories.d/onii-rainbow.list
+	install -Dm644 "$srcdir"/onii-rainbow.list "$pkgdir"/etc/apk/repositories.d/onii-rainbow.list
 }
