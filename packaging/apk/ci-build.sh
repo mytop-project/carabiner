@@ -34,6 +34,6 @@ arch=$(apk --print-arch)
 mkdir -p "$out/$arch"
 cp /root/packages/onii/"$arch"/*.apk "$out/$arch/"
 (cd "$out/$arch" && apk index -o APKINDEX.tar.gz ./*.apk && abuild-sign -k /root/.abuild/onii-rainbow.rsa APKINDEX.tar.gz)
-# noarch packages are indexed under the build architecture; the public key is published beside the repository.
+# The public key is published beside the repository.
 cp /root/.abuild/onii-rainbow.rsa.pub "$out/onii-rainbow.rsa.pub"
 ls -l "$out/$arch"
