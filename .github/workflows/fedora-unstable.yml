@@ -406,6 +406,38 @@ jobs:
             >> repository/source-revisions.txt
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
+      - name: Include the verified Fedora 45 Lavender Power RPM
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          api=https://api.github.com/repos/mytop-project/lavender-power/actions
+          get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          get "runs/$LAVENDER_POWER_RUN" | jq -e --arg sha "$LAVENDER_POWER_SOURCE" '
+            .head_sha == $sha and .head_branch == "develop" and .conclusion == "success" and
+            .path == ".github/workflows/fedora-power.yml"'
+          get "artifacts/$LAVENDER_POWER_ARTIFACT" | jq -e \
+            --argjson run "$LAVENDER_POWER_RUN" --arg digest "sha256:$LAVENDER_POWER_ARCHIVE_SHA256" '
+            (.expired | not) and .name == "onii-lavender-power-fedora-45" and
+            .digest == $digest and .workflow_run.id == $run'
+          get "artifacts/$LAVENDER_POWER_ARTIFACT/zip" > "$tmp/power.zip"
+          printf '%s  %s\n' "$LAVENDER_POWER_ARCHIVE_SHA256" "$tmp/power.zip" | sha256sum -c
+          test "$(unzip -p "$tmp/power.zip" source-revision.txt)" = "$LAVENDER_POWER_SOURCE"
+          unzip -jq "$tmp/power.zip" 'onii-lavender-power-[0-9]*.rpm' -d "$tmp"
+          test "$(ls "$tmp"/onii-lavender-power-[0-9]*.rpm | wc -l)" = 1
+          test "$(rpm -qp --qf '%{NAME} %{VERSION}' "$tmp"/onii-lavender-power-[0-9]*.rpm)" \
+            = "onii-lavender-power $LAVENDER_DESKTOP_PLASMA"
+          cp "$tmp"/onii-lavender-power-[0-9]*.rpm repository/
+          printf 'lavender-power %s\nlavender-power-run %s\nlavender-power-artifact %s\n' \
+            "$LAVENDER_POWER_SOURCE" "$LAVENDER_POWER_RUN" "$LAVENDER_POWER_ARTIFACT" \
+            >> repository/source-revisions.txt
+          (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
+          createrepo_c --update repository
       - name: Stage pinned Fedora 45 release for in-place RPM upgrade
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true' && github.event_name == 'workflow_dispatch' && inputs.verify_pre_rename_upgrade
         shell: bash
