@@ -7460,6 +7460,73 @@ static int integer_setting(const char *name, int fallback, int minimum, int maxi
     return (int)number;
 }
 
+// A logout that drops the Wayland connection of a running application makes it abort,
+// and the next login then reports a crash for everything that was open. Ask first: every
+// window gets a close request, then every client still connected gets SIGTERM, and the
+// display keeps being served until they leave or the time runs out.
+static size_t connected_clients(struct server *server) {
+    return (size_t)wl_list_length(wl_display_get_client_list(server->display));
+}
+
+static void serve_until(struct server *server, bool (*done)(struct server *), int milliseconds) {
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    struct wl_event_loop *loop = wl_display_get_event_loop(server->display);
+    for (;;) {
+        if (done(server)) return;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long elapsed = (now.tv_sec - start.tv_sec) * 1000L + (now.tv_nsec - start.tv_nsec) / 1000000L;
+        if (elapsed >= milliseconds) return;
+        wl_display_flush_clients(server->display);
+        wl_event_loop_dispatch(loop, 50);
+    }
+}
+
+static bool no_windows_left(struct server *server) {
+    return wl_list_empty(&server->mapped_windows);
+}
+
+static bool no_clients_left(struct server *server) {
+    return connected_clients(server) == 0;
+}
+
+static void close_clients_before_exit(struct server *server) {
+    const int window_ms = integer_setting("MYTOP_SESSION_CLOSE_TIMEOUT_MS", 5000, 0, 30000);
+    const int client_ms = integer_setting("MYTOP_SESSION_TERM_TIMEOUT_MS", 3000, 0, 30000);
+    if (window_ms > 0 && !wl_list_empty(&server->mapped_windows)) {
+        struct window *window;
+        wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+            if (window->ops && window->ops->request_close) window->ops->request_close(window);
+        }
+        serve_until(server, no_windows_left, window_ms);
+        if (!wl_list_empty(&server->mapped_windows)) {
+            wlr_log(WLR_INFO, "Some windows did not close before logout");
+        }
+    }
+    if (client_ms > 0) {
+        struct wl_client *skip = NULL;
+#if WLR_HAS_XWAYLAND
+        if (server->xwayland && server->xwayland->server) skip = server->xwayland->server->client;
+#endif
+        const pid_t self = getpid();
+        struct wl_list *clients = wl_display_get_client_list(server->display);
+        for (struct wl_list *link = clients->next; link != clients; link = link->next) {
+            struct wl_client *client = wl_client_from_link(link);
+            pid_t pid = 0;
+            uid_t uid;
+            gid_t gid;
+            wl_client_get_credentials(client, &pid, &uid, &gid);
+            if (client == skip || pid <= 1 || pid == self || uid != getuid()) continue;
+            kill(pid, SIGTERM);
+        }
+        serve_until(server, no_clients_left, client_ms);
+        if (connected_clients(server) > 0) {
+            wlr_log(WLR_INFO, "%zu applications were still connected at logout", connected_clients(server));
+        }
+    }
+}
+
 static bool valid_option_file(const char *name, const char *path, int mode) {
     struct stat metadata;
     if (path[0] == '/' && stat(path, &metadata) == 0 && S_ISREG(metadata.st_mode) && access(path, mode) == 0) {
@@ -8514,6 +8581,7 @@ cleanup:
     if (status != EXIT_SUCCESS && server.desktop_session_status == 0) {
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
+    if (listening) close_clients_before_exit(&server);
     struct session_exit_child retiring[MAX_WINDOW_SHARES + MAX_COMPARTMENT_VIEWS + 9] = {
         { server.desktop_session_pid, "Desktop shell" },
         { server.polkit_agent_pid, "Desktop authentication agent" },

@@ -310,6 +310,7 @@ fi
 %{_datadir}/mytop-session/mytop-lavender-lock
 %{_datadir}/mytop-session/mytop-lavender-autostart
 %{_datadir}/mytop-session/mytop-lavender-power-check
+%{_datadir}/mytop-session/mytop-lavender-diagnose
 %{_datadir}/mytop-session/lavender-wallpaper.svg
 %{_datadir}/wayland-sessions/mytop-native-lavender.desktop
 %{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
