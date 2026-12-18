@@ -53,6 +53,8 @@ struct kwin_facade_callbacks {
     bool (*displays_apply)(void *data, const struct output_management_request *requests, size_t count,
         char *reason, size_t reason_size);
     size_t (*displays_capture)(void *data, struct output_management_request *requests, size_t max);
+    // True while the closed lid keeps this built-in panel switched off. Optional.
+    bool (*display_lid_disabled)(void *data, const char *name);
     // org.kde.KWin.reconfigure(): settings files changed.
     void (*reconfigure)(void *data);
 };

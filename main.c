@@ -7918,6 +7918,17 @@ static size_t facade_displays_capture(void *data, struct output_management_reque
     return output_management_capture(server->output_management, requests, max);
 }
 
+static bool facade_display_lid_disabled(void *data, const char *name) {
+    const struct server *server = data;
+    const struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!strcmp(output->handle->name, name)) {
+            return output->lid_disabled;
+        }
+    }
+    return false;
+}
+
 static bool output_management_is_internal(void *data, struct wlr_output *handle) {
     (void)data;
     return output_is_internal_panel(handle);
@@ -8310,6 +8321,7 @@ int main(int argc, char *argv[]) {
             .displays_foreach = facade_displays_foreach,
             .displays_apply = facade_displays_apply,
             .displays_capture = facade_displays_capture,
+            .display_lid_disabled = facade_display_lid_disabled,
             .reconfigure = facade_reconfigure,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);

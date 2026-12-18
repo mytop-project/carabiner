@@ -124,6 +124,25 @@ static int on_mode(sd_bus_message *m, void *data, sd_bus_error *error) {
     return 0;
 }
 
+static void fake_displays(void *data, output_management_info_fn fn, void *fn_data) {
+    (void)data;
+    struct output_management_info info;
+    memset(&info, 0, sizeof(info));
+    snprintf(info.name, sizeof(info.name), "eDP-1");
+    info.enabled = true;
+    info.internal = true;
+    fn(fn_data, &info);
+    memset(&info, 0, sizeof(info));
+    snprintf(info.name, sizeof(info.name), "DP-2");
+    info.enabled = false;
+    fn(fn_data, &info);
+}
+
+static bool fake_lid_disabled(void *data, const char *name) {
+    (void)data;
+    return !strcmp(name, "DP-2");
+}
+
 int main(void) {
     int pair[2];
     REQUIRE(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
@@ -144,6 +163,8 @@ int main(void) {
         .active_output_name = active_output,
         .tablet_mode_available = tablet_available,
         .tablet_mode = tablet_mode,
+        .displays_foreach = fake_displays,
+        .display_lid_disabled = fake_lid_disabled,
     };
     struct kwin_facade *facade = kwin_facade_create_on_bus(loop, server_bus, &callbacks);
     REQUIRE(facade);
@@ -166,6 +187,26 @@ int main(void) {
         sd_bus_message_unref(reply);
         output_name = NULL;
         REQUIRE(sd_bus_message_new_method_call(client, &m, NULL, "/KWin", "org.kde.KWin", "activeOutputName") >= 0);
+        CHECK(finish_call(m) == NULL);
+    }
+
+    // GetDisplays: connector, enabled, built-in panel, switched off by the lid. Nothing else.
+    {
+        sd_bus_message *m = NULL;
+        REQUIRE(sd_bus_message_new_method_call(client, &m, NULL, "/org/mytop/Carabiner", "org.mytop.Carabiner", "GetDisplays") >= 0);
+        sd_bus_message *reply = finish_call(m);
+        REQUIRE(reply);
+        CHECK(sd_bus_message_enter_container(reply, 'a', "(sbbb)") > 0);
+        const char *name = NULL;
+        int enabled = 0, internal = 0, lid = 0;
+        CHECK(sd_bus_message_read(reply, "(sbbb)", &name, &enabled, &internal, &lid) > 0);
+        CHECK(name && !strcmp(name, "eDP-1") && enabled && internal && !lid);
+        CHECK(sd_bus_message_read(reply, "(sbbb)", &name, &enabled, &internal, &lid) > 0);
+        CHECK(name && !strcmp(name, "DP-2") && !enabled && !internal && lid);
+        CHECK(sd_bus_message_read(reply, "(sbbb)", &name, &enabled, &internal, &lid) == 0);
+        sd_bus_message_unref(reply);
+        // Nobody is authorized to change displays here, so Apply is refused.
+        REQUIRE(sd_bus_message_new_method_call(client, &m, NULL, "/org/mytop/Carabiner", "org.mytop.Carabiner.Displays", "Confirm") >= 0);
         CHECK(finish_call(m) == NULL);
     }
 

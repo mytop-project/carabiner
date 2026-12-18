@@ -187,9 +187,50 @@ static int method_open_settings(sd_bus_message *m, void *userdata, sd_bus_error 
     return sd_bus_reply_method_return(m, "");
 }
 
+
+// org.mytop.Carabiner.GetDisplays(): connector, enabled, built-in panel, switched off by the closed lid.
+// Read-only and nothing more (no geometry, serial or EDID): this is what the power daemon needs for the
+// lid and docking decision. See the control-stream design: service mytop.Display.Read.
+struct get_displays_context {
+    sd_bus_message *reply;
+    int error;
+    bool (*lid_disabled)(void *data, const char *name);
+    void *data;
+};
+
+static void get_displays_one(void *data, const struct output_management_info *info) {
+    struct get_displays_context *context = data;
+    if (context->error < 0) return;
+    const int lid = context->lid_disabled ? context->lid_disabled(context->data, info->name) : 0;
+    int r = sd_bus_message_append(context->reply, "(sbbb)", info->name, (int)info->enabled, (int)info->internal, lid);
+    if (r < 0) context->error = r;
+}
+
+static int method_get_displays(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    struct kwin_facade *facade = userdata;
+    sd_bus_message *reply = NULL;
+    if (sd_bus_message_new_method_return(m, &reply) < 0
+            || sd_bus_message_open_container(reply, 'a', "(sbbb)") < 0) {
+        sd_bus_message_unref(reply);
+        return -ENOMEM;
+    }
+    struct get_displays_context context = {.reply = reply, .lid_disabled = facade->callbacks.display_lid_disabled,
+        .data = facade->callbacks.data};
+    if (facade->callbacks.displays_foreach) {
+        facade->callbacks.displays_foreach(facade->callbacks.data, get_displays_one, &context);
+    }
+    sd_bus_message_close_container(reply);
+    int r = context.error < 0 ? context.error : sd_bus_send(NULL, reply, NULL);
+    sd_bus_message_unref(reply);
+    return r < 0 ? r : 1;
+}
+
 static const sd_bus_vtable carabiner_vtable[] = {
     SD_BUS_VTABLE_START(0),
     SD_BUS_METHOD("OpenSettings", "s", "", method_open_settings, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetDisplays", "", "a(sbbb)", method_get_displays, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_SIGNAL("DisplaysChanged", "", 0),
     SD_BUS_VTABLE_END
 };
 
@@ -372,6 +413,7 @@ static int read_requests(sd_bus_message *m, struct output_management_request *re
 
 static void displays_announce(struct kwin_facade *facade) {
     sd_bus_emit_signal(facade->bus, CARABINER_PATH, DISPLAYS_INTERFACE, "Changed", "");
+    sd_bus_emit_signal(facade->bus, CARABINER_PATH, CARABINER_INTERFACE, "DisplaysChanged", "");
 }
 
 static int displays_revert_now(void *data) {
