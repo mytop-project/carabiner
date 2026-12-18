@@ -438,6 +438,32 @@ jobs:
             >> repository/source-revisions.txt
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
+      - name: Include the verified Pythia RPM
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          api=https://api.github.com/repos/mytop-project/pythia
+          get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$@"; }
+          # The release must be a published unstable build of the pinned commit, and its recorded digest must match the pin.
+          get "$api/releases/tags/$PYTHIA_RELEASE_TAG" | jq -e \
+            --arg sha "$PYTHIA_SOURCE" --arg digest "sha256:$PYTHIA_RPM_SHA256" '
+            .prerelease == true and (.body | contains($sha)) and
+            ([.assets[] | select(.name == "pythia-linux-x86_64.rpm" and .digest == $digest)] | length == 1)'
+          get -H 'Accept: application/octet-stream' -o "$tmp/pythia.rpm" \
+            "$api/releases/assets/$(get "$api/releases/tags/$PYTHIA_RELEASE_TAG" | jq -r '.assets[] | select(.name == "pythia-linux-x86_64.rpm") | .id')"
+          printf '%s  %s\n' "$PYTHIA_RPM_SHA256" "$tmp/pythia.rpm" | sha256sum -c
+          test "$(rpm -qp --qf '%{NAME} %{ARCH}' "$tmp/pythia.rpm")" = "pythia x86_64"
+          cp "$tmp/pythia.rpm" repository/pythia-$PYTHIA_RELEASE_TAG.x86_64.rpm
+          printf 'pythia %s\npythia-release %s\npythia-rpm-sha256 %s\n' \
+            "$PYTHIA_SOURCE" "$PYTHIA_RELEASE_TAG" "$PYTHIA_RPM_SHA256" >> repository/source-revisions.txt
+          (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
+          createrepo_c --update repository
       - name: Stage pinned Fedora 45 release for in-place RPM upgrade
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true' && github.event_name == 'workflow_dispatch' && inputs.verify_pre_rename_upgrade
         shell: bash
