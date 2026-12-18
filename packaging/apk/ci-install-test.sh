@@ -4,6 +4,7 @@
 set -eu
 out=${OUT:-/w/out}
 arch=$(apk --print-arch)
+echo "--- repository layout"; (cd "$out" && find . -type f | sort); tar -xzOf "$out/$arch/APKINDEX.tar.gz" APKINDEX | head -30; apk --version
 fail() { echo "FAIL: $*" >&2; exit 1; }
 # 1. Without the key the repository must be refused.
 rm -f /etc/apk/keys/onii-rainbow*

@@ -29,6 +29,7 @@ cp /root/.abuild/onii-rainbow.rsa.pub "$work/onii/onii-rainbow-keys/"
 for pkg in onii-rainbow-keys onii-rainbow-repos; do
     (cd "$work/onii/$pkg" && abuild -F checksum && abuild -F -d)
 done
+echo "--- abuild output"; find /root/packages -type f | sort
 arch=$(apk --print-arch)
 mkdir -p "$out/$arch"
 cp /root/packages/onii/"$arch"/*.apk "$out/$arch/"
