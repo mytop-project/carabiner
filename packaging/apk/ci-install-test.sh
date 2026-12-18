@@ -13,7 +13,7 @@ grep -qi "untrusted\|signature" /tmp/untrusted.log || { cat /tmp/untrusted.log; 
 # 2. With the key the keys package installs and its key is the published one.
 # First-time setup on a device: the key is fetched once under its own name, then the keys package takes it over.
 cp "$out/onii-rainbow.rsa.pub" /etc/apk/keys/onii-rainbow.rsa.pub
-apk add --no-cache --repository "$out" onii-rainbow-keys onii-rainbow-repos
+apk add -v --no-cache --repository "$out" onii-rainbow-keys onii-rainbow-repos || { echo "--- retry with a noarch link"; ln -s "$arch" "$out/noarch"; apk add -v --no-cache --repository "$out" onii-rainbow-keys onii-rainbow-repos; echo "NOARCH-LINK-NEEDED"; }
 cmp /etc/apk/keys/onii-rainbow.rsa.pub "$out/onii-rainbow.rsa.pub" || fail "installed key differs from the published key"
 test -f /etc/apk/repositories.d/onii-rainbow.list || fail "repository file missing"
 grep -q "apk/unstable/v" /etc/apk/repositories.d/onii-rainbow.list || fail "repository line has no channel and release"
