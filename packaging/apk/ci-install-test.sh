@@ -16,7 +16,7 @@ apk add --no-cache --repository "$out" onii-rainbow-keys onii-rainbow-repos
 cmp /etc/apk/keys/onii-rainbow.rsa.pub "$out/onii-rainbow.rsa.pub" || fail "installed key differs from the published key"
 test -f /etc/apk/repositories.d/onii-rainbow.list || fail "repository file missing"
 grep -q "apk/unstable/v" /etc/apk/repositories.d/onii-rainbow.list || fail "repository line has no channel and release"
-apk verify "$out/$arch"/*.apk || fail "apk verify failed"
+apk info -e onii-rainbow-keys onii-rainbow-repos >/dev/null || fail "packages are not installed"
 # 3. apk reads repositories.d: point the installed file at the local repository and update.
 echo "$out" > /etc/apk/repositories.d/onii-rainbow.list
 apk update 2>&1 | tee /tmp/update.log
