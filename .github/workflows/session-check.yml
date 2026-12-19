@@ -1,0 +1,98 @@
+# Lavender session check (tracker issues #1003 and #1006): start the Lavender session from the Fedora 45 package
+# repository a Fedora Unstable packages run built, nested inside a headless sway, and check that it starts and draws,
+# that Lavender Settings and the Environment Manager open, and that an app crash leaves the session running.
+# It builds nothing and changes nothing in carabiner. The work is in packaging/session-check.sh and
+# packaging/session-check-user.sh.
+#
+# Which build: a by-hand run tests the Fedora Unstable packages run given, or the newest successful one whose
+# Fedora 45 repository has not expired; a push of this check tests the newest one too.
+name: Lavender session check
+
+on:
+  push:
+    branches: [develop]
+    paths:
+      - ".github/workflows/session-check.yml"
+      - "packaging/session-check.sh"
+      - "packaging/session-check-user.sh"
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "A Fedora Unstable packages run whose Fedora 45 repository to test (empty: the newest successful one)"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      same_run:
+        description: Test the mytop-fedora-45-x86_64-unstable artifact of the calling run
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  session:
+    name: Fedora 45, nested in headless sway
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: registry.fedoraproject.org/fedora:45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
+      - name: Which Fedora Unstable packages run
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAME_RUN: ${{ inputs.same_run && 'true' || 'false' }}
+          RUN_ID: ${{ inputs.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$SAME_RUN" = true ]; then
+            echo "run=" >> "$GITHUB_OUTPUT"
+            echo "Testing this run's own Fedora 45 repository ($GITHUB_SHA)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          dnf -y install gh >/dev/null
+          run="$RUN_ID"
+          if [ -z "$run" ]; then
+            for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/fedora-unstable.yml/runs?status=success&per_page=30" --jq '.workflow_runs[].id'); do
+              if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?per_page=100" \
+                  --jq '.artifacts[] | select(.name == "mytop-fedora-45-x86_64-unstable" and (.expired | not)) | .id' | grep -q .; then
+                run=$id
+                break
+              fi
+            done
+          fi
+          test -n "$run" || { echo "No Fedora Unstable packages run with an unexpired Fedora 45 repository." >&2; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
+            --jq '"Testing the Fedora 45 repository of run \(.id) (\(.head_branch) \(.head_sha), \(.html_url))"' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: This run's Fedora 45 repository
+        if: steps.build.outputs.run == ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mytop-fedora-45-x86_64-unstable
+          path: repository
+      - name: That run's Fedora 45 repository
+        if: steps.build.outputs.run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mytop-fedora-45-x86_64-unstable
+          path: repository
+          run-id: ${{ steps.build.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Start Lavender and check it
+        shell: bash
+        run: bash packaging/session-check.sh repository session-check-out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: lavender-session-check
+          path: session-check-out
+          retention-days: 90
