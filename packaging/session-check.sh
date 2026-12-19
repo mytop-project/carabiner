@@ -70,7 +70,12 @@ runuser -u lavender-ci -- env -i HOME=/home/lavender-ci USER=lavender-ci LOGNAME
   dbus-run-session -- bash "$here/session-check-user.sh" "$out" >"$out/user.log" 2>&1
 status=$?
 set -e
+# End everything the session left running before the evidence is uploaded.
+pkill -u lavender-ci 2>/dev/null || true
+sleep 3
+pkill -9 -u lavender-ci 2>/dev/null || true
 cat "$out/user.log"
+du -sh "$out" "$out"/* 2>/dev/null | tail -n 20
 if [ -s "$out/rows.txt" ]; then
   while IFS= read -r row; do rows+=("$row"); done <"$out/rows.txt"
 fi
