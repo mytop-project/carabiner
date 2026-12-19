@@ -41,6 +41,8 @@ summary() {
 echo "== Install Lavender from $repo (stock Plasma first, as fedora-unstable.yml does)"
 # shellcheck source=lavender-lockstep.env
 . "$here/lavender-lockstep.env"
+# The Cisco OpenH264 mirror often times out from CI runners; nothing here needs it.
+dnf() { command dnf --disablerepo=fedora-cisco-openh264 --setopt=retries=10 "$@"; }
 if ! {
   dnf -y install sway grim wlrctl wtype ImageMagick procps-ng dbus-daemon dbus-tools systemd util-linux \
     "plasma-workspace-$LAVENDER_DESKTOP_PLASMA" "plasma-desktop-$LAVENDER_DESKTOP_PLASMA" \
