@@ -84,8 +84,9 @@ if [ -z "$shell_pid" ] || [ -z "$compositor_pid" ]; then
   exit 1
 fi
 # Lavender's own public socket: the one in the runtime directory that is not the test desktop's.
-lavender_socket=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-*' ! -name '*.lock' ! -name "$socket" \
-  -printf '%f\n' | head -n1)
+# carabiner also opens wayland-N.compartments for compartment views; ordinary apps use plain wayland-N.
+lavender_socket=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -regextype posix-extended -regex '.*/wayland-[0-9]+' \
+  ! -name "$socket" -printf '%f\n' | head -n1)
 echo "Lavender's socket: ${lavender_socket:-none found}"
 sleep 30
 shot "$out/1-desktop.png"
