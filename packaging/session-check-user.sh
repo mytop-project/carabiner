@@ -25,11 +25,16 @@ colours() { identify -format '%k' "$1" 2>/dev/null || echo 0; }
 # How many pixels differ between two screenshots.
 changed() { compare -metric AE "$1" "$2" null: 2>&1 | awk '{ printf "%d\n", $1 }'; }
 alive() { kill -0 "$1" 2>/dev/null; }
-# Run a program in the session's own environment (the shell's), in its own process group.
+# Run a program in the session's own environment (the shell's), in its own process group. The shell itself reaches
+# the compositor through a private socket on a file descriptor (WAYLAND_SOCKET); an ordinary app gets the
+# compositor's public socket instead.
 in_session() {
-  local vars=()
+  local vars=() keep=() var
   mapfile -d '' vars <"/proc/$shell_pid/environ"
-  setsid env -i "${vars[@]}" "$@" &
+  for var in "${vars[@]}"; do
+    case $var in WAYLAND_SOCKET=* | WAYLAND_DISPLAY=*) ;; *) keep+=("$var") ;; esac
+  done
+  setsid env -i "${keep[@]}" "WAYLAND_DISPLAY=$lavender_socket" "$@" &
 }
 # A window opened if the screen changed by at least 1% after it started.
 judge_window() { # check, before.png, after.png, process still running (yes or no), log
@@ -78,6 +83,10 @@ if [ -z "$shell_pid" ] || [ -z "$compositor_pid" ]; then
   row session fail "compositor ${compositor_pid:-not running}, plasmashell ${shell_pid:-not running} after 300 s; $(tail -n 4 "$out/session.log" | tr '\n' ' ' | cut -c1-240)"
   exit 1
 fi
+# Lavender's own public socket: the one in the runtime directory that is not the test desktop's.
+lavender_socket=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-*' ! -name '*.lock' ! -name "$socket" \
+  -printf '%f\n' | head -n1)
+echo "Lavender's socket: ${lavender_socket:-none found}"
 sleep 30
 shot "$out/1-desktop.png"
 if alive "$compositor_pid" && alive "$shell_pid"; then
