@@ -53,7 +53,8 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 if [ -z "$socket" ]; then
-  row session fail "the test desktop (sway) did not start"
+  tail -n 30 "$out/sway.log"
+  row session fail "the test desktop (sway) did not start; $(grep -v '^$' "$out/sway.log" | tail -n 3 | tr '\n' ' ' | tr '|' '/' | cut -c1-240)"
   exit 1
 fi
 export WAYLAND_DISPLAY=$socket
