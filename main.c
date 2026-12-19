@@ -1110,12 +1110,19 @@ static void setups_save(struct server *server) {
 }
 
 static void setups_remember(struct server *server) {
-    if (!server->setups || server->locked) return;
+    if (!server->setups || server->locked) {
+        wlr_log(WLR_INFO, "Not saving the display layout: %s", server->setups ? "the session is locked" : "no setup store");
+        return;
+    }
     struct setups_snapshot snapshot = {0};
     output_management_foreach(server->output_management, setups_visit, &snapshot);
-    if (snapshot.count == 0) return;
+    if (snapshot.count == 0) {
+        wlr_log(WLR_INFO, "Not saving the display layout: no displays are reported");
+        return;
+    }
     setup_store_remember(server->setups, snapshot.outputs, snapshot.current, snapshot.count, lid_is_closed(server));
     setups_save(server);
+    wlr_log(WLR_INFO, "Saved the display layout for %zu display(s)", snapshot.count);
 }
 
 // Applies the saved setup for the displays now connected, when there is one.
@@ -1201,6 +1208,7 @@ static void setups_idle_run(void *data) {
     if (remember) {
         if (server->setups_skip_remember) {
             server->setups_skip_remember = false;
+            wlr_log(WLR_INFO, "Not saving the display layout that was just restored");
         } else {
             setups_remember(server);
         }
@@ -1208,7 +1216,10 @@ static void setups_idle_run(void *data) {
 }
 
 static void setups_schedule(struct server *server, bool reconcile, bool remember) {
-    if (!server->setups || !server->display) return;
+    if (!server->setups || !server->display) {
+        wlr_log(WLR_INFO, "Display layout %s was not scheduled: the store is not ready", remember ? "saving" : "restore");
+        return;
+    }
     server->setups_idle_reconcile |= reconcile;
     server->setups_idle_remember |= remember;
     if (!server->setups_idle) {
@@ -1586,6 +1597,7 @@ static void output_management_applied(void *data, struct wlr_output *handle) {
         output_arrangement_applied(output);
     }
     kwin_facade_displays_changed(server->kwin_facade);
+    wlr_log(WLR_INFO, "Display change applied on %s", handle->name);
     setups_schedule(server, false, true);
 }
 

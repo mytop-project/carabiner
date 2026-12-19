@@ -651,6 +651,16 @@ EOF
             # A private bus keeps D-Bus activation on Lavender's service
             # directories and away from the user bus a stock Plasma session
             # may be using. The address was unset in the environment above.
+            # Keep what the compositor and the helpers print: a journal of the login manager
+            # rarely survives, and a problem report needs it. The previous session's log is
+            # kept as .1. LAVENDER_NO_SESSION_LOG=1 leaves output where it was.
+            if [ "${LAVENDER_NO_SESSION_LOG:-}" != 1 ] && [ -n "${XDG_STATE_HOME:-}" ] && [ -d "$XDG_STATE_HOME" ]; then
+                lavender_log=$XDG_STATE_HOME/lavender-session.log
+                mv -f "$lavender_log" "$lavender_log.1" 2>/dev/null || true
+                if { : >> "$lavender_log"; } 2>/dev/null; then
+                    exec >>"$lavender_log" 2>&1
+                fi
+            fi
             exec_in_user_manager dbus-run-session -- "$@"
         fi
         run_session "$@"

@@ -939,13 +939,15 @@ static bool apply_plans(struct output_management *om, struct plan *plans, size_t
 
     for (size_t i = 0; i < count; i++) {
         struct plan *plan = &plans[i];
+        // A change of the variable refresh policy alone is still a change the user made and must be remembered.
+        const bool vrr_changed = plan->output->vrr_policy != plan->vrr_policy;
         plan->output->vrr_policy = plan->vrr_policy;
         if (plan->position_change) {
             plan->output->x = plan->x;
             plan->output->y = plan->y;
             plan->output->placed = true;
         }
-        if (plan->committed || plan->layout_done || plan->priority_done) {
+        if (plan->committed || plan->layout_done || plan->priority_done || vrr_changed) {
             if (om->host.applied) {
                 om->host.applied(om->host.data, plan->output->wlr);
             }
