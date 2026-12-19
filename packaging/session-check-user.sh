@@ -72,7 +72,8 @@ shell_pid=
 if wait_for 300 pgrep -u "$me" -f '/usr/lib/lavender/bin/plasmashell'; then
   shell_pid=$(pgrep -u "$me" -n -f '/usr/lib/lavender/bin/plasmashell')
 fi
-compositor_pid=$(pgrep -u "$me" -n -x mytop-compositor || true)
+# The kernel keeps 15 characters of a process name: mytop-compositor reads as mytop-composito.
+compositor_pid=$(pgrep -u "$me" -n '^mytop-composit' || true)
 if [ -z "$shell_pid" ] || [ -z "$compositor_pid" ]; then
   row session fail "compositor ${compositor_pid:-not running}, plasmashell ${shell_pid:-not running} after 300 s; $(tail -n 4 "$out/session.log" | tr '\n' ' ' | cut -c1-240)"
   exit 1
