@@ -1,10 +1,13 @@
 #include "kwin_facade.h"
+#include "caller_identity.h"
 
 #include <stdlib.h>
 
 #if defined(MYTOP_HAVE_LOGIND)
 
 #include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
 #include <string.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-event.h>
@@ -341,12 +344,25 @@ static int method_displays_list(sd_bus_message *m, void *userdata, sd_bus_error 
 
 static bool displays_sender_allowed(struct kwin_facade *facade, sd_bus_message *m) {
     if (!facade->callbacks.displays_authorized) return false;
-    sd_bus_creds *creds = NULL;
-    if (sd_bus_query_sender_creds(m, SD_BUS_CREDS_PID, &creds) < 0) return false;
-    pid_t pid = 0;
-    const bool known = sd_bus_creds_get_pid(creds, &pid) >= 0;
-    sd_bus_creds_unref(creds);
-    return known && facade->callbacks.displays_authorized(facade->callbacks.data, (int)pid);
+    struct caller_identity caller;
+    if (!caller_identity_from_message(m, &caller)) {
+        wlr_log(WLR_ERROR, "A display change was refused: the bus could not say who sent it");
+        return false;
+    }
+    // Being the right pid is not enough: the caller must be this user's own, running a program that still exists.
+    if (!caller_identity_is_trustworthy(&caller, (uint32_t)geteuid())) {
+        char who[320];
+        caller_identity_describe(&caller, who, sizeof(who));
+        wlr_log(WLR_ERROR, "A display change was refused: %s is not a usable identity", who);
+        return false;
+    }
+    if (!facade->callbacks.displays_authorized(facade->callbacks.data, (int)caller.pid)) {
+        char who[320];
+        caller_identity_describe(&caller, who, sizeof(who));
+        wlr_log(WLR_ERROR, "A display change was refused for %s", who);
+        return false;
+    }
+    return true;
 }
 
 // Reads a(sa{sv}) into requests. Unknown keys are an error, so a typo is never silently ignored.
