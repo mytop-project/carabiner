@@ -73,7 +73,13 @@ void caller_identity_describe(const struct caller_identity *caller, char *buf, s
 bool caller_identity_from_message(sd_bus_message *m, struct caller_identity *out) {
     memset(out, 0, sizeof(*out));
     sd_bus_creds *creds = NULL;
-    if (sd_bus_query_sender_creds(m, SD_BUS_CREDS_PID | SD_BUS_CREDS_UID, &creds) < 0) return false;
+    const uint64_t mask = SD_BUS_CREDS_PID | SD_BUS_CREDS_UID;
+    if (sd_bus_message_get_sender(m) == NULL) {
+        // A direct peer connection (no bus broker in between, as in the tests): the peer is the connection's owner.
+        if (sd_bus_get_owner_creds(sd_bus_message_get_bus(m), mask, &creds) < 0) return false;
+    } else if (sd_bus_query_sender_creds(m, mask, &creds) < 0) {
+        return false;
+    }
     pid_t pid = 0;
     uid_t uid = 0;
     const bool known = sd_bus_creds_get_pid(creds, &pid) >= 0 && sd_bus_creds_get_uid(creds, &uid) >= 0;

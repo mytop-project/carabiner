@@ -1,5 +1,6 @@
 #include "caller_rules.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -58,7 +59,7 @@ void caller_rules_record(struct caller_rules *rules, const struct caller_identit
         if (rules->count >= MAX_ENTRIES) return; // full: later programs are asked every time, never remembered
         entry = &rules->entries[rules->count++];
         memset(entry, 0, sizeof(*entry));
-        strncpy(entry->exe, caller->exe, sizeof(entry->exe) - 1);
+        snprintf(entry->exe, sizeof(entry->exe), "%s", caller->exe);
     }
     if (answer == ANSWER_DENY) {
         entry->refused++;
