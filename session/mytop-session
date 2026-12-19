@@ -174,9 +174,26 @@ case "${1:-}" in
             fi
             . "$lavender_env"
             lavender_require_prefix || exit 1
-            if ! command -v dbus-run-session >/dev/null 2>&1; then
-                printf '%s\n' 'Install dbus-run-session. Lavender runs on its own D-Bus session.' >&2
-                exit 1
+            # Lavender runs on the login session bus (tracker #1004). A nested
+            # preview, a forced LAVENDER_PRIVATE_BUS=1 or a login with no user
+            # bus keeps a private bus, so a preview cannot take names from the
+            # desktop that hosts it.
+            lavender_login_bus=
+            if ! "$nested_lavender" && [ "${LAVENDER_PRIVATE_BUS:-}" != 1 ]; then
+                if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+                    lavender_login_bus=$DBUS_SESSION_BUS_ADDRESS
+                elif [ -S "$XDG_RUNTIME_DIR/bus" ] && [ -O "$XDG_RUNTIME_DIR/bus" ]; then
+                    lavender_login_bus="unix:path=$(printf '%s' "$XDG_RUNTIME_DIR/bus" | LC_ALL=C sed \
+                        -e 's/%/%25/g' -e 's/,/%2C/g' -e 's/;/%3B/g' -e 's/=/%3D/g' -e 's/ /%20/g')"
+                fi
+            fi
+            if [ -z "$lavender_login_bus" ]; then
+                LAVENDER_PRIVATE_BUS=1
+                export LAVENDER_PRIVATE_BUS
+                if ! command -v dbus-run-session >/dev/null 2>&1; then
+                    printf '%s\n' 'Install dbus-run-session. This Lavender session has no login D-Bus session bus to use.' >&2
+                    exit 1
+                fi
             fi
             profile=session
             if "$nested_lavender"; then profile=nested; fi
@@ -185,6 +202,10 @@ case "${1:-}" in
             lavender_profile_root "$profile" $lavender_mobile || exit 1
             use_lavender_keyboard_layout "$root/config"
             lavender_enter_environment "$root"
+            if [ -n "$lavender_login_bus" ]; then
+                DBUS_SESSION_BUS_ADDRESS=$lavender_login_bus
+                export DBUS_SESSION_BUS_ADDRESS
+            fi
         fi
         if [ "$desktop_mode" = --native-lxqt ]; then
             if ! "$direct_backend"; then
@@ -648,9 +669,8 @@ EOF
             fi
         fi
         if [ "$desktop_mode" = --native-lavender ]; then
-            # A private bus keeps D-Bus activation on Lavender's service
-            # directories and away from the user bus a stock Plasma session
-            # may be using. The address was unset in the environment above.
+            # Login bus: mytop-lavender-bus-run (publishes and restores the
+            # activation environment). Private bus: only nested or no user bus.
             # Keep what the compositor and the helpers print: a journal of the login manager
             # rarely survives, and a problem report needs it. The previous session's log is
             # kept as .1. LAVENDER_NO_SESSION_LOG=1 leaves output where it was.
@@ -660,6 +680,9 @@ EOF
                 if { : >> "$lavender_log"; } 2>/dev/null; then
                     exec >>"$lavender_log" 2>&1
                 fi
+            fi
+            if [ -n "$lavender_login_bus" ]; then
+                exec_in_user_manager "@MYTOP_SESSION_DATADIR@/mytop-lavender-bus-run" "$@"
             fi
             exec_in_user_manager dbus-run-session -- "$@"
         fi

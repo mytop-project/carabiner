@@ -247,6 +247,7 @@ grep -Fx 'lavender_prefix=%{lavender_prefix}' %{buildroot}%{_datadir}/mytop-sess
 test -s %{buildroot}%{_datadir}/mytop-session/lavender-wallpaper.svg
 test -s %{buildroot}%{lavender_prefix}/share/xdg-desktop-portal/mytop-lavender-portals.conf
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-autostart
+test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-bus-run
 test -s %{buildroot}%{lavender_prefix}/share/dbus-1/services/org.kde.KSplash.service
 test -s %{buildroot}%{lavender_prefix}/etc/xdg/plasma-welcomerc
 test -s %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
@@ -274,7 +275,10 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell"
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-env"
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-autostart"
+/bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-bus-run"
 /bin/sh -n "%{buildroot}%{_bindir}/mytop-session"
+/bin/sh tests/session/bus-run.sh "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-bus-run"
+/bin/sh tests/session/user-scope.sh
 preview_help=$("%{buildroot}%{_bindir}/mytop-compositor" --help)
 if ! grep -Fq -- '[--xwayland auto]' <<< "$preview_help"; then
     printf '%s\n' 'The Lavender session requires a compositor built with XWayland support.' >&2
@@ -311,6 +315,7 @@ fi
 %{_datadir}/mytop-session/mytop-lavender-autostart
 %{_datadir}/mytop-session/mytop-lavender-power-check
 %{_datadir}/mytop-session/mytop-lavender-diagnose
+%{_datadir}/mytop-session/mytop-lavender-bus-run
 %dir %{_prefix}/lib/systemd/user/drkonqi-coredump-launcher@.service.d
 %{_prefix}/lib/systemd/user/drkonqi-coredump-launcher@.service.d/10-lavender-session.conf
 %{_datadir}/mytop-session/lavender-wallpaper.svg
