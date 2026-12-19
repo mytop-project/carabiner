@@ -84,6 +84,8 @@
 #include "plasma_shell.h"
 #include "global_shortcuts.h"
 #include "kglobalaccel_host.h"
+#include "caller_identity.h"
+#include "caller_rules.h"
 #include "dpms.h"
 #include "input_config.h"
 #include "kwin_facade.h"
@@ -267,6 +269,8 @@ struct server {
     struct global_shortcuts *global_shortcuts;
     struct plasma_shell *plasma_shell;
     struct kglobalaccel_host *kglobalaccel;
+    // What the person has allowed programs to do over the bus (see caller_rules.h); lives as long as the session.
+    struct caller_rules *caller_rules;
     struct kwin_facade *kwin_facade;
     struct screensaver_host *screensaver;
     bool screensaver_inhibited;
@@ -7970,6 +7974,25 @@ static void facade_open_settings(void *data, const char *page) {
     open_settings_page(data, page);
 }
 
+// blockGlobalShortcuts(true) silences every hotkey, the lock key included. Allowed for a program that owns a window
+// (a shortcut editor, a remote desktop) or that the person has allowed always; everyone else is refused. The prompt
+// that would let the person answer is not built yet, so "ask" is a refusal for now.
+static bool accel_may_block(void *data, const struct caller_identity *caller) {
+    struct server *server = data;
+    if (!caller_identity_is_trustworthy(caller, (uint32_t)geteuid())) {
+        return false;
+    }
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        pid_t pid = 0;
+        wl_client_get_credentials(wl_resource_get_client(window->handle->resource), &pid, NULL, NULL);
+        if (pid == caller->pid) {
+            return true;
+        }
+    }
+    return caller_rules_decide(server->caller_rules, caller, CALL_BLOCK_SHORTCUTS) == VERDICT_ALLOW;
+}
+
 // org.mytop.Carabiner.Displays: only the settings program this compositor started may change displays.
 static bool facade_displays_authorized(void *data, int pid) {
     const struct server *server = data;
@@ -8351,7 +8374,9 @@ int main(int argc, char *argv[]) {
         const struct kglobalaccel_host_callbacks accel_callbacks = {
             .data = &server,
             .locked = global_shortcuts_locked,
+            .may_block = accel_may_block,
         };
+        server.caller_rules = caller_rules_create();
         server.kglobalaccel = kglobalaccel_host_create(wl_display_get_event_loop(server.display), &accel_callbacks);
         kglobalaccel_host_set_trace(server.kglobalaccel, key_trace_enabled());
         struct wlr_data_control_manager_v1 *data_control = wlr_data_control_manager_v1_create(server.display);
@@ -8721,6 +8746,7 @@ cleanup:
     form_factor_destroy(server.form_factor);
     server.form_factor = NULL;
     kglobalaccel_host_destroy(server.kglobalaccel);
+    caller_rules_free(server.caller_rules);
     server.kglobalaccel = NULL;
     global_shortcuts_destroy(server.global_shortcuts);
     server.global_shortcuts = NULL;

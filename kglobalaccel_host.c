@@ -71,6 +71,7 @@ int kglobalaccel_qt_combined(uint32_t keysym, uint32_t modifiers) {
 #include <wlr/util/log.h>
 
 #include "bus_call_log.h"
+#include "caller_identity.h"
 
 #define KGA_SERVICE "org.kde.kglobalaccel"
 #define KGA_PATH "/kglobalaccel"
@@ -779,6 +780,20 @@ static int method_block(sd_bus_message *m, void *userdata, sd_bus_error *error) 
     struct kglobalaccel_host *host = userdata;
     int blocked;
     if (sd_bus_message_read(m, "b", &blocked) < 0) return bad_arguments(m);
+    if (blocked && host->callbacks.may_block) {
+        // Silencing every hotkey, the lock key included, is not something any program may do.
+        struct caller_identity caller;
+        char who[320];
+        if (!caller_identity_from_message(m, &caller)) {
+            wlr_log(WLR_ERROR, "blockGlobalShortcuts refused: the bus could not say who asked");
+            return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_ACCESS_DENIED, "Not allowed to block global shortcuts");
+        }
+        caller_identity_describe(&caller, who, sizeof(who));
+        if (!host->callbacks.may_block(host->callbacks.data, &caller)) {
+            wlr_log(WLR_ERROR, "blockGlobalShortcuts refused for %s", who);
+            return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_ACCESS_DENIED, "Not allowed to block global shortcuts");
+        }
+    }
     host->blocked = blocked;
     return reply_ok(m);
 }

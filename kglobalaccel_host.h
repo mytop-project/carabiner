@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <wayland-server-core.h>
 
+struct caller_identity;
+
 // Serves org.kde.kglobalaccel on the session bus from inside the compositor
 // (audit item G2, D-Bus half). KDE applications and the shell register
 // global shortcuts over this interface; the compositor sees every key, so a
@@ -24,6 +26,9 @@ struct kglobalaccel_host_callbacks {
     void *data;
     // True while shortcuts must not fire, for example under a session lock.
     bool (*locked)(void *data);
+    // Whether the caller may switch every global shortcut off (blockGlobalShortcuts(true)). Optional: without it
+    // any caller may, as on KDE. Switching them back on is always allowed.
+    bool (*may_block)(void *data, const struct caller_identity *caller);
 };
 
 struct kglobalaccel_host;

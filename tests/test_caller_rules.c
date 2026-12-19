@@ -40,6 +40,9 @@ int main(void) {
     CHECK(caller_rules_decide(rules, &a, CALL_INHIBIT_LONG) == VERDICT_ASK);
     CHECK(caller_rules_decide(rules, &b, CALL_SHORTCUT_FOREIGN) == VERDICT_ASK);
 
+    // Blocking every global shortcut may be remembered, like registering one.
+    CHECK(caller_call_allows_always(CALL_BLOCK_SHORTCUTS));
+
     // Display, lock and container calls are allow-once only: "always" is not kept.
     CHECK(!caller_call_allows_always(CALL_DISPLAY));
     CHECK(!caller_call_allows_always(CALL_ENVIRONMENT));

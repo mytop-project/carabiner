@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <wayland-server-core.h>
 
+#include "caller_identity.h"
 #include "kglobalaccel_host.h"
 
 static int failures;
@@ -42,6 +43,15 @@ static int failures;
 static struct wl_event_loop *loop;
 static sd_bus *client;
 static bool locked;
+
+static bool may_block_answer;
+static pid_t may_block_pid;
+
+static bool may_block(void *data, const struct caller_identity *caller) {
+    (void)data;
+    may_block_pid = caller->pid;
+    return may_block_answer;
+}
 
 static bool is_locked(void *data) {
     (void)data;
@@ -189,7 +199,7 @@ int main(void) {
 
     loop = wl_event_loop_create();
     REQUIRE(loop);
-    const struct kglobalaccel_host_callbacks callbacks = {.locked = is_locked};
+    const struct kglobalaccel_host_callbacks callbacks = {.locked = is_locked, .may_block = may_block};
     struct kglobalaccel_host *host = kglobalaccel_host_create_on_bus(loop, server_bus, &callbacks);
     REQUIRE(host);
     CHECK(!kglobalaccel_host_active(host));
@@ -299,6 +309,33 @@ int main(void) {
         sd_bus_message_unref(reply);
     }
     CHECK(!kglobalaccel_host_key(host, 1600, 37, 'k', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+
+    // Switching every shortcut off needs the compositor's say-so, and the callback is told who asked.
+    {
+        may_block_answer = false;
+        sd_bus_message *m = new_call("blockGlobalShortcuts");
+        REQUIRE(sd_bus_message_append(m, "b", 1) >= 0);
+        bool errored = false;
+        sd_bus_message *reply = finish_call(m, &errored);
+        CHECK(errored);
+        CHECK(!reply);
+        sd_bus_message_unref(reply);
+        CHECK(may_block_pid == getpid());
+        may_block_answer = true;
+        m = new_call("blockGlobalShortcuts");
+        REQUIRE(sd_bus_message_append(m, "b", 1) >= 0);
+        reply = finish_call(m, &errored);
+        CHECK(reply);
+        sd_bus_message_unref(reply);
+        // Switching them back on is always allowed.
+        may_block_answer = false;
+        m = new_call("blockGlobalShortcuts");
+        REQUIRE(sd_bus_message_append(m, "b", 0) >= 0);
+        errored = false;
+        reply = finish_call(m, &errored);
+        CHECK(reply && !errored);
+        sd_bus_message_unref(reply);
+    }
 
     sd_bus_slot_unref(pressed_slot);
     sd_bus_slot_unref(released_slot);

@@ -73,10 +73,10 @@ void caller_identity_describe(const struct caller_identity *caller, char *buf, s
 bool caller_identity_from_message(sd_bus_message *m, struct caller_identity *out) {
     memset(out, 0, sizeof(*out));
     sd_bus_creds *creds = NULL;
-    if (sd_bus_query_sender_creds(m, SD_BUS_CREDS_PID | SD_BUS_CREDS_EUID, &creds) < 0) return false;
+    if (sd_bus_query_sender_creds(m, SD_BUS_CREDS_PID | SD_BUS_CREDS_UID, &creds) < 0) return false;
     pid_t pid = 0;
     uid_t uid = 0;
-    const bool known = sd_bus_creds_get_pid(creds, &pid) >= 0 && sd_bus_creds_get_euid(creds, &uid) >= 0;
+    const bool known = sd_bus_creds_get_pid(creds, &pid) >= 0 && sd_bus_creds_get_uid(creds, &uid) >= 0;
     sd_bus_creds_unref(creds);
     return known && caller_identity_from_pid(pid, (uint32_t)uid, out);
 }

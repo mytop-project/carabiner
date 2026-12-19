@@ -20,6 +20,7 @@ enum caller_call {
     CALL_INHIBIT_LONG,     // idle or sleep inhibition beyond the time limit
     CALL_ENVIRONMENT,      // asking a container or environment to start or share a resource
     CALL_DISPLAY,          // a display change
+    CALL_BLOCK_SHORTCUTS,  // switching global shortcuts off for everyone
     CALL_COUNT
 };
 

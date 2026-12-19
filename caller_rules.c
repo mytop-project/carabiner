@@ -26,7 +26,7 @@ void caller_rules_free(struct caller_rules *rules) {
 }
 
 bool caller_call_allows_always(enum caller_call call) {
-    return call == CALL_SHORTCUT_FOREIGN || call == CALL_INHIBIT_LONG;
+    return call == CALL_SHORTCUT_FOREIGN || call == CALL_INHIBIT_LONG || call == CALL_BLOCK_SHORTCUTS;
 }
 
 static struct entry *find(struct caller_rules *rules, const char *exe) {

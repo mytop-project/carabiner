@@ -356,7 +356,7 @@ test('virtual-keyboard', virtual_keyboard_test, timeout: 60)
 if systemd.found()
   kglobalaccel_host_test = executable(
     'test-kglobalaccel-host',
-    ['tests/test_kglobalaccel_host.c', 'kglobalaccel_host.c'],
+    ['tests/test_kglobalaccel_host.c', 'kglobalaccel_host.c', 'caller_identity.c'],
     dependencies: [wayland_server, wlroots, systemd],
     c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
     include_directories: include_directories('.'),
