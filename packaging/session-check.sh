@@ -55,6 +55,7 @@ if ! {
 fi
 record install pass "$(rpm -q onii-lavender-desktop onii-carabiner lavender-session | tr '\n' ' ')"
 
+getcap /usr/bin/sway /usr/bin/mytop-compositor >"$out/file-capabilities.txt" 2>&1 || true
 useradd -m lavender-ci
 uid=$(id -u lavender-ci)
 install -d -m 700 -o lavender-ci -g lavender-ci "/run/user/$uid"

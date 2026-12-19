@@ -37,7 +37,11 @@ jobs:
     name: Fedora 45, nested in headless sway
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    container: registry.fedoraproject.org/fedora:45
+    container:
+      image: registry.fedoraproject.org/fedora:45
+      # sway (and a compositor) carry the file capability cap_sys_nice; without it in the container's bounding set
+      # an ordinary user cannot start them at all ("Operation not permitted").
+      options: --cap-add=SYS_NICE
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
