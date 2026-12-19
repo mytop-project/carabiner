@@ -245,7 +245,7 @@ plasma_shell_code = custom_target(
 
 executable(
   'mytop-compositor',
-  ['main.c', 'caller_identity.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+  ['main.c', 'caller_identity.c', 'caller_rules.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
@@ -371,6 +371,14 @@ caller_identity_test = executable(
   include_directories: include_directories('.'),
 )
 test('caller-identity', caller_identity_test, timeout: 30)
+
+caller_rules_test = executable(
+  'test-caller-rules',
+  ['tests/test_caller_rules.c', 'caller_rules.c', 'caller_identity.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('caller-rules', caller_rules_test, timeout: 30)
 
 if systemd.found()
   kwin_facade_test = executable(
