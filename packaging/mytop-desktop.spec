@@ -318,6 +318,7 @@ fi
 %{_datadir}/mytop-session/mytop-lavender-bus-run
 %dir %{_prefix}/lib/systemd/user/drkonqi-coredump-launcher@.service.d
 %{_prefix}/lib/systemd/user/drkonqi-coredump-launcher@.service.d/10-lavender-session.conf
+%{_prefix}/lib/systemd/user/lavender-session.target
 %{_datadir}/mytop-session/lavender-wallpaper.svg
 %{_datadir}/wayland-sessions/mytop-native-lavender.desktop
 %{_datadir}/icons/hicolor/scalable/apps/mytop-preview.svg
