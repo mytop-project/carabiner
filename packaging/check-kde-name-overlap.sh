@@ -18,12 +18,15 @@
 #   plasma      Plasma plugin ids (plugins/plasma/**.so, by file name) and package ids
 #               (share/plasma/<type>/<id> directories, under any prefix)
 #   symbol      defined, non-weak dynamic symbols of every ELF file that has a SONAME
-#               (a library another binary can link); plugins are loaded privately and skipped
+#               (a library another binary can link); plugins are loaded privately and skipped.
+#               Symbols that are not the code's own are left out: template instantiations and
+#               typeinfo of std:: and Qt types (identical in every library that uses them) and
+#               the Qt plugin entry points.
 # Used by lavender-workspace, the Rainbow plasma-desktop fork and carabiner's composite build.
 set -euo pipefail
 
 [ "$#" = 2 ] || { echo 'usage: check-kde-name-overlap.sh LAVENDER_RPM_DIR STOCK_RPM_DIR' >&2; exit 2; }
-for tool in rpm2cpio cpio readelf nm find sort comm; do
+for tool in rpm2cpio cpio readelf nm c++filt find sort comm; do
     command -v "$tool" >/dev/null || { echo "check-kde-name-overlap: $tool is missing" >&2; exit 2; }
 done
 
@@ -63,8 +66,22 @@ names() { # names TREE KIND  -> one name per line, sorted, unique
                 readelf -d "$f" 2>/dev/null | grep -q '(SONAME)' || continue
                 # Defined (not U), global, non-weak: T D B R and the like, upper case; W V u are weak/unique.
                 nm -D --defined-only "$f" 2>/dev/null | awk '$2 ~ /^[TDBRGS]$/ {print $3}' || :
-            done < <(find "$tree" -type f -name '*.so*' -print0) ;;
+            done < <(find "$tree" -type f -name '*.so*' -print0) | own_symbols ;;
     esac | sort -u
+}
+
+# Keep a mangled symbol only when it is the code's own: drop Qt plugin entry points and anything
+# whose demangled name (after "typeinfo for", "guard variable for" and the like) is std:: or Qt's.
+own_symbols() {
+    sort -u | while IFS= read -r sym; do
+        case $sym in qt_plugin_instance|qt_plugin_query_metadata*) continue ;; esac
+        printf '%s\t%s\n' "$sym" "$(printf '%s\n' "$sym" | c++filt)"
+    done | awk -F '\t' '{
+        d = $2
+        sub(/^(typeinfo name for|typeinfo for|guard variable for|vtable for|VTT for|construction vtable for) /, "", d)
+        if (d ~ /^(std::|__gnu_cxx::|QtPrivate::|QMetaType|QMetaSequence|QMetaAssociation|QtMetaContainerPrivate::|QList<|QHash<|QMap<|QSet<|QArrayData|QTypedArrayData|QSharedPointer<|QtSharedPointer::)/) next
+        print $1
+    }'
 }
 
 unpack "$1" "$work/lavender"
