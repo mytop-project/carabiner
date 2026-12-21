@@ -10,7 +10,6 @@ apk add --no-cache alpine-sdk >/dev/null
 if [ -n "${ONII_APK_KEY_DIR:-}" ] && [ -f "$ONII_APK_KEY_DIR/onii-rainbow.rsa" ]; then
     mkdir -p /root/.abuild
     cp "$ONII_APK_KEY_DIR/onii-rainbow.rsa" "$ONII_APK_KEY_DIR/onii-rainbow.rsa.pub" /root/.abuild/
-    echo "PACKAGER_PRIVKEY=/root/.abuild/onii-rainbow.rsa" > /root/.abuild/abuild.conf
 else
     abuild-keygen -a -n >/dev/null
     # Alpine edge's abuild keeps its keys outside /root/.abuild, so look for the one just made.
@@ -19,8 +18,13 @@ else
     mkdir -p /root/.abuild
     cp "$key" /root/.abuild/onii-rainbow.rsa
     cp "$key.pub" /root/.abuild/onii-rainbow.rsa.pub
-    echo "PACKAGER_PRIVKEY=/root/.abuild/onii-rainbow.rsa" > /root/.abuild/abuild.conf
 fi
+# Older abuild reads /root/.abuild/abuild.conf, newer reads /root/.config/abuild/abuild.conf (where abuild-keygen points it at
+# its own key), so both name the Onii Rainbow key.
+for d in /root/.abuild /root/.config/abuild; do
+    mkdir -p "$d"
+    echo "PACKAGER_PRIVKEY=/root/.abuild/onii-rainbow.rsa" > "$d/abuild.conf"
+done
 export PACKAGER_PRIVKEY=/root/.abuild/onii-rainbow.rsa
 # abuild verifies what it just built, so the build container trusts its own key.
 cp /root/.abuild/onii-rainbow.rsa.pub /etc/apk/keys/onii-rainbow.rsa.pub
