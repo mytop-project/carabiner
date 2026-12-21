@@ -438,6 +438,59 @@ jobs:
             >> repository/source-revisions.txt
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
+      - name: Include the verified Fedora 45 Lavender desktop RPM
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Lavender's copies of plasma-desktop's applets and shell package, importing the Rainbow
+          # modules (tracker #1013), from mytop-project/lavender-desktop.
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          api=https://api.github.com/repos/mytop-project/lavender-desktop/actions
+          get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          get "runs/$LAVENDER_APPLETS_RUN" | jq -e --arg sha "$LAVENDER_APPLETS_SOURCE" '
+            .head_sha == $sha and .head_branch == "develop" and .conclusion == "success" and
+            .path == ".github/workflows/fedora-lavender-desktop.yml"'
+          get "artifacts/$LAVENDER_APPLETS_ARTIFACT" | jq -e --arg plasma "$LAVENDER_DESKTOP_PLASMA" \
+            --argjson run "$LAVENDER_APPLETS_RUN" --arg digest "sha256:$LAVENDER_APPLETS_ARCHIVE_SHA256" '
+            (.expired | not) and .name == "lavender-fedora-45-x86_64-desktop-\($plasma)" and
+            .digest == $digest and .workflow_run.id == $run'
+          get "artifacts/$LAVENDER_APPLETS_ARTIFACT/zip" > "$tmp/desktop.zip"
+          printf '%s  %s\n' "$LAVENDER_APPLETS_ARCHIVE_SHA256" "$tmp/desktop.zip" | sha256sum -c
+          unzip -p "$tmp/desktop.zip" source-revisions.txt | grep -Fx "lavender-desktop-packaging $LAVENDER_APPLETS_SOURCE"
+          unzip -jq "$tmp/desktop.zip" 'lavender-desktop-[0-9]*.rpm' -d "$tmp"
+          test "$(ls "$tmp"/lavender-desktop-[0-9]*.rpm | wc -l)" = 1
+          test "$(rpm -qp --qf '%{NAME} %{VERSION}' "$tmp"/lavender-desktop-[0-9]*.rpm)" \
+            = "lavender-desktop $LAVENDER_DESKTOP_PLASMA"
+          cp "$tmp"/lavender-desktop-[0-9]*.rpm repository/
+          printf 'lavender-desktop %s\nlavender-desktop-run %s\nlavender-desktop-artifact %s\n' \
+            "$LAVENDER_APPLETS_SOURCE" "$LAVENDER_APPLETS_RUN" "$LAVENDER_APPLETS_ARTIFACT" \
+            >> repository/source-revisions.txt
+          (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
+          createrepo_c --update repository
+      - name: Check that Lavender's packages share no name with KDE's
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        run: |
+          # Tracker #1013. Fails for the Lavender packages built or pinned here; the other Lavender
+          # forks (Settings, Power) are reported, since their names belong to their own repositories.
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir "$tmp/stock" "$tmp/own" "$tmp/other"
+          dnf5 -y --enablerepo=updates download --destdir "$tmp/stock" --arch x86_64 --arch noarch \
+            plasma-desktop plasma-workspace plasma-workspace-libs libkworkspace6 powerdevil systemsettings >/dev/null
+          cp repository/lavender-*.rpm "$tmp/own/"
+          bash compositor/packaging/check-kde-name-overlap.sh "$tmp/own" "$tmp/stock"
+          if ls repository/onii-lavender-*.rpm >/dev/null 2>&1; then
+            cp repository/onii-lavender-*.rpm "$tmp/other/"
+            bash compositor/packaging/check-kde-name-overlap.sh "$tmp/other" "$tmp/stock" ||
+              echo '::warning::Lavender Settings or Power share a name with KDE; report it on their repository (tracker #1013).'
+          fi
       - name: Include the verified Pythia RPM
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
         shell: bash

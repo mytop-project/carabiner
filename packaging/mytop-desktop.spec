@@ -79,6 +79,8 @@ Requires:       rainbow-session-common = %{version}-%{release}
 # applications are consumed as installed, and nothing here replaces them.
 %if 0%{?with_lavender_desktop}
 Requires:       lavender-workspace = %{lavender_desktop_plasma}
+# Lavender's own shell package and applets (com.oniimediaworks.lavender.*), tracker #1013.
+Requires:       lavender-desktop = %{lavender_desktop_plasma}
 Requires:       plasma-desktop = %{lavender_desktop_plasma}
 Requires:       plasma-workspace = %{lavender_desktop_plasma}
 Requires:       (qt6-qtbase >= %{lavender_desktop_qt} with qt6-qtbase < %{lavender_desktop_qt_next})
@@ -103,9 +105,10 @@ Requires:       xorg-x11-server-Xwayland
 Lavender is a desktop environment preview based on KDE Plasma and part of
 Onii Rainbow by Onii Mediaworks. This package includes the Lavender login
 entry, branding, launchers, and portal settings for the Carabiner
-compositor. It starts only Lavender's own files from
-%{lavender_prefix}, on a private D-Bus session with private configuration
-roots, and leaves a stock Plasma session of the same user untouched.
+compositor. It starts only Lavender's own files from %{lavender_prefix},
+which have their own names (tracker #1013), with private configuration roots
+and shared identity and user data, and leaves KDE Plasma on the same install
+untouched.
 KDE Plasma retains its upstream credits and licensing.
 
 %if 0%{?with_lavender_desktop}
@@ -278,6 +281,7 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-bus-run"
 /bin/sh -n "%{buildroot}%{_bindir}/mytop-session"
 /bin/sh tests/session/bus-run.sh "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-bus-run"
+/bin/sh tests/session/shared-stores.sh "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-env"
 /bin/sh tests/session/user-scope.sh
 preview_help=$("%{buildroot}%{_bindir}/mytop-compositor" --help)
 if ! grep -Fq -- '[--xwayland auto]' <<< "$preview_help"; then
