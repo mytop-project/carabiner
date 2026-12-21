@@ -51,6 +51,8 @@ if [ -n "${ONII_APK_EXTRA:-}" ] && ls "$ONII_APK_EXTRA/$arch"/*.apk >/dev/null 2
     mkdir -p /tmp/extra-keys; cp "$extra"/*.rsa.pub /tmp/extra-keys/
     apk add --no-cache python3 openssl >/dev/null
     for f in "$extra"/*.apk; do
+        # Debug-symbol packages are not published: one is 139 MB and the Pages site is shared with the Fedora repository.
+        case "${f##*/}" in *-dbg-*) continue ;; esac
         apk verify --keys-dir /tmp/extra-keys "$f" >/dev/null || { echo "$f does not verify against the CI key" >&2; exit 1; }
         python3 -I "$here/resign-apk.py" "$f" "$out/$arch/${f##*/}" /root/.abuild/onii-rainbow.rsa onii-rainbow.rsa.pub
         apk verify --keys-dir /etc/apk/keys "$out/$arch/${f##*/}" >/dev/null || { echo "${f##*/} does not verify after re-signing" >&2; exit 1; }
