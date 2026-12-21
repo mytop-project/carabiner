@@ -58,6 +58,13 @@ if [ -n "${ONII_APK_EXTRA:-}" ] && ls "$ONII_APK_EXTRA/$arch"/*.apk >/dev/null 2
         test "$(tar -tzf "$out/$arch/${f##*/}" 2>/dev/null | grep -c '^\.SIGN')" = 1 || { echo "${f##*/} must carry exactly one signature" >&2; exit 1; }
     done
 fi
+echo "--- signature diagnostics"
+apk --version
+grep -nE 'sha1|sha256|SIGN|dgst' /usr/bin/abuild-sign | head -20 || true
+for f in "$out/$arch"/*.apk; do
+    echo "${f##*/}: $(tar -tzf "$f" 2>/dev/null | grep '^\.SIGN' | tr '\n' ' ')"
+    apk verify --keys-dir /etc/apk/keys "$f" 2>&1 | head -3 || true
+done | head -40
 (cd "$out/$arch" && apk index -o APKINDEX.tar.gz ./*.apk && abuild-sign -k /root/.abuild/onii-rainbow.rsa APKINDEX.tar.gz)
 # The public key is published beside the repository.
 cp /root/.abuild/onii-rainbow.rsa.pub "$out/onii-rainbow.rsa.pub"
