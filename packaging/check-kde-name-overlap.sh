@@ -79,7 +79,8 @@ own_symbols() {
     done | awk -F '\t' '{
         d = $2
         sub(/^(typeinfo name for|typeinfo for|guard variable for|vtable for|VTT for|construction vtable for) /, "", d)
-        if (d ~ /^(std::|__gnu_cxx::|QtPrivate::|QMetaType|QMetaSequence|QMetaAssociation|QtMetaContainerPrivate::|QList<|QHash<|QMap<|QSet<|QArrayData|QTypedArrayData|QSharedPointer<|QtSharedPointer::)/) next
+        # std:: and the Qt classes and namespaces (Q and a capital letter, or Qt...::).
+        if (d ~ /^(std::|__gnu_cxx::|Q[A-Z]|Qt[A-Za-z]*::)/) next
         print $1
     }'
 }
