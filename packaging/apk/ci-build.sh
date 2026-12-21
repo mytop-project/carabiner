@@ -26,6 +26,8 @@ for d in /root/.abuild /root/.config/abuild; do
     echo "PACKAGER_PRIVKEY=/root/.abuild/onii-rainbow.rsa" > "$d/abuild.conf"
 done
 export PACKAGER_PRIVKEY=/root/.abuild/onii-rainbow.rsa
+# Fix where abuild writes packages: newer abuild moved its default.
+export REPODEST=/root/packages
 # abuild verifies what it just built, so the build container trusts its own key.
 cp /root/.abuild/onii-rainbow.rsa.pub /etc/apk/keys/onii-rainbow.rsa.pub
 work=/root/build
@@ -37,7 +39,7 @@ cp /root/.abuild/onii-rainbow.rsa.pub "$work/onii/onii-rainbow-keys/"
 for pkg in onii-rainbow-keys onii-rainbow-repos; do
     (cd "$work/onii/$pkg" && abuild -F checksum && abuild -F -d)
 done
-echo "--- abuild output"; find /root/packages -type f | sort
+echo "--- abuild output"; find /root/packages -type f 2>/dev/null | sort || true; find /root -name '*.apk' | sort
 arch=$(apk --print-arch)
 mkdir -p "$out/$arch"
 cp /root/packages/onii/"$arch"/*.apk "$out/$arch/"
