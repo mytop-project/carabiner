@@ -47,9 +47,10 @@ names() { # names TREE KIND  -> one name per line, sorted, unique
     case $2 in
         soname)
             find "$tree" -type f \( -name '*.so*' -o -perm -u+x \) -print0 |
-                xargs -0 -r readelf -d 2>/dev/null | sed -n 's/.*(SONAME).*\[\(.*\)\].*/\1/p' ;;
+                xargs -0 -r sh -c 'for f; do readelf -d "$f" 2>/dev/null; done; exit 0' sh |
+                sed -n 's/.*(SONAME).*\[\(.*\)\].*/\1/p' ;;
         qml)
-            find "$tree" -type f -name qmldir -print0 | xargs -0 -r sed -n 's/^module[[:space:]]\+\([^[:space:]]\+\).*/\1/p' ;;
+            find "$tree" -type f -name qmldir -print0 | xargs -0 -r sed -n 's/^module[[:space:]]\+\([^[:space:]]\+\).*/\1/p' || : ;;
         cmake)
             find "$tree" -type f \( -name '*Config.cmake' -o -name '*-config.cmake' \) -path '*/cmake/*' |
                 sed 's|.*/cmake/\([^/]*\)/.*|\1|' ;;
@@ -61,7 +62,7 @@ names() { # names TREE KIND  -> one name per line, sorted, unique
             while IFS= read -r -d '' f; do
                 readelf -d "$f" 2>/dev/null | grep -q '(SONAME)' || continue
                 # Defined (not U), global, non-weak: T D B R and the like, upper case; W V u are weak/unique.
-                nm -D --defined-only "$f" 2>/dev/null | awk '$2 ~ /^[TDBRGS]$/ {print $3}'
+                nm -D --defined-only "$f" 2>/dev/null | awk '$2 ~ /^[TDBRGS]$/ {print $3}' || :
             done < <(find "$tree" -type f -name '*.so*' -print0) ;;
     esac | sort -u
 }
