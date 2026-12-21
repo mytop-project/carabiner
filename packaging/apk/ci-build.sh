@@ -33,6 +33,19 @@ echo "--- abuild output"; find /root/packages -type f | sort
 arch=$(apk --print-arch)
 mkdir -p "$out/$arch"
 cp /root/packages/onii/"$arch"/*.apk "$out/$arch/"
+# Packages built and tested elsewhere (ATL): the CI build signed them with a throwaway key whose public half is shipped beside
+# them. Check each one against that key, then re-sign it with the Onii Rainbow key; the contents do not change.
+if [ -n "${ONII_APK_EXTRA:-}" ] && ls "$ONII_APK_EXTRA/$arch"/*.apk >/dev/null 2>&1; then
+    extra="$ONII_APK_EXTRA/$arch"
+    ls "$extra"/*.rsa.pub >/dev/null || { echo "no throwaway public key beside the packages" >&2; exit 1; }
+    mkdir -p /tmp/extra-keys; cp "$extra"/*.rsa.pub /tmp/extra-keys/
+    for f in "$extra"/*.apk; do
+        apk verify --keys-dir /tmp/extra-keys "$f" >/dev/null || { echo "$f does not verify against the CI key" >&2; exit 1; }
+        cp "$f" "$out/$arch/"
+        abuild-sign -k /root/.abuild/onii-rainbow.rsa "$out/$arch/${f##*/}"
+        echo "signatures on ${f##*/}: $(tar -tzf "$out/$arch/${f##*/}" 2>/dev/null | grep '^\.SIGN' | tr '\n' ' ')"
+    done
+fi
 (cd "$out/$arch" && apk index -o APKINDEX.tar.gz ./*.apk && abuild-sign -k /root/.abuild/onii-rainbow.rsa APKINDEX.tar.gz)
 # The public key is published beside the repository.
 cp /root/.abuild/onii-rainbow.rsa.pub "$out/onii-rainbow.rsa.pub"

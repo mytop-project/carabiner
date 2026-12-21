@@ -28,4 +28,13 @@ apk info -e onii-rainbow-keys onii-rainbow-repos >/dev/null || fail "packages ar
 echo "$repo" > /etc/apk/repositories.d/onii-rainbow.list
 apk update 2>&1 | tee /tmp/update.log
 grep -q "$repo" /tmp/update.log || fail "apk update did not read repositories.d"
+# 4. Packages built elsewhere and re-signed here (ATL), when the repository carries them: they install from the repository
+# with only the Onii Rainbow key trusted, pull their dependencies from the same repository, and take over the stock package name.
+if ls "$out/$arch"/onii-atl-*.apk >/dev/null 2>&1; then
+    echo "$repo" > /etc/apk/repositories.d/onii-rainbow.list
+    apk add -v --no-cache onii-atl 2>&1 | tail -25
+    apk info -e onii-atl art_standalone bionic_translation >/dev/null || fail "ATL and its libraries were not installed"
+    apk info --provides onii-atl | grep -q android-translation-layer || fail "onii-atl does not provide android-translation-layer"
+    echo "ATL installed from the Onii Rainbow repository on $arch"
+fi
 echo "apk install test passed on $arch"

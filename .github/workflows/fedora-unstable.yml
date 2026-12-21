@@ -736,22 +736,57 @@ jobs:
           if-no-files-found: error
   apk:
     name: apk (${{ matrix.arch }}, Alpine ${{ matrix.release }})
-    if: github.ref == 'refs/heads/unstable'
+    # develop (a manual run) builds and tests everything with a throwaway key and publishes nothing.
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop'
     strategy:
       fail-fast: false
       matrix:
         include:
           - {arch: x86_64, runner: ubuntu-24.04, release: "3.23"}
           - {arch: aarch64, runner: ubuntu-24.04-arm, release: "3.23"}
+          # edge carries ATL: postmarketOS edge (OnePlus 6T, tracker #1007) resolves libraries from Alpine edge.
+          - {arch: x86_64, runner: ubuntu-24.04, release: edge, atl: true}
+          - {arch: aarch64, runner: ubuntu-24.04-arm, release: edge, atl: true}
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     # The signing key is the secret APK_SIGNING_KEY of this environment, which only the unstable branch may use.
-    environment: unstable
+    environment: ${{ github.ref == 'refs/heads/unstable' && 'unstable' || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Fetch the verified ATL apks
+        if: matrix.atl
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . packaging/lavender-lockstep.env
+          arch=${{ matrix.arch }}
+          up=${arch^^}
+          art=LAVENDER_ATL_APK_ARTIFACT_$up; sum=LAVENDER_ATL_APK_ARCHIVE_SHA256_$up
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          api=https://api.github.com/repos/bi0shacker001/android_translation_layer/actions
+          get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          get "runs/$LAVENDER_ATL_APK_RUN" | jq -e --arg sha "$LAVENDER_ATL_APK_SOURCE" '
+            .head_sha == $sha and .head_branch == "develop" and
+            .event == "workflow_dispatch" and .conclusion == "success" and
+            .path == ".github/workflows/atl-alpine-edge.yml" and
+            .head_repository.full_name == "bi0shacker001/android_translation_layer"'
+          get "artifacts/${!art}" | jq -e \
+            --arg sha "$LAVENDER_ATL_APK_SOURCE" --argjson run "$LAVENDER_ATL_APK_RUN" \
+            --arg name "atl-alpine-edge-$arch-apk" --arg digest "sha256:${!sum}" '
+            (.expired | not) and .name == $name and
+            .digest == $digest and .workflow_run.id == $run and .workflow_run.head_sha == $sha'
+          get "artifacts/${!art}/zip" > "$tmp/atl.zip"
+          printf '%s  %s\n' "${!sum}" "$tmp/atl.zip" | sha256sum -c
+          mkdir -p atl-in
+          unzip -q "$tmp/atl.zip" -d atl-in
+          test "$(cat atl-in/source-revision.txt)" = "$LAVENDER_ATL_APK_SOURCE"
+          ls -l atl-in/$arch
       - name: Build and sign the apk repository with the Onii Rainbow key
         env:
           APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
@@ -760,14 +795,22 @@ jobs:
           umask 077
           keydir=$(mktemp -d)
           trap 'rm -rf "$keydir"' EXIT
-          printf '%s\n' "$APK_SIGNING_KEY" > "$keydir/onii-rainbow.rsa"
-          # The published public key must be the one that belongs to the secret.
-          openssl rsa -in "$keydir/onii-rainbow.rsa" -pubout 2>/dev/null > "$keydir/derived.pub"
-          cmp "$keydir/derived.pub" packaging/apk/onii-rainbow.rsa.pub
-          cp packaging/apk/onii-rainbow.rsa.pub "$keydir/onii-rainbow.rsa.pub"
-          chmod 644 "$keydir/onii-rainbow.rsa.pub"
-          docker run --rm -v "$PWD:/w" -v "$keydir:/keys:ro" -w /w -e ONII_APK_RELEASE=${{ matrix.release }} \
-            -e OUT=/w/out -e ONII_APK_KEY_DIR=/keys alpine:${{ matrix.release }} sh /w/packaging/apk/ci-build.sh
+          keyargs=""
+          if [ -n "$APK_SIGNING_KEY" ]; then
+            printf '%s\n' "$APK_SIGNING_KEY" > "$keydir/onii-rainbow.rsa"
+            # The published public key must be the one that belongs to the secret.
+            openssl rsa -in "$keydir/onii-rainbow.rsa" -pubout 2>/dev/null > "$keydir/derived.pub"
+            cmp "$keydir/derived.pub" packaging/apk/onii-rainbow.rsa.pub
+            cp packaging/apk/onii-rainbow.rsa.pub "$keydir/onii-rainbow.rsa.pub"
+            chmod 644 "$keydir/onii-rainbow.rsa.pub"
+            keyargs="-v $keydir:/keys:ro -e ONII_APK_KEY_DIR=/keys"
+          else
+            echo "No signing key on this branch: throwaway key, nothing is published."
+          fi
+          extra=""
+          if [ -d atl-in ]; then extra="-e ONII_APK_EXTRA=/w/atl-in"; fi
+          docker run --rm -v "$PWD:/w" $keyargs -w /w -e ONII_APK_RELEASE=${{ matrix.release }} $extra \
+            -e OUT=/w/out alpine:${{ matrix.release }} sh /w/packaging/apk/ci-build.sh
       - name: Install from it in a clean Alpine container
         run: |
           set -eu
