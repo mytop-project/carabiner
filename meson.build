@@ -245,7 +245,7 @@ plasma_shell_code = custom_target(
 
 executable(
   'mytop-compositor',
-  ['main.c', 'caller_identity.c', 'caller_rules.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
@@ -379,6 +379,14 @@ caller_rules_test = executable(
   include_directories: include_directories('.'),
 )
 test('caller-rules', caller_rules_test, timeout: 30)
+trusted_prompt_test = executable(
+  'test-trusted-prompt',
+  ['tests/test_trusted_prompt.c', 'trusted_prompt.c', 'caller_rules.c', 'caller_identity.c'],
+  dependencies: [wayland_server, wlroots, libdrm, pangocairo],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('trusted-prompt', trusted_prompt_test, timeout: 30)
 
 if systemd.found()
   kwin_facade_test = executable(

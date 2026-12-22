@@ -1,0 +1,45 @@
+name: compositor tests
+# Builds the compositor and runs its meson tests on every change to its code, without the full package build.
+# The same tests still run in the RPM's %check in fedora-unstable.yml; this is the quick check while working.
+on:
+  push:
+    branches: [develop]
+    paths: ['*.c', '*.h', '*.xml', 'meson.build', 'meson_options.txt', 'protocols/**', 'tests/*.c', 'tests/*.h',
+      '.github/workflows/compositor-tests.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compositor-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  meson:
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 30
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf -y install git gcc make meson ninja-build curl \
+            'pkgconfig(libdrm)' 'pkgconfig(libsystemd)' 'pkgconfig(pixman-1)' 'pkgconfig(pangocairo)' 'pkgconfig(cairo)' \
+            'pkgconfig(wayland-client)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
+            'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xcb-icccm)' 'pkgconfig(xcb-ewmh)' \
+            'pkgconfig(xkbcommon)' 'pkgconfig(libinput)' dejavu-sans-fonts
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Fetch the layer-shell protocol of the wlroots release
+        run: |
+          mkdir -p wlroots/protocol
+          curl -fsSL --retry 3 \
+            https://gitlab.freedesktop.org/wlroots/wlroots/-/raw/0.19.3/protocol/wlr-layer-shell-unstable-v1.xml \
+            -o wlroots/protocol/wlr-layer-shell-unstable-v1.xml
+      - name: Build
+        run: |
+          meson setup build -Dwlroots_source_dir="$PWD/wlroots"
+          meson compile -C build
+      - name: Test
+        run: meson test -C build --print-errorlogs
