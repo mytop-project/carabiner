@@ -133,6 +133,9 @@ struct pending_call {
     struct pending_call *next;
 };
 
+static int guard(struct kglobalaccel_host *host, sd_bus_message *m, enum kglobalaccel_guarded what,
+    const char *detail);
+
 static void free_action(struct action *action) {
     if (!action) return;
     free(action->unique);
@@ -827,8 +830,6 @@ static void free_pending(struct pending_call *call) {
     sd_bus_message_unref(call->message);
     free(call);
 }
-
-static int apply_foreign(struct kglobalaccel_host *host, sd_bus_message *m, bool legacy);
 
 // Carries out a guarded call the person allowed, from the start of its arguments.
 static void run_guarded(struct kglobalaccel_host *host, sd_bus_message *m, enum kglobalaccel_guarded what) {
