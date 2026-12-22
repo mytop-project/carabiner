@@ -1,0 +1,123 @@
+#!/bin/bash
+# Invoked under runuser and dbus-run-session by the existing CI installer.
+set -eu
+ulimit -c 0
+out=$1
+cd "$out"
+stage=packages
+nested=()
+row() { printf '| %s | %s | %s |\n' "$@" | tee -a rows.txt; }
+finish() {
+    local status=$? tool
+    set +e
+    if (( status )); then row "$stage" fail "see user.log"; fi
+    ps -u "$UID" -o pid,ppid,stat,comm > processes.txt
+    for tool in diagnose power-check; do
+        timeout 90 env -i "${nested[@]}" "/usr/share/mytop-session/mytop-lavender-$tool" > "$tool.txt" 2>&1
+        row "$tool" info "exit $? (see $tool.txt)"
+    done
+    find "$HOME" -name lavender-session.log -type f -exec cp {} . \;
+    exit "$status"
+}
+trap finish EXIT
+(( UID != 0 ))
+for package in onii-carabiner rainbow-session-common lavender-session onii-lavender-desktop lavender-containers; do
+    [[ $(rpm -q --qf '%{RELEASE}' "$package") == "$(cat release)" ]]
+done
+wait_for() {
+    local end=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        (( SECONDS < end )) || return 1
+        sleep 1
+    done
+}
+stage=sway
+printf 'output HEADLESS-1 resolution 1920x1080\ndefault_border none\n' > sway.conf
+export WLR_RENDERER=pixman
+WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$PWD/sway.conf" > sway.log 2>&1 &
+parent=$!
+ready() {
+    outer=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-[0-9]*' -printf '%f\n')
+    [[ $outer =~ ^wayland-[0-9]+$ ]]
+}
+wait_for 30 ready
+export WAYLAND_DISPLAY=$outer
+wlrctl pointer move 1 1
+wtype -k Shift_L
+shot() {
+    kill -0 "$parent"
+    WAYLAND_DISPLAY=$outer grim -o HEADLESS-1 "$1.png"
+}
+drawn() {
+    local pixels rc=0
+    pixels=$(compare -metric AE "$1.png" "$2.png" null: 2>&1) || rc=$?
+    [[ $rc == 1 ]] && awk -v n="$pixels" 'BEGIN {exit !(n+0 > 20736)}' || return 1
+    echo "$2 changed $pixels pixels"
+}
+shot empty
+stage=session
+mytop-session --native-lavender > session.log 2>&1 &
+wait_for 300 pgrep -u "$UID" -x plasmashell
+shell=$(pgrep -nu "$UID" -x plasmashell)
+comp=$(pgrep -nu "$UID" '^mytop-composit')
+while IFS= read -r -d '' var; do
+    case $var in WAYLAND_SOCKET=*|WAYLAND_DISPLAY=*) continue ;; esac
+    nested+=("$var")
+done < "/proc/$shell/environ"
+# Clients use the shell's private bus and socket. Only grim uses the parent.
+display=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-[0-9]*' ! -name "$outer" -printf '%f\n')
+[[ $display =~ ^wayland-[0-9]+$ ]]
+nested+=("WAYLAND_DISPLAY=$display")
+client=(env -i "${nested[@]}")
+bus=("${client[@]}" busctl --user --timeout=5 --auto-start=no call)
+panel() {
+    kill -0 "$comp" "$shell" && grep -q "^mytop-composit" "/proc/$comp/comm" && grep -qx plasmashell "/proc/$shell/comm" &&
+        "${bus[@]}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell evaluateScript s 'print(panels().length)' | tee -a panel.log | grep -Eq '^s "[1-9][0-9]*'
+}
+sleep 30
+shot desktop
+drawn empty desktop
+wait_for 30 panel || row panel fail "no confirmed live panel (see panel.log)"
+kill -0 "$comp" "$shell"
+row session pass "compositor $comp and plasmashell $shell"
+stage=settings
+"${bus[@]}" org.mytop.Carabiner /org/mytop/Carabiner org.mytop.Carabiner OpenSettings s '' > settings-call.log 2>&1
+wait_for 90 pgrep -u "$UID" -f '^/usr/bin/lavender-settings'
+settings=$(pgrep -nu "$UID" -f '^/usr/bin/lavender-settings')
+sleep 10
+shot settings
+kill -0 "$settings"
+drawn desktop settings
+row settings pass "live with visible change"
+kill "$settings"
+sleep 5
+stage=manager
+shot before-manager
+setsid "${client[@]}" /usr/bin/mytop-containers > manager.log 2>&1 &
+manager=$!
+sleep 25
+shot manager
+pgrep -g "$manager"
+drawn before-manager manager
+row manager pass "live with visible change"
+kill -- "-$manager"
+sleep 5
+stage=crash
+shot before-foot
+"${client[@]}" foot /usr/bin/sleep 120 > foot.log 2>&1 &
+victim=$!
+sleep 5
+shot foot
+drawn before-foot foot
+[[ $(readlink "/proc/$victim/exe") == /usr/bin/foot ]]
+panel || row pre-crash-panel fail "panel query failed"
+kill -SEGV "$victim"
+rc=0
+wait "$victim" || rc=$?
+[[ $rc == 139 ]]
+sleep 15
+shot after-crash
+drawn foot after-crash
+panel
+row crash pass "foot exited 139, original compositor and shell alive with responsive panel after 15 seconds"

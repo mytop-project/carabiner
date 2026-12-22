@@ -1,0 +1,76 @@
+name: Nested Lavender evidence (report only)
+on:
+  push:
+    branches: ['candidate/lavender-nested-*', develop]
+    paths: ['.github/workflows/nested-lavender-evidence.yml', 'packaging/nested-lavender-evidence.sh']
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Fedora Unstable packages run on develop
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    continue-on-error: true
+    container:
+      image: registry.fedoraproject.org/fedora:45
+      options: --cap-add=SYS_NICE
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
+      - name: Resolve exact package build
+        id: source
+        shell: bash
+        env:
+          RUN_ID: ${{ inputs.run_id || '50946960965' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          [[ $RUN_ID =~ ^[0-9]+$ ]]
+          dnf -y --disablerepo=fedora-cisco-openh264 install jq foot
+          api() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"; }
+          api "actions/runs/$RUN_ID" > evidence/run.json
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .path == ".github/workflows/fedora-unstable.yml" and .conclusion == "success"
+            and .head_repository.full_name == $repo and .head_branch == "develop"
+            and (.event == "push" or .event == "workflow_dispatch")' evidence/run.json
+          api "actions/runs/$RUN_ID/artifacts?per_page=100" | jq -e '
+            [.artifacts[] | select(.name=="mytop-fedora-45-x86_64-unstable" and (.expired|not))]
+            | select(length==1) | .[0]' > evidence/artifact.json
+          sha=$(jq -r .head_sha evidence/run.json)
+          api "contents/packaging/lavender-lockstep.env?ref=$sha" | jq -er .content | base64 -d > /tmp/lavender-lockstep.env
+          jq -r '"\(.run_number).\(.run_attempt).unstable.fc45"' evidence/run.json > evidence/release
+          echo "run=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Harness $GITHUB_SHA, RPM run $RUN_ID, $sha, artifact $(jq .id evidence/artifact.json)" | tee evidence/source.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mytop-fedora-45-x86_64-unstable
+          path: repository
+          run-id: ${{ steps.source.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Reuse clean install and user isolation from session-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp packaging/session-check.sh /tmp/
+          cp packaging/nested-lavender-evidence.sh /tmp/session-check-user.sh
+          bash /tmp/session-check.sh repository evidence
+      - if: always()
+        shell: bash
+        run: |
+          echo "Report only. Status before upload was ${{ job.status }}. No native GPU or hardware qualification." >> "$GITHUB_STEP_SUMMARY"
+          rpm -qa | sort > evidence/installed.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: nested-lavender-evidence-${{ github.run_attempt }}
+          path: evidence
+          retention-days: 14
