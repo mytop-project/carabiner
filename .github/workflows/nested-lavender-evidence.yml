@@ -1,7 +1,7 @@
 name: Nested Lavender evidence (report only)
 on:
   push:
-    branches: ['candidate/lavender-nested-*']
+    branches: ['candidate/lavender-nested-*', develop]
     paths: ['.github/workflows/nested-lavender-evidence.yml', 'packaging/nested-lavender-evidence.sh']
   workflow_dispatch:
     inputs:
