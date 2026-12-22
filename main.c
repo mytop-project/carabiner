@@ -279,6 +279,7 @@ struct server {
     struct prompt_layout prompt_layout;
     struct wlr_box prompt_box;
     struct wl_event_source *prompt_timer;
+    char caller_rules_path[4096]; // where "Allow always" answers are kept between sessions; empty when unknown
     struct kwin_facade *kwin_facade;
     struct screensaver_host *screensaver;
     bool screensaver_inhibited;
@@ -1894,6 +1895,10 @@ static void prompt_choose(struct server *server, enum prompt_button button) {
             trusted_prompt_call_text(request->call));
     }
     trusted_prompt_answer(server->prompt, button, prompt_clock_ms());
+    if (button == PROMPT_ALLOW_ALWAYS && server->caller_rules_path[0]
+            && !caller_rules_save(server->caller_rules, server->caller_rules_path)) {
+        wlr_log(WLR_ERROR, "Trusted prompt: could not save the allow rules to %s", server->caller_rules_path);
+    }
     prompt_refresh(server);
 }
 
@@ -8244,6 +8249,34 @@ static bool facade_displays_authorized(void *data, int pid) {
     return client_pid > 0 && client_pid == pid;
 }
 
+struct rules_visit {
+    void (*fn)(void *fn_data, const char *exe, const char *call);
+    void *fn_data;
+};
+
+static void facade_rules_visit(void *data, const char *exe, enum caller_call call) {
+    struct rules_visit *visit = data;
+    visit->fn(visit->fn_data, exe, caller_call_name(call));
+}
+
+static void facade_caller_rules_foreach(void *data, void (*fn)(void *fn_data, const char *exe, const char *call),
+        void *fn_data) {
+    struct server *server = data;
+    struct rules_visit visit = {fn, fn_data};
+    caller_rules_foreach_always(server->caller_rules, facade_rules_visit, &visit);
+}
+
+static bool facade_caller_rules_revoke(void *data, const char *exe, const char *call_name) {
+    struct server *server = data;
+    enum caller_call call;
+    if (!caller_call_from_name(call_name, &call) || !caller_rules_revoke(server->caller_rules, exe, call)) return false;
+    wlr_log(WLR_INFO, "Allow rule revoked in Settings: %s for %s", call_name, exe);
+    if (server->caller_rules_path[0] && !caller_rules_save(server->caller_rules, server->caller_rules_path)) {
+        wlr_log(WLR_ERROR, "Could not save the allow rules to %s", server->caller_rules_path);
+    }
+    return true;
+}
+
 static void facade_displays_foreach(void *data, output_management_info_fn fn, void *fn_data) {
     const struct server *server = data;
     output_management_foreach(server->output_management, fn, fn_data);
@@ -8618,6 +8651,21 @@ int main(int argc, char *argv[]) {
         };
         server.caller_rules = caller_rules_create();
         server.prompt = trusted_prompt_create(server.caller_rules);
+        {
+            // Kept in the compositor's own state directory: Lavender's private one during a Lavender session.
+            const char *state = getenv("XDG_STATE_HOME");
+            const char *home = getenv("HOME");
+            if (state && state[0] == '/') {
+                snprintf(server.caller_rules_path, sizeof(server.caller_rules_path), "%s/carabiner/caller-rules", state);
+            } else if (home && home[0] == '/') {
+                snprintf(server.caller_rules_path, sizeof(server.caller_rules_path),
+                    "%s/.local/state/carabiner/caller-rules", home);
+            }
+            if (server.caller_rules && server.caller_rules_path[0]) {
+                const size_t loaded = caller_rules_load(server.caller_rules, server.caller_rules_path);
+                if (loaded) wlr_log(WLR_INFO, "Trusted prompt: %zu allow rule(s) kept from earlier sessions", loaded);
+            }
+        }
         server.kglobalaccel = kglobalaccel_host_create(wl_display_get_event_loop(server.display), &accel_callbacks);
         kglobalaccel_host_set_trace(server.kglobalaccel, key_trace_enabled());
         struct wlr_data_control_manager_v1 *data_control = wlr_data_control_manager_v1_create(server.display);
@@ -8664,6 +8712,8 @@ int main(int argc, char *argv[]) {
             .open_settings = facade_open_settings,
             .displays_authorized = facade_displays_authorized,
             .displays_foreach = facade_displays_foreach,
+            .caller_rules_foreach = facade_caller_rules_foreach,
+            .caller_rules_revoke = facade_caller_rules_revoke,
             .displays_apply = facade_displays_apply,
             .displays_capture = facade_displays_capture,
             .display_lid_disabled = facade_display_lid_disabled,

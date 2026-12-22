@@ -1,7 +1,9 @@
 // The rules behind the trusted prompt: who is asked, what is remembered, and who is silenced.
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "caller_rules.h"
 
@@ -79,5 +81,60 @@ int main(void) {
     CHECK(caller_rules_decide(rules, &late, CALL_SHORTCUT_FOREIGN) == VERDICT_ASK);
 
     caller_rules_free(rules);
+
+    // Always-rules are kept across sessions for the very file that was approved, and only for calls that allow it.
+    {
+        char dir[] = "/tmp/caller-rules-XXXXXX";
+        if (!mkdtemp(dir)) {
+            fprintf(stderr, "mkdtemp failed\n");
+            return 1;
+        }
+        char exe[256], store[512];
+        snprintf(exe, sizeof(exe), "%s/tool", dir);
+        snprintf(store, sizeof(store), "%s/state/carabiner/caller-rules", dir);
+        FILE *f = fopen(exe, "w");
+        CHECK(f && fputs("first", f) >= 0);
+        if (f) fclose(f);
+        struct caller_identity tool = program(exe);
+
+        struct caller_rules *first = caller_rules_create();
+        caller_rules_record(first, &tool, CALL_BLOCK_SHORTCUTS, ANSWER_ALLOW_ALWAYS);
+        caller_rules_record(first, &tool, CALL_DISPLAY, ANSWER_ALLOW_ALWAYS); // not kept
+        CHECK(caller_rules_save(first, store)); // creates state/carabiner
+        caller_rules_free(first);
+
+        struct caller_rules *second = caller_rules_create();
+        CHECK(caller_rules_load(second, store) == 1);
+        CHECK(caller_rules_decide(second, &tool, CALL_BLOCK_SHORTCUTS) == VERDICT_ALLOW);
+        CHECK(caller_rules_decide(second, &tool, CALL_DISPLAY) == VERDICT_ASK);
+
+        // Listing and names.
+        CHECK(strcmp(caller_call_name(CALL_BLOCK_SHORTCUTS), "block-shortcuts") == 0);
+        enum caller_call parsed;
+        CHECK(caller_call_from_name("shortcut-foreign", &parsed) && parsed == CALL_SHORTCUT_FOREIGN);
+        CHECK(!caller_call_from_name("nonsense", &parsed));
+
+        // The program is rewritten on disk: the rule no longer covers it, now or in a later session.
+        sleep(1);
+        f = fopen(exe, "a");
+        CHECK(f && fputs(" and changed", f) >= 0);
+        if (f) fclose(f);
+        CHECK(caller_rules_decide(second, &tool, CALL_BLOCK_SHORTCUTS) == VERDICT_ASK);
+        caller_rules_free(second);
+        struct caller_rules *third = caller_rules_create();
+        CHECK(caller_rules_load(third, store) == 0);
+        CHECK(caller_rules_decide(third, &tool, CALL_BLOCK_SHORTCUTS) == VERDICT_ASK);
+
+        // A damaged or foreign file loads nothing.
+        f = fopen(store, "w");
+        CHECK(f && fputs("always\tblock-shortcuts\tx\t/usr/bin/sh\n", f) >= 0);
+        if (f) fclose(f);
+        CHECK(caller_rules_load(third, store) == 0);
+        caller_rules_free(third);
+
+        char cleanup[700];
+        snprintf(cleanup, sizeof(cleanup), "rm -rf -- '%s'", dir);
+        CHECK(system(cleanup) == 0);
+    }
     return failures ? 1 : 0;
 }

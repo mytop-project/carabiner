@@ -54,4 +54,22 @@ bool caller_rules_revoke(struct caller_rules *rules, const char *exe, enum calle
 
 size_t caller_rules_count(const struct caller_rules *rules);
 
+// Stable names for calls, used in the saved file and on the bus: "shortcut-foreign", "inhibit-long", "environment",
+// "display", "block-shortcuts".
+const char *caller_call_name(enum caller_call call);
+bool caller_call_from_name(const char *name, enum caller_call *out);
+
+// Visits every always-rule.
+typedef void (*caller_rules_fn)(void *data, const char *exe, enum caller_call call);
+void caller_rules_foreach_always(const struct caller_rules *rules, caller_rules_fn fn, void *data);
+
+// Keeping always-rules across sessions. Each rule is saved with the identity of the file the person approved
+// (device, inode, size, change time) and loaded only while that file is unchanged, so an updated or replaced program
+// is asked again. Only calls that allow "always" are ever saved or loaded. The file sits in the compositor's state
+// directory, which any program of the same user can still write; that is why only non-destructive calls can be kept.
+// Save writes a new file and renames it into place, creating the directory (0700) if needed.
+bool caller_rules_save(const struct caller_rules *rules, const char *path);
+// Returns the number of rules loaded.
+size_t caller_rules_load(struct caller_rules *rules, const char *path);
+
 #endif

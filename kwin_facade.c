@@ -26,7 +26,7 @@ struct kwin_facade {
     sd_event *event;
     sd_bus_slot *kwin_slot, *tablet_slot;
     bool announced_available, announced_mode, announced_showing;
-    sd_bus_slot *nightlight_slot, *owner_slot, *schedule_slot, *carabiner_slot, *displays_slot;
+    sd_bus_slot *nightlight_slot, *owner_slot, *schedule_slot, *carabiner_slot, *displays_slot, *rules_slot;
     struct kwin_facade_nightlight announced_nightlight;
     struct { uint32_t cookie; char *sender; } *inhibitions;
     size_t inhibition_count;
@@ -342,27 +342,32 @@ static int method_displays_list(sd_bus_message *m, void *userdata, sd_bus_error 
     return r < 0 ? r : 1;
 }
 
-static bool displays_sender_allowed(struct kwin_facade *facade, sd_bus_message *m) {
+// True when the sender is the settings program the compositor started. `what` names the refused request in logs.
+static bool settings_sender_allowed(struct kwin_facade *facade, sd_bus_message *m, const char *what) {
     if (!facade->callbacks.displays_authorized) return false;
     struct caller_identity caller;
     if (!caller_identity_from_message(m, &caller)) {
-        wlr_log(WLR_ERROR, "A display change was refused: the bus could not say who sent it");
+        wlr_log(WLR_ERROR, "%s was refused: the bus could not say who sent it", what);
         return false;
     }
     // Being the right pid is not enough: the caller must be this user's own, running a program that still exists.
     if (!caller_identity_is_trustworthy(&caller, (uint32_t)geteuid())) {
         char who[320];
         caller_identity_describe(&caller, who, sizeof(who));
-        wlr_log(WLR_ERROR, "A display change was refused: %s is not a usable identity", who);
+        wlr_log(WLR_ERROR, "%s was refused: %s is not a usable identity", what, who);
         return false;
     }
     if (!facade->callbacks.displays_authorized(facade->callbacks.data, (int)caller.pid)) {
         char who[320];
         caller_identity_describe(&caller, who, sizeof(who));
-        wlr_log(WLR_ERROR, "A display change was refused for %s", who);
+        wlr_log(WLR_ERROR, "%s was refused for %s", what, who);
         return false;
     }
     return true;
+}
+
+static bool displays_sender_allowed(struct kwin_facade *facade, sd_bus_message *m) {
+    return settings_sender_allowed(facade, m, "A display change");
 }
 
 // Reads a(sa{sv}) into requests. Unknown keys are an error, so a typo is never silently ignored.
@@ -512,6 +517,61 @@ static const sd_bus_vtable displays_vtable[] = {
     SD_BUS_METHOD("Confirm", "", "", method_displays_confirm, SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD("Revert", "", "", method_displays_revert, SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_SIGNAL("Changed", "", 0),
+    SD_BUS_VTABLE_END
+};
+
+// ------------------------------------------------- org.mytop.Carabiner.CallerRules
+// The person's "Allow always" answers, for Settings to list and revoke. Reading them is limited to Settings too:
+// the list says which programs may silence shortcuts, which is nothing another program needs to know.
+
+#define RULES_INTERFACE "org.mytop.Carabiner.CallerRules"
+
+struct rules_list {
+    sd_bus_message *reply;
+    int error;
+};
+
+static void rules_list_one(void *data, const char *exe, const char *call) {
+    struct rules_list *list = data;
+    if (list->error >= 0) list->error = sd_bus_message_append(list->reply, "(ss)", exe, call);
+}
+
+static int method_rules_list(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    struct kwin_facade *facade = userdata;
+    if (!settings_sender_allowed(facade, m, "Listing the allow rules")) {
+        return sd_bus_error_set(error, SD_BUS_ERROR_ACCESS_DENIED, "Only Lavender Settings may list allow rules");
+    }
+    struct rules_list list = {0};
+    int r = sd_bus_message_new_method_return(m, &list.reply);
+    if (r < 0) return r;
+    r = sd_bus_message_open_container(list.reply, 'a', "(ss)");
+    if (r >= 0 && facade->callbacks.caller_rules_foreach) {
+        facade->callbacks.caller_rules_foreach(facade->callbacks.data, rules_list_one, &list);
+        r = list.error;
+    }
+    if (r >= 0) r = sd_bus_message_close_container(list.reply);
+    if (r >= 0) r = sd_bus_send(NULL, list.reply, NULL);
+    sd_bus_message_unref(list.reply);
+    return r < 0 ? r : 1;
+}
+
+static int method_rules_revoke(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    struct kwin_facade *facade = userdata;
+    const char *exe = NULL, *call = NULL;
+    int r = sd_bus_message_read(m, "ss", &exe, &call);
+    if (r < 0) return r;
+    if (!settings_sender_allowed(facade, m, "Revoking an allow rule")) {
+        return sd_bus_error_set(error, SD_BUS_ERROR_ACCESS_DENIED, "Only Lavender Settings may revoke allow rules");
+    }
+    const bool removed = facade->callbacks.caller_rules_revoke
+        && facade->callbacks.caller_rules_revoke(facade->callbacks.data, exe, call);
+    return sd_bus_reply_method_return(m, "b", removed);
+}
+
+static const sd_bus_vtable rules_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    SD_BUS_METHOD("List", "", "a(ss)", method_rules_list, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Revoke", "ss", "b", method_rules_revoke, SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_VTABLE_END
 };
 
@@ -792,6 +852,8 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
                 carabiner_vtable, facade) < 0
             || sd_bus_add_object_vtable(facade->bus, &facade->displays_slot, CARABINER_PATH, DISPLAYS_INTERFACE,
                 displays_vtable, facade) < 0
+            || sd_bus_add_object_vtable(facade->bus, &facade->rules_slot, CARABINER_PATH, RULES_INTERFACE,
+                rules_vtable, facade) < 0
             || sd_bus_add_object_vtable(facade->bus, &facade->nightlight_slot, NIGHTLIGHT_PATH, NIGHTLIGHT_INTERFACE,
                 nightlight_vtable, facade) < 0
             || sd_bus_match_signal(facade->bus, &facade->owner_slot, "org.freedesktop.DBus", "/org/freedesktop/DBus",
@@ -856,6 +918,7 @@ void kwin_facade_destroy(struct kwin_facade *facade) {
     sd_bus_slot_unref(facade->schedule_slot);
     sd_bus_slot_unref(facade->carabiner_slot);
     sd_bus_slot_unref(facade->displays_slot);
+    sd_bus_slot_unref(facade->rules_slot);
     if (facade->revert_timer) wl_event_source_remove(facade->revert_timer);
     free(facade->revert_requests);
     for (size_t i = 0; i < facade->inhibition_count; i++) {

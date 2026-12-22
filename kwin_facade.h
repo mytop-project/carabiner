@@ -57,6 +57,12 @@ struct kwin_facade_callbacks {
     bool (*display_lid_disabled)(void *data, const char *name);
     // org.kde.KWin.reconfigure(): settings files changed.
     void (*reconfigure)(void *data);
+    // org.mytop.Carabiner.CallerRules: the "Allow always" answers the person gave in the trusted prompt, for the
+    // Settings page that lists and revokes them. Only a sender displays_authorized accepts may call it. `call` is a
+    // stable name ("block-shortcuts", "shortcut-foreign", ...). Optional.
+    void (*caller_rules_foreach)(void *data, void (*fn)(void *fn_data, const char *exe, const char *call),
+        void *fn_data);
+    bool (*caller_rules_revoke)(void *data, const char *exe, const char *call);
 };
 
 struct kwin_facade;

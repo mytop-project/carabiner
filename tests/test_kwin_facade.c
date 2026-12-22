@@ -208,6 +208,12 @@ int main(void) {
         // Nobody is authorized to change displays here, so Apply is refused.
         REQUIRE(sd_bus_message_new_method_call(client, &m, NULL, "/org/mytop/Carabiner", "org.mytop.Carabiner.Displays", "Confirm") >= 0);
         CHECK(finish_call(m) == NULL);
+        // The allow rules are Settings' to read and revoke; anyone else is refused.
+        REQUIRE(sd_bus_message_new_method_call(client, &m, NULL, "/org/mytop/Carabiner", "org.mytop.Carabiner.CallerRules", "List") >= 0);
+        CHECK(finish_call(m) == NULL);
+        REQUIRE(sd_bus_message_new_method_call(client, &m, NULL, "/org/mytop/Carabiner", "org.mytop.Carabiner.CallerRules", "Revoke") >= 0);
+        REQUIRE(sd_bus_message_append(m, "ss", "/usr/bin/tool", "block-shortcuts") >= 0);
+        CHECK(finish_call(m) == NULL);
     }
 
     CHECK(!read_property("tabletModeAvailable") && !read_property("tabletMode"));
