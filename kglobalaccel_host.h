@@ -22,13 +22,26 @@ struct caller_identity;
 #define KGLOBALACCEL_MOD_ALT 4u
 #define KGLOBALACCEL_MOD_LOGO 8u
 
+// Calls that need the compositor's say-so (tracker issue 1004, step 2).
+enum kglobalaccel_guarded {
+    KGLOBALACCEL_GUARD_BLOCK,   // blockGlobalShortcuts(true): every hotkey off, the lock key included
+    KGLOBALACCEL_GUARD_FOREIGN, // setForeignShortcut / setForeignShortcutKeys: changing another program's shortcut
+};
+
+enum kglobalaccel_access { KGLOBALACCEL_ALLOW, KGLOBALACCEL_DENY, KGLOBALACCEL_ASK };
+
+typedef void (*kglobalaccel_answer_fn)(void *pending, bool allowed);
+
 struct kglobalaccel_host_callbacks {
     void *data;
     // True while shortcuts must not fire, for example under a session lock.
     bool (*locked)(void *data);
-    // Whether the caller may switch every global shortcut off (blockGlobalShortcuts(true)). Optional: without it
-    // any caller may, as on KDE. Switching them back on is always allowed.
-    bool (*may_block)(void *data, const struct caller_identity *caller);
+    // Decides a guarded call. Optional: without it every caller may, as on KDE. Switching shortcuts back on is never
+    // guarded. ALLOW and DENY take effect at once and `answer` must not be called. ASK keeps the bus call open: the
+    // compositor calls `answer(pending, allowed)` exactly once, during this call or later, and never after
+    // kglobalaccel_host_destroy. `detail` is plain words about the call (which shortcut), or "".
+    enum kglobalaccel_access (*access)(void *data, const struct caller_identity *caller,
+        enum kglobalaccel_guarded what, const char *detail, kglobalaccel_answer_fn answer, void *pending);
 };
 
 struct kglobalaccel_host;

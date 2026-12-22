@@ -44,13 +44,22 @@ static struct wl_event_loop *loop;
 static sd_bus *client;
 static bool locked;
 
-static bool may_block_answer;
-static pid_t may_block_pid;
+static enum kglobalaccel_access access_answer = KGLOBALACCEL_DENY;
+static pid_t access_pid;
+static enum kglobalaccel_guarded access_what;
+static char access_detail[160];
+static kglobalaccel_answer_fn saved_answer;
+static void *saved_pending;
 
-static bool may_block(void *data, const struct caller_identity *caller) {
+static enum kglobalaccel_access access_cb(void *data, const struct caller_identity *caller,
+        enum kglobalaccel_guarded what, const char *detail, kglobalaccel_answer_fn answer, void *pending) {
     (void)data;
-    may_block_pid = caller->pid;
-    return may_block_answer;
+    access_pid = caller->pid;
+    access_what = what;
+    snprintf(access_detail, sizeof(access_detail), "%s", detail ? detail : "");
+    saved_answer = access_answer == KGLOBALACCEL_ASK ? answer : NULL;
+    saved_pending = access_answer == KGLOBALACCEL_ASK ? pending : NULL;
+    return access_answer;
 }
 
 static bool is_locked(void *data) {
@@ -78,6 +87,21 @@ static int call_done(sd_bus_message *reply, void *data, sd_bus_error *error) {
     state->reply = sd_bus_message_ref(reply);
     state->done = true;
     return 0;
+}
+
+// Sends `message` without waiting; finish_started waits for its reply.
+static void start_call(sd_bus_message *message, struct call_state *state, sd_bus_slot **slot) {
+    REQUIRE(sd_bus_call_async(client, slot, message, call_done, state, 0) >= 0);
+    sd_bus_message_unref(message);
+}
+
+static bool finish_started(struct call_state *state, sd_bus_slot *slot) {
+    for (int i = 0; i < 200 && !state->done; i++) pump();
+    sd_bus_slot_unref(slot);
+    REQUIRE(state->done);
+    const bool errored = sd_bus_message_is_method_error(state->reply, NULL) > 0;
+    sd_bus_message_unref(state->reply);
+    return !errored;
 }
 
 // Sends `message` and waits for the reply. Returns it, or NULL on an error reply.
@@ -199,7 +223,7 @@ int main(void) {
 
     loop = wl_event_loop_create();
     REQUIRE(loop);
-    const struct kglobalaccel_host_callbacks callbacks = {.locked = is_locked, .may_block = may_block};
+    const struct kglobalaccel_host_callbacks callbacks = {.locked = is_locked, .access = access_cb};
     struct kglobalaccel_host *host = kglobalaccel_host_create_on_bus(loop, server_bus, &callbacks);
     REQUIRE(host);
     CHECK(!kglobalaccel_host_active(host));
@@ -312,7 +336,7 @@ int main(void) {
 
     // Switching every shortcut off needs the compositor's say-so, and the callback is told who asked.
     {
-        may_block_answer = false;
+        access_answer = KGLOBALACCEL_DENY;
         sd_bus_message *m = new_call("blockGlobalShortcuts");
         REQUIRE(sd_bus_message_append(m, "b", 1) >= 0);
         bool errored = false;
@@ -320,21 +344,110 @@ int main(void) {
         CHECK(errored);
         CHECK(!reply);
         sd_bus_message_unref(reply);
-        CHECK(may_block_pid == getpid());
-        may_block_answer = true;
+        CHECK(access_pid == getpid() && access_what == KGLOBALACCEL_GUARD_BLOCK);
+        access_answer = KGLOBALACCEL_ALLOW;
         m = new_call("blockGlobalShortcuts");
         REQUIRE(sd_bus_message_append(m, "b", 1) >= 0);
         reply = finish_call(m, &errored);
         CHECK(reply);
         sd_bus_message_unref(reply);
         // Switching them back on is always allowed.
-        may_block_answer = false;
+        access_answer = KGLOBALACCEL_DENY;
         m = new_call("blockGlobalShortcuts");
         REQUIRE(sd_bus_message_append(m, "b", 0) >= 0);
         errored = false;
         reply = finish_call(m, &errored);
         CHECK(reply && !errored);
         sd_bus_message_unref(reply);
+    }
+
+    // "Ask" keeps the call open until the person answers: a refusal, then an allowance.
+    {
+        access_answer = KGLOBALACCEL_ASK;
+        struct call_state state = {0};
+        sd_bus_slot *slot = NULL;
+        sd_bus_message *m = new_call("blockGlobalShortcuts");
+        REQUIRE(sd_bus_message_append(m, "b", 1) >= 0);
+        start_call(m, &state, &slot);
+        pump();
+        CHECK(!state.done && saved_answer && saved_pending);
+        if (saved_answer) saved_answer(saved_pending, false);
+        CHECK(!finish_started(&state, slot));
+
+        struct call_state allowed = {0};
+        slot = NULL;
+        m = new_call("blockGlobalShortcuts");
+        REQUIRE(sd_bus_message_append(m, "b", 1) >= 0);
+        start_call(m, &allowed, &slot);
+        pump();
+        CHECK(!allowed.done && saved_answer);
+        if (saved_answer) saved_answer(saved_pending, true);
+        CHECK(finish_started(&allowed, slot));
+
+        access_answer = KGLOBALACCEL_DENY;
+        m = new_call("blockGlobalShortcuts");
+        REQUIRE(sd_bus_message_append(m, "b", 0) >= 0);
+        bool errored = false;
+        sd_bus_message *reply = finish_call(m, &errored);
+        CHECK(reply && !errored);
+        sd_bus_message_unref(reply);
+    }
+
+    // Changing another program's shortcut is guarded, the callback names the shortcut, and a refusal leaves the
+    // keys as they were; once allowed the keys change.
+    {
+        do_register("test.app", "foreign");
+        access_answer = KGLOBALACCEL_DENY;
+        sd_bus_message *m = new_call("setForeignShortcut");
+        append_id(m, "test.app", "foreign");
+        REQUIRE(sd_bus_message_append(m, "ai", 1, CTRL_ALT_K) >= 0);
+        bool errored = false;
+        sd_bus_message *reply = finish_call(m, &errored);
+        CHECK(errored && !reply);
+        CHECK(access_what == KGLOBALACCEL_GUARD_FOREIGN && strstr(access_detail, "foreign"));
+
+        access_answer = KGLOBALACCEL_ASK;
+        struct call_state state = {0};
+        sd_bus_slot *slot = NULL;
+        m = new_call("setForeignShortcut");
+        append_id(m, "test.app", "foreign");
+        REQUIRE(sd_bus_message_append(m, "ai", 1, 0x01000030) >= 0); // F1
+        start_call(m, &state, &slot);
+        pump();
+        CHECK(!state.done && saved_answer);
+        if (saved_answer) saved_answer(saved_pending, true);
+        CHECK(finish_started(&state, slot));
+        access_answer = KGLOBALACCEL_DENY;
+        m = new_call("shortcut");
+        append_id(m, "test.app", "foreign");
+        reply = finish_call(m, NULL);
+        REQUIRE(reply);
+        REQUIRE(sd_bus_message_enter_container(reply, 'a', "i") >= 0);
+        int key = 0;
+        CHECK(sd_bus_message_read_basic(reply, 'i', &key) > 0 && key == 0x01000030);
+        sd_bus_message_unref(reply);
+
+        // A shortcut that does not exist changes nothing and asks nothing.
+        access_what = KGLOBALACCEL_GUARD_BLOCK;
+        m = new_call("setForeignShortcut");
+        append_id(m, "test.app", "missing");
+        REQUIRE(sd_bus_message_append(m, "ai", 1, CTRL_ALT_K) >= 0);
+        reply = finish_call(m, &errored);
+        CHECK(reply && !errored && access_what == KGLOBALACCEL_GUARD_BLOCK);
+        sd_bus_message_unref(reply);
+    }
+
+    // A question still open when the host goes away is dropped without a crash.
+    {
+        access_answer = KGLOBALACCEL_ASK;
+        struct call_state state = {0};
+        sd_bus_slot *slot = NULL;
+        sd_bus_message *m = new_call("blockGlobalShortcuts");
+        REQUIRE(sd_bus_message_append(m, "b", 1) >= 0);
+        start_call(m, &state, &slot);
+        pump();
+        CHECK(!state.done);
+        sd_bus_slot_unref(slot);
     }
 
     sd_bus_slot_unref(pressed_slot);

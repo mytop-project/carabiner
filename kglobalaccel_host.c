@@ -1,5 +1,6 @@
 #include "kglobalaccel_host.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -120,6 +121,16 @@ struct kglobalaccel_host {
     bool blocked, trace;
     struct bus_call_log call_log;
     sd_bus_slot *call_log_slot;
+    struct pending_call *pending; // guarded calls waiting for the person's answer
+};
+
+// A guarded call held open while the compositor asks the person.
+struct pending_call {
+    struct kglobalaccel_host *host;
+    sd_bus_message *message;
+    enum kglobalaccel_guarded what;
+    bool deciding, answered, allowed;
+    struct pending_call *next;
 };
 
 static void free_action(struct action *action) {
@@ -558,8 +569,7 @@ static int method_set_shortcut_keys(sd_bus_message *m, void *userdata, sd_bus_er
     return set_shortcut(m, userdata, false);
 }
 
-static int set_foreign(sd_bus_message *m, void *userdata, bool legacy) {
-    struct kglobalaccel_host *host = userdata;
+static int apply_foreign(struct kglobalaccel_host *host, sd_bus_message *m, bool legacy) {
     struct action_id id;
     int *keys = NULL;
     size_t count = 0;
@@ -574,6 +584,24 @@ static int set_foreign(sd_bus_message *m, void *userdata, bool legacy) {
     free_action_id(&id);
     free(keys);
     return reply_ok(m);
+}
+
+// Changing another program's shortcut is guarded; a shortcut that does not exist changes nothing and asks nothing.
+static int set_foreign(sd_bus_message *m, void *userdata, bool legacy) {
+    struct kglobalaccel_host *host = userdata;
+    struct action_id id;
+    if (read_action_id(m, &id) < 0) return bad_arguments(m);
+    struct component *component = find_component(host, id.part[0]);
+    struct action *action = component ? find_action(component, id.part[1]) : NULL;
+    char detail[160];
+    snprintf(detail, sizeof(detail), "Shortcut \"%s\" of \"%s\"", id.part[1], id.part[0]);
+    free_action_id(&id);
+    if (!action) return reply_ok(m);
+    if (sd_bus_message_rewind(m, true) < 0) return bad_arguments(m);
+    const int r = guard(host, m, KGLOBALACCEL_GUARD_FOREIGN, detail);
+    if (r <= 0) return r < 0 ? r : 1;
+    if (sd_bus_message_rewind(m, true) < 0) return bad_arguments(m);
+    return apply_foreign(host, m, legacy);
 }
 
 static int method_set_foreign(sd_bus_message *m, void *userdata, sd_bus_error *error) {
@@ -775,24 +803,115 @@ static int method_set_inactive(sd_bus_message *m, void *userdata, sd_bus_error *
     return reply_ok(m);
 }
 
+static int deny_guarded(sd_bus_message *m, enum kglobalaccel_guarded what) {
+    const int r = sd_bus_reply_method_errorf(m, SD_BUS_ERROR_ACCESS_DENIED, what == KGLOBALACCEL_GUARD_BLOCK
+        ? "Not allowed to block global shortcuts" : "Not allowed to change another program's shortcuts");
+    return r < 0 ? r : 0;
+}
+
+static const char *guarded_name(enum kglobalaccel_guarded what) {
+    return what == KGLOBALACCEL_GUARD_BLOCK ? "blockGlobalShortcuts" : "setForeignShortcut";
+}
+
+static void unlink_pending(struct pending_call *call) {
+    for (struct pending_call **link = &call->host->pending; *link; link = &(*link)->next) {
+        if (*link == call) {
+            *link = call->next;
+            return;
+        }
+    }
+}
+
+static void free_pending(struct pending_call *call) {
+    unlink_pending(call);
+    sd_bus_message_unref(call->message);
+    free(call);
+}
+
+static int apply_foreign(struct kglobalaccel_host *host, sd_bus_message *m, bool legacy);
+
+// Carries out a guarded call the person allowed, from the start of its arguments.
+static void run_guarded(struct kglobalaccel_host *host, sd_bus_message *m, enum kglobalaccel_guarded what) {
+    if (sd_bus_message_rewind(m, true) < 0) {
+        bad_arguments(m);
+        return;
+    }
+    if (what == KGLOBALACCEL_GUARD_BLOCK) {
+        int blocked;
+        if (sd_bus_message_read(m, "b", &blocked) < 0) {
+            bad_arguments(m);
+            return;
+        }
+        host->blocked = blocked;
+        reply_ok(m);
+    } else {
+        const char *member = sd_bus_message_get_member(m);
+        apply_foreign(host, m, member && strcmp(member, "setForeignShortcut") == 0);
+    }
+}
+
+static void finish_pending(struct pending_call *call, bool allowed) {
+    if (allowed) {
+        wlr_log(WLR_INFO, "%s allowed by the person", guarded_name(call->what));
+        run_guarded(call->host, call->message, call->what);
+    } else {
+        wlr_log(WLR_INFO, "%s refused by the person or the rules", guarded_name(call->what));
+        deny_guarded(call->message, call->what);
+    }
+    free_pending(call);
+}
+
+static void pending_answer(void *data, bool allowed) {
+    struct pending_call *call = data;
+    if (!call || call->answered) return;
+    call->answered = true;
+    call->allowed = allowed;
+    if (!call->deciding) finish_pending(call, allowed);
+}
+
+// Returns 1 when the call may go ahead now, 0 when it was refused or is waiting for the person (the reply is sent
+// or will be), or a negative error.
+static int guard(struct kglobalaccel_host *host, sd_bus_message *m, enum kglobalaccel_guarded what,
+        const char *detail) {
+    if (!host->callbacks.access) return 1;
+    struct caller_identity caller;
+    char who[320];
+    if (!caller_identity_from_message(m, &caller)) {
+        wlr_log(WLR_ERROR, "%s refused: the bus could not say who asked", guarded_name(what));
+        return deny_guarded(m, what);
+    }
+    caller_identity_describe(&caller, who, sizeof(who));
+    struct pending_call *call = calloc(1, sizeof(*call));
+    if (!call) return deny_guarded(m, what);
+    call->host = host;
+    call->message = sd_bus_message_ref(m);
+    call->what = what;
+    call->deciding = true;
+    call->next = host->pending;
+    host->pending = call;
+    const enum kglobalaccel_access verdict = host->callbacks.access(host->callbacks.data, &caller, what,
+        detail ? detail : "", pending_answer, call);
+    call->deciding = false;
+    if (verdict == KGLOBALACCEL_ASK) {
+        wlr_log(WLR_INFO, "%s: asking the person about %s", guarded_name(what), who);
+        if (call->answered) finish_pending(call, call->allowed);
+        return 0;
+    }
+    free_pending(call);
+    if (verdict == KGLOBALACCEL_ALLOW) return 1;
+    wlr_log(WLR_ERROR, "%s refused for %s", guarded_name(what), who);
+    return deny_guarded(m, what);
+}
+
 static int method_block(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     (void)error;
     struct kglobalaccel_host *host = userdata;
     int blocked;
     if (sd_bus_message_read(m, "b", &blocked) < 0) return bad_arguments(m);
-    if (blocked && host->callbacks.may_block) {
+    if (blocked) {
         // Silencing every hotkey, the lock key included, is not something any program may do.
-        struct caller_identity caller;
-        char who[320];
-        if (!caller_identity_from_message(m, &caller)) {
-            wlr_log(WLR_ERROR, "blockGlobalShortcuts refused: the bus could not say who asked");
-            return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_ACCESS_DENIED, "Not allowed to block global shortcuts");
-        }
-        caller_identity_describe(&caller, who, sizeof(who));
-        if (!host->callbacks.may_block(host->callbacks.data, &caller)) {
-            wlr_log(WLR_ERROR, "blockGlobalShortcuts refused for %s", who);
-            return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_ACCESS_DENIED, "Not allowed to block global shortcuts");
-        }
+        const int r = guard(host, m, KGLOBALACCEL_GUARD_BLOCK, "");
+        if (r <= 0) return r < 0 ? r : 1;
     }
     host->blocked = blocked;
     return reply_ok(m);
@@ -893,6 +1012,8 @@ struct kglobalaccel_host *kglobalaccel_host_create(struct wl_event_loop *loop,
 
 void kglobalaccel_host_destroy(struct kglobalaccel_host *host) {
     if (!host) return;
+    // The compositor answers or forgets its questions before this; anything left goes unanswered with the bus.
+    while (host->pending) free_pending(host->pending);
     if (host->source) wl_event_source_remove(host->source);
     for (size_t i = 0; i < MAX_PRESSED; i++) clear_pressed(&host->pressed[i]);
     sd_bus_slot_unref(host->slot);

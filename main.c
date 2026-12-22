@@ -86,6 +86,7 @@
 #include "kglobalaccel_host.h"
 #include "caller_identity.h"
 #include "caller_rules.h"
+#include "trusted_prompt.h"
 #include "dpms.h"
 #include "input_config.h"
 #include "kwin_facade.h"
@@ -118,7 +119,7 @@ struct focus_target {
 };
 
 enum scene_layer {
-    BACKGROUND, BOTTOM, WINDOWS, TOP, FULLSCREEN, OVERLAY, WINDOW_SWITCHER, DRAG_ICON, CAPTURE_INDICATOR, LOCK, SCENE_LAYER_COUNT,
+    BACKGROUND, BOTTOM, WINDOWS, TOP, FULLSCREEN, OVERLAY, WINDOW_SWITCHER, DRAG_ICON, CAPTURE_INDICATOR, TRUSTED_PROMPT, LOCK, SCENE_LAYER_COUNT,
 };
 
 enum shortcut_key {
@@ -271,6 +272,13 @@ struct server {
     struct kglobalaccel_host *kglobalaccel;
     // What the person has allowed programs to do over the bus (see caller_rules.h); lives as long as the session.
     struct caller_rules *caller_rules;
+    // The trusted prompt (trusted_prompt.h): its questions, and what it puts on screen while one is up.
+    struct trusted_prompt *prompt;
+    struct wlr_scene_rect *prompt_dim;
+    struct wlr_scene_buffer *prompt_surface;
+    struct prompt_layout prompt_layout;
+    struct wlr_box prompt_box;
+    struct wl_event_source *prompt_timer;
     struct kwin_facade *kwin_facade;
     struct screensaver_host *screensaver;
     bool screensaver_inhibited;
@@ -821,6 +829,11 @@ static void cancel_touches(struct server *server);
 static void cancel_window_touches(struct window *window);
 static void release_layer_focus(struct layer *layer);
 static void finish_window_grab(struct server *server);
+static bool prompt_up(const struct server *server);
+static void prompt_refresh(struct server *server);
+static bool prompt_key(struct server *server, struct wlr_keyboard *keyboard, const struct wlr_keyboard_key_event *event);
+static void prompt_press(struct server *server, double lx, double ly);
+static int prompt_timer_tick(void *data);
 
 static void clear_pointer_constraint(struct server *server) {
     struct wlr_pointer_constraint_v1 *constraint = server->pointer_constraint;
@@ -1761,6 +1774,177 @@ static struct wlr_output *launcher_output(struct server *server) {
     return best;
 }
 
+// The trusted prompt on screen (tracker issue 1004, step 2c). It sits on its own layer above everything but the
+// lock screen, with the rest dimmed. While it is up, keys from real keyboards and presses from the real pointer and
+// touch screens go to it and nowhere else. Windowcast's remote keyboard and pointer inject into the seat directly,
+// not through these devices, so they never reach it.
+static uint64_t prompt_clock_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static bool prompt_up(const struct server *server) {
+    return server->prompt_surface != NULL;
+}
+
+static bool prompt_pass_pointer(struct wlr_scene_buffer *buffer, double *x, double *y) {
+    (void)buffer;
+    (void)x;
+    (void)y;
+    return false;
+}
+
+static void prompt_hide(struct server *server) {
+    if (!prompt_up(server)) return;
+    wlr_scene_node_destroy(&server->prompt_surface->node);
+    server->prompt_surface = NULL;
+    if (server->prompt_dim) {
+        wlr_scene_node_destroy(&server->prompt_dim->node);
+        server->prompt_dim = NULL;
+    }
+    if (server->prompt_timer) wl_event_source_timer_update(server->prompt_timer, 0);
+    restore_focus(server);
+}
+
+static void prompt_refresh(struct server *server) {
+    const uint64_t now = prompt_clock_ms();
+    const struct prompt_request *request = trusted_prompt_current(server->prompt);
+    if (!request || server->locked) {
+        if (request) trusted_prompt_refuse_all(server->prompt);
+        prompt_hide(server);
+        return;
+    }
+    struct wlr_output *output = launcher_output(server);
+    struct wlr_box box = {0};
+    if (output && output->enabled) wlr_output_layout_get_box(server->layout, output, &box);
+    const int width = box.width - 32 > 480 ? 480 : box.width - 32;
+    if (!output || !output->enabled
+            || !trusted_prompt_layout(trusted_prompt_button_count(server->prompt), width, &server->prompt_layout)
+            || box.height < server->prompt_layout.height + 32) {
+        // Nowhere to ask: refuse rather than let the call through unasked.
+        wlr_log(WLR_ERROR, "Trusted prompt: no output can show it, refusing");
+        trusted_prompt_refuse_all(server->prompt);
+        prompt_hide(server);
+        return;
+    }
+    const double scale = output->scale > 3 ? 3 : output->scale < 1 ? 1 : output->scale;
+    struct wlr_buffer *pixels = trusted_prompt_render(server->prompt, &server->prompt_layout, now, scale);
+    if (!pixels) {
+        trusted_prompt_refuse_all(server->prompt);
+        prompt_hide(server);
+        return;
+    }
+    const bool first = !prompt_up(server);
+    if (first) {
+        // Nothing a client started may carry on underneath: grabs, the switcher and touches end, focus leaves.
+        cancel_switcher(server);
+        cancel_touches(server);
+        finish_window_grab(server);
+        wlr_seat_pointer_end_grab(server->seat);
+        wlr_seat_keyboard_end_grab(server->seat);
+        wlr_seat_pointer_notify_clear_focus(server->seat);
+        wlr_seat_keyboard_notify_clear_focus(server->seat);
+        struct wlr_box all;
+        wlr_output_layout_get_box(server->layout, NULL, &all);
+        const float dim[4] = {0, 0, 0, 0.55f};
+        server->prompt_dim = wlr_scene_rect_create(server->layers[TRUSTED_PROMPT], all.width, all.height, dim);
+        if (server->prompt_dim) wlr_scene_node_set_position(&server->prompt_dim->node, all.x, all.y);
+        server->prompt_surface = wlr_scene_buffer_create(server->layers[TRUSTED_PROMPT], pixels);
+        if (server->prompt_surface) server->prompt_surface->point_accepts_input = prompt_pass_pointer;
+        if (!server->prompt_timer) {
+            server->prompt_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+                prompt_timer_tick, server);
+        }
+    } else {
+        wlr_scene_buffer_set_buffer(server->prompt_surface, pixels);
+    }
+    wlr_buffer_drop(pixels);
+    if (!server->prompt_surface) {
+        if (server->prompt_dim) {
+            wlr_scene_node_destroy(&server->prompt_dim->node);
+            server->prompt_dim = NULL;
+        }
+        trusted_prompt_refuse_all(server->prompt);
+        return;
+    }
+    wlr_scene_buffer_set_dest_size(server->prompt_surface, server->prompt_layout.width, server->prompt_layout.height);
+    server->prompt_box = (struct wlr_box){box.x + (box.width - server->prompt_layout.width) / 2,
+        box.y + (box.height - server->prompt_layout.height) / 2, server->prompt_layout.width,
+        server->prompt_layout.height};
+    wlr_scene_node_set_position(&server->prompt_surface->node, server->prompt_box.x, server->prompt_box.y);
+    // Redraw once a second for the countdown; the tick refuses when the time is up.
+    if (server->prompt_timer) wl_event_source_timer_update(server->prompt_timer, 1000);
+}
+
+static int prompt_timer_tick(void *data) {
+    struct server *server = data;
+    trusted_prompt_tick(server->prompt, prompt_clock_ms());
+    prompt_refresh(server);
+    return 0;
+}
+
+static void prompt_choose(struct server *server, enum prompt_button button) {
+    const struct prompt_request *request = trusted_prompt_current(server->prompt);
+    if (request) {
+        char who[320];
+        caller_identity_describe(&request->caller, who, sizeof(who));
+        wlr_log(WLR_INFO, "Trusted prompt: %s for %s (%s)", button == PROMPT_DENY ? "denied"
+            : button == PROMPT_ALLOW_ALWAYS ? "allowed always" : "allowed once", who,
+            trusted_prompt_call_text(request->call));
+    }
+    trusted_prompt_answer(server->prompt, button, prompt_clock_ms());
+    prompt_refresh(server);
+}
+
+static bool prompt_key(struct server *server, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    if (!prompt_up(server)) return false;
+    if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED) return true;
+    const xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->xkb_state, event->keycode + 8);
+    const bool shift = wlr_keyboard_get_modifiers(keyboard) & WLR_MODIFIER_SHIFT;
+    switch (sym) {
+    case XKB_KEY_Tab:
+        trusted_prompt_move_focus(server->prompt, shift ? -1 : 1);
+        break;
+    case XKB_KEY_ISO_Left_Tab:
+    case XKB_KEY_Left:
+        trusted_prompt_move_focus(server->prompt, -1);
+        break;
+    case XKB_KEY_Right:
+        trusted_prompt_move_focus(server->prompt, 1);
+        break;
+    case XKB_KEY_Return:
+    case XKB_KEY_KP_Enter:
+    case XKB_KEY_space:
+        prompt_choose(server, trusted_prompt_button(server->prompt, trusted_prompt_focus(server->prompt)));
+        return true;
+    case XKB_KEY_Escape:
+        prompt_choose(server, PROMPT_DENY);
+        return true;
+    default:
+        return true;
+    }
+    prompt_refresh(server);
+    return true;
+}
+
+static void prompt_press(struct server *server, double lx, double ly) {
+    if (!prompt_up(server)) return;
+    const int hit = trusted_prompt_hit(&server->prompt_layout, lx - server->prompt_box.x, ly - server->prompt_box.y);
+    if (hit >= 0) prompt_choose(server, trusted_prompt_button(server->prompt, (size_t)hit));
+}
+
+// Hands a question to the prompt. Refused at once while locked, as the rules say.
+static void prompt_ask(struct server *server, const struct prompt_request *request) {
+    if (server->locked || !server->prompt) {
+        if (request->done) request->done(request->token, false);
+        return;
+    }
+    trusted_prompt_submit(server->prompt, request, prompt_clock_ms());
+    prompt_refresh(server);
+}
+
 static void update_window_suspension(struct window *window) {
     struct server *server = window->server;
     bool suspended = server->locked || !window_visible(window);
@@ -2149,6 +2333,8 @@ static void set_locked(struct server *server, bool locked) {
         }
     }
     if (locked) {
+        // No prompt while locked: what is up and waiting is refused.
+        prompt_refresh(server);
         revoke_activation_tokens(server);
         if (server->settings_client) {
             wl_client_destroy(server->settings_client);
@@ -5541,6 +5727,7 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     // Shortcuts can change focus, so the new client needs this keyboard's state.
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     struct server *server = device->server;
+    if (prompt_key(server, keyboard, event)) return;
     if (server->switcher_device && (server->switcher_device != device
             || (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_TAB
             && event->keycode != KEY_LEFTSHIFT && event->keycode != KEY_RIGHTSHIFT
@@ -6019,6 +6206,10 @@ static void touch_down(struct wl_listener *listener, void *data) {
     if (!touch_layout_coordinates(device, event->x, event->y, &lx, &ly)) {
         return;
     }
+    if (prompt_up(server)) {
+        prompt_press(server, lx, ly);
+        return;
+    }
     if (switcher_touch_begin(device, event->touch_id, event->time_msec, lx, ly)) return;
     struct wlr_surface *surface = NULL;
     struct wlr_scene_node *node = NULL;
@@ -6305,6 +6496,11 @@ static void pointer_motion(struct server *server, uint32_t time) {
         wlr_scene_node_set_position(&server->drag_icon->node,
             layout_coordinate(server->cursor->x), layout_coordinate(server->cursor->y));
     }
+    if (prompt_up(server)) {
+        // No client sees the pointer while the prompt is up.
+        wlr_seat_pointer_notify_clear_focus(server->seat);
+        return;
+    }
     if (server->grabbed_window) {
         if (server->resize_edges) {
             resize_window(server);
@@ -6471,6 +6667,12 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
     note_input_activity(server);
     struct wlr_pointer_button_event *event = data;
+    if (prompt_up(server)) {
+        if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && event->button == BTN_LEFT) {
+            prompt_press(server, server->cursor->x, server->cursor->y);
+        }
+        return;
+    }
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
         server->super_tap_device = NULL;
         cancel_switcher(server);
@@ -6523,6 +6725,7 @@ static void cursor_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, axis);
     note_input_activity(server);
     struct wlr_pointer_axis_event *event = data;
+    if (prompt_up(server)) return;
     // Workspace switches clear pointer focus even if the cursor stays still.
     if (!server->seat->pointer_state.focused_surface &&
             server->seat->pointer_state.button_count == 0 &&
@@ -7974,23 +8177,60 @@ static void facade_open_settings(void *data, const char *page) {
     open_settings_page(data, page);
 }
 
-// blockGlobalShortcuts(true) silences every hotkey, the lock key included. Allowed for a program that owns a window
-// (a shortcut editor, a remote desktop) or that the person has allowed always; everyone else is refused. The prompt
-// that would let the person answer is not built yet, so "ask" is a refusal for now.
-static bool accel_may_block(void *data, const struct caller_identity *caller) {
-    struct server *server = data;
-    if (!caller_identity_is_trustworthy(caller, (uint32_t)geteuid())) {
-        return false;
-    }
+// Guarded shortcut calls: blockGlobalShortcuts(true) silences every hotkey, the lock key included, and
+// setForeignShortcut changes a shortcut that belongs to another program. A program that owns a window may block
+// (a shortcut editor, a remote desktop); the settings program the compositor started may change foreign shortcuts.
+// Anyone else is decided by the rules, and the person is asked when they have no answer yet.
+struct accel_question {
+    kglobalaccel_answer_fn answer;
+    void *pending;
+};
+
+static void accel_question_done(void *token, bool allowed) {
+    struct accel_question *question = token;
+    question->answer(question->pending, allowed);
+    free(question);
+}
+
+static bool caller_is_settings_program(const struct server *server, const struct caller_identity *caller) {
+    if (server->locked || !server->settings_client) return false;
+    pid_t pid = 0;
+    wl_client_get_credentials(server->settings_client, &pid, NULL, NULL);
+    return pid > 0 && pid == caller->pid;
+}
+
+static bool caller_owns_window(struct server *server, const struct caller_identity *caller) {
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
         pid_t pid = 0;
         wl_client_get_credentials(wl_resource_get_client(window->handle->resource), &pid, NULL, NULL);
-        if (pid == caller->pid) {
-            return true;
-        }
+        if (pid == caller->pid) return true;
     }
-    return caller_rules_decide(server->caller_rules, caller, CALL_BLOCK_SHORTCUTS) == VERDICT_ALLOW;
+    return false;
+}
+
+static enum kglobalaccel_access accel_access(void *data, const struct caller_identity *caller,
+        enum kglobalaccel_guarded what, const char *detail, kglobalaccel_answer_fn answer, void *pending) {
+    struct server *server = data;
+    if (!caller_identity_is_trustworthy(caller, (uint32_t)geteuid())) return KGLOBALACCEL_DENY;
+    const enum caller_call call = what == KGLOBALACCEL_GUARD_BLOCK ? CALL_BLOCK_SHORTCUTS : CALL_SHORTCUT_FOREIGN;
+    if (call == CALL_BLOCK_SHORTCUTS && caller_owns_window(server, caller)) return KGLOBALACCEL_ALLOW;
+    if (call == CALL_SHORTCUT_FOREIGN && caller_is_settings_program(server, caller)) return KGLOBALACCEL_ALLOW;
+    switch (caller_rules_decide(server->caller_rules, caller, call)) {
+    case VERDICT_ALLOW: return KGLOBALACCEL_ALLOW;
+    case VERDICT_DENY:
+    case VERDICT_SILENT_DENY: return KGLOBALACCEL_DENY;
+    case VERDICT_ASK: break;
+    }
+    if (server->locked || !server->prompt) return KGLOBALACCEL_DENY;
+    struct accel_question *question = calloc(1, sizeof(*question));
+    if (!question) return KGLOBALACCEL_DENY;
+    question->answer = answer;
+    question->pending = pending;
+    struct prompt_request request = {.caller = *caller, .call = call, .done = accel_question_done, .token = question};
+    snprintf(request.detail, sizeof(request.detail), "%s", detail ? detail : "");
+    prompt_ask(server, &request);
+    return KGLOBALACCEL_ASK;
 }
 
 // org.mytop.Carabiner.Displays: only the settings program this compositor started may change displays.
@@ -8374,9 +8614,10 @@ int main(int argc, char *argv[]) {
         const struct kglobalaccel_host_callbacks accel_callbacks = {
             .data = &server,
             .locked = global_shortcuts_locked,
-            .may_block = accel_may_block,
+            .access = accel_access,
         };
         server.caller_rules = caller_rules_create();
+        server.prompt = trusted_prompt_create(server.caller_rules);
         server.kglobalaccel = kglobalaccel_host_create(wl_display_get_event_loop(server.display), &accel_callbacks);
         kglobalaccel_host_set_trace(server.kglobalaccel, key_trace_enabled());
         struct wlr_data_control_manager_v1 *data_control = wlr_data_control_manager_v1_create(server.display);
@@ -8745,6 +8986,10 @@ cleanup:
     server.auto_rotate = NULL;
     form_factor_destroy(server.form_factor);
     server.form_factor = NULL;
+    // Questions still open are refused, and their bus calls answered, before the services that asked go away.
+    if (server.prompt_timer) wl_event_source_remove(server.prompt_timer);
+    trusted_prompt_destroy(server.prompt);
+    server.prompt = NULL;
     kglobalaccel_host_destroy(server.kglobalaccel);
     caller_rules_free(server.caller_rules);
     server.kglobalaccel = NULL;
