@@ -349,6 +349,7 @@ executable(
    'kwin_virtual_keyboard_dbus.c',
    'touch_edges.c',
    'cursor_theme.c', 'cursor_theme_runtime.c',
+   'touch_swipe.c',
    'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c', 'effects_gl.c', 'blur.c',
    effects_protocol_sources,
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
@@ -761,6 +762,15 @@ touch_edges_test = executable(
   include_directories: include_directories('.'),
 )
 test('touch-edges', touch_edges_test, timeout: 30)
+
+touch_swipe_test = executable(
+  'test-touch-swipe',
+  ['tests/test_touch_swipe.c', 'touch_swipe.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('touch-swipe', touch_swipe_test, timeout: 30)
 
 if systemd.found()
   screensaver_host_test = executable(

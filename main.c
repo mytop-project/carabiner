@@ -121,6 +121,7 @@
 #include "input_panel.h"
 #include "kwin_virtual_keyboard_dbus.h"
 #include "touch_edges.h"
+#include "touch_swipe.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
@@ -460,6 +461,7 @@ struct server {
     bool input_panel_visible;
     struct kwin_virtual_keyboard_dbus *kwin_virtual_keyboard;   // org.kde.KWin /VirtualKeyboard
     struct touch_edges touch_edges;           // KDE's touchscreen edge swipes (tracker #1018, 3.5)
+    struct touch_swipe touch_swipe;           // KDE's three-finger touchscreen swipes (tracker #1018, 3.5)
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
@@ -8148,6 +8150,43 @@ static void run_touch_edge(struct device *device, const struct touch_edge_bindin
     }
 }
 
+// KWin's three-finger touchscreen swipes (touch_swipe.c): left and right switch
+// the virtual desktop, the same way round as the touchpad swipe. When the third
+// finger lands the compositor takes every finger and cancels the apps' touches.
+static bool touch_swipe_begin(struct device *device, int32_t id, double lx, double ly) {
+    struct server *server = device->server;
+    if (server->locked || server->sleep_veil || server->touch_edges.tracking) {
+        touch_swipe_cancel(&server->touch_swipe);
+        return false;
+    }
+    const bool was_active = server->touch_swipe.active;
+    if (!touch_swipe_down(&server->touch_swipe, device, id, lx, ly)) {
+        return false;
+    }
+    if (!was_active) {
+        cancel_touches(server);
+        struct device *other;
+        wl_list_for_each(other, &server->devices, link) {
+            if (other->switcher_touch_active) {
+                other->switcher_touch_active = false;
+                if (server->switcher_device == other) cancel_switcher(server);
+            }
+        }
+    }
+    return true;
+}
+
+static void run_touch_swipe(struct server *server, enum touch_swipe_direction fired) {
+    if (server->locked) {
+        return;
+    }
+    if (fired == TOUCH_SWIPE_LEFT) {
+        select_workspace(server, server->workspace + 1, false);
+    } else if (fired == TOUCH_SWIPE_RIGHT && server->workspace > 0) {
+        select_workspace(server, server->workspace - 1, false);
+    }
+}
+
 static void touch_down(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_down);
     const struct wlr_touch_down_event *event = data;
@@ -8166,7 +8205,11 @@ static void touch_down(struct wl_listener *listener, void *data) {
         prompt_press(server, lx, ly);
         return;
     }
-    if (touch_edge_begin(device, event->touch_id, lx, ly)) return;
+    if (touch_swipe_begin(device, event->touch_id, lx, ly)) return;
+    if (touch_edge_begin(device, event->touch_id, lx, ly)) {
+        touch_swipe_cancel(&server->touch_swipe);
+        return;
+    }
     if (switcher_touch_begin(device, event->touch_id, event->time_msec, lx, ly)) return;
     struct wlr_surface *surface = NULL;
     struct wlr_scene_node *node = NULL;
@@ -8211,6 +8254,11 @@ static void touch_up(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_up);
     const struct wlr_touch_up_event *event = data;
     note_input_activity(device->server);
+    enum touch_swipe_direction swiped;
+    if (touch_swipe_up(&device->server->touch_swipe, device, event->touch_id, &swiped)) {
+        run_touch_swipe(device->server, swiped);
+        return;
+    }
     struct touch_edge_binding fired;
     if (touch_edges_up(&device->server->touch_edges, device, event->touch_id, &fired)) {
         run_touch_edge(device, &fired);
@@ -8238,6 +8286,14 @@ static void touch_motion(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_motion);
     const struct wlr_touch_motion_event *event = data;
     note_input_activity(device->server);
+    {
+        // The swipe follows every finger, so the travel counts from the third finger on.
+        double swipe_x, swipe_y;
+        if (touch_layout_coordinates(device, event->x, event->y, &swipe_x, &swipe_y)
+                && touch_swipe_motion(&device->server->touch_swipe, device, event->touch_id, swipe_x, swipe_y)) {
+            return;
+        }
+    }
     if (device->server->touch_edges.tracking) {
         // Every finger belongs to the edge swipe while it runs.
         double edge_x, edge_y;
@@ -8295,6 +8351,10 @@ static void cancel_device_touches(struct device *device) {
 static void touch_cancel(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_cancel);
     const struct wlr_touch_cancel_event *event = data;
+    if (device->server->touch_swipe.active) {
+        touch_swipe_cancel(&device->server->touch_swipe);
+        return;
+    }
     if (device->server->touch_edges.tracking) {
         touch_edges_cancel(&device->server->touch_edges);
         return;
@@ -8304,6 +8364,8 @@ static void touch_cancel(struct wl_listener *listener, void *data) {
         if (device->server->switcher_device == device) cancel_switcher(device->server);
         return;
     }
+    enum touch_swipe_direction ignored;
+    touch_swipe_up(&device->server->touch_swipe, device, event->touch_id, &ignored);   // forget the finger
     struct touch_contact *contact = find_touch(device, event->touch_id);
     if (contact) {
         cancel_touch(contact);
@@ -8328,6 +8390,7 @@ static void attach_touch_device(struct device *device) {
 
 static void detach_touch_device(struct device *device) {
     cancel_device_touches(device);
+    touch_swipe_cancel(&device->server->touch_swipe);   // it may hold this device's fingers
     wl_list_remove(&device->touch_down.link);
     wl_list_remove(&device->touch_up.link);
     wl_list_remove(&device->touch_motion.link);
