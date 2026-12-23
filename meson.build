@@ -738,6 +738,7 @@ test('input-panel', input_panel_test, timeout: 30)
 touch_edges_test = executable(
   'test-touch-edges',
   ['tests/test_touch_edges.c', 'touch_edges.c', 'screen_edges.c', 'kconfig_file.c'],
+  dependencies: [libm],
   c_args: test_c_args,
   include_directories: include_directories('.'),
 )
