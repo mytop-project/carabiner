@@ -69,6 +69,8 @@ jobs:
           show 'kwin-[^/]*/src/inputmethod\.h$'
           show 'virtualkeyboard_dbus\.(cpp|h)$'
           echo "===== touch edges and touchscreen gestures"
+          cat /src/kwin-*/src/screenedgegestures.cpp /src/kwin-*/src/screenedgegestures.h 2>/dev/null | head -400 || true
+          grep -n -A40 'SwipeGesture::\|TouchscreenSwipe\|minimumDelta\|distance' /src/kwin-*/src/gestures.cpp | head -250 || true
           grep -n -B3 -A25 'Touch\|touch\|Gesture\|gesture' /src/kwin-*/src/screenedge.cpp | head -400 || true
           grep -n -B2 -A30 'class SwipeGesture\|minimumDelta\|setMinimumFingerCount\|setStartGeometry\|DistanceThreshold\|minimumX' /src/kwin-*/src/gestures.cpp /src/kwin-*/src/gestures.h | head -300 || true
           grep -n -B5 -A40 'registerTouchscreenSwipeShortcut\|TouchscreenSwipe' /src/kwin-*/src/input.cpp /src/kwin-*/src/globalshortcuts.cpp | head -200 || true
