@@ -1,0 +1,22 @@
+#!/bin/bash
+# oqa-user-run NAME COMMAND [ARG...]
+# Start COMMAND in the test user's desktop session as a transient unit (oqa-NAME.service) of the user's
+# service manager, the way Plasma and Lavender start apps, with the session's display variables.
+set -euo pipefail
+name=$1
+shift
+user=tester
+env=$(systemctl --user -M "$user@" show-environment 2>/dev/null || true)
+wd=$(sed -n 's/^WAYLAND_DISPLAY=//p' <<<"$env")
+dp=$(sed -n 's/^DISPLAY=//p' <<<"$env")
+desk=$(sed -n 's/^XDG_CURRENT_DESKTOP=//p' <<<"$env")
+if [ -z "$wd" ]; then
+  # The manager was not told the display; fall back to the session's own socket (never a private one).
+  uid=$(id -u "$user")
+  wd=$(cd "/run/user/$uid" && ls -1 wayland-[0-9] 2>/dev/null | head -1 || true)
+  echo "oqa-user-run: WAYLAND_DISPLAY not in the user manager; using '$wd'" >&2
+fi
+args=(-E "WAYLAND_DISPLAY=$wd" -E QT_QPA_PLATFORM=wayland)
+[ -n "$dp" ] && args+=(-E "DISPLAY=$dp")
+[ -n "$desk" ] && args+=(-E "XDG_CURRENT_DESKTOP=$desk")
+exec systemd-run --user -M "$user@" --collect --quiet --unit="oqa-$name" "${args[@]}" -- "$@"

@@ -1,0 +1,105 @@
+# openQA for Lavender against stock KDE Plasma (tracker issues #1003, #1006, #1013): one Fedora 45 VM image with
+# both desktops installed side by side from Fedora and the Onii Rainbow unstable repository, then a real login
+# into each through Plasma Login, session health, an inventory of what each session offers, an app crash, lock
+# and unlock, and every Settings module opened one by one. Runs os-autoinst's isotovideo (the engine openQA's
+# workers run) with KVM on a GitHub-hosted runner; no openQA web server. Report-only: it fails only when the
+# KDE baseline itself cannot log in, which means the test rig is broken rather than Lavender.
+name: openQA Lavender vs KDE
+
+on:
+  push:
+    branches: [develop, "codetest-/**"]
+    paths:
+      - ".github/workflows/openqa.yml"
+      - "openqa/**"
+  workflow_dispatch:
+    inputs:
+      settings_limit:
+        description: "Open only this many Settings modules (0: all)"
+        required: false
+        default: "0"
+  workflow_run:
+    workflows: ["Fedora Unstable packages"]
+    types: [completed]
+    branches: [unstable]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openqa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  openqa:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    name: Fedora 45 VM, KDE and Lavender on one install
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            openqa
+            packaging/onii-rainbow-unstable.repo
+      - name: Free disk space and enable KVM
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          df -h / | tail -1
+          nproc; free -g | head -2
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils python3-pil >/dev/null
+          docker pull -q registry.opensuse.org/devel/openqa/containers/isotovideo:qemu-kvm
+      - name: Build the test image (Fedora 45 + KDE + Lavender)
+        run: openqa/prepare-image.sh "$RUNNER_TEMP/image" packaging/onii-rainbow-unstable.repo
+      - name: Image contents
+        if: always()
+        run: |
+          tail -n 60 "$RUNNER_TEMP/image/prep-serial.log" | sed 's/\x1b\[[0-9;]*m//g' || true
+          {
+            echo '### Test image'
+            echo '```'
+            grep -a -A20 'openQA image built' "$RUNNER_TEMP/image/prep-serial.log" | grep -av 'OQA_PREP' | head -20 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: openQA on KDE Plasma (baseline)
+        id: kde
+        continue-on-error: true
+        run: openqa/run-desktop.sh kde "$RUNNER_TEMP/image" "$RUNNER_TEMP/results/kde" SETTINGS_LIMIT="${{ inputs.settings_limit || '0' }}"
+      - name: openQA on Lavender
+        id: lavender
+        continue-on-error: true
+        run: openqa/run-desktop.sh lavender "$RUNNER_TEMP/image" "$RUNNER_TEMP/results/lavender" SETTINGS_LIMIT="${{ inputs.settings_limit || '0' }}"
+      - name: Report
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results" || true
+          python3 openqa/summarize.py "$RUNNER_TEMP/results" "$RUNNER_TEMP/report" >> "$GITHUB_STEP_SUMMARY" || true
+          for d in kde lavender; do
+            mkdir -p "$RUNNER_TEMP/report/$d"
+            cp "$RUNNER_TEMP/results/$d/autoinst-log.txt" "$RUNNER_TEMP/report/$d/" 2>/dev/null || true
+            cp -r "$RUNNER_TEMP/results/$d/testresults" "$RUNNER_TEMP/report/$d/" 2>/dev/null || true
+            cp -r "$RUNNER_TEMP/results/$d/ulogs" "$RUNNER_TEMP/report/$d/" 2>/dev/null || true
+            cp "$RUNNER_TEMP/results/$d/serial0" "$RUNNER_TEMP/report/$d/" 2>/dev/null || true
+          done
+          cp "$RUNNER_TEMP/image/prep-serial.log" "$RUNNER_TEMP/report/" 2>/dev/null || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: openqa-lavender-vs-kde
+          path: ${{ runner.temp }}/report
+          retention-days: 30
+      - name: Verdict
+        run: |
+          test "${{ steps.kde.outcome }}" = success || grep -q 'login.*pass' <(grep -h . "$RUNNER_TEMP"/results/kde/guest/oqa/results.tsv 2>/dev/null) || {
+            echo "The KDE baseline did not log in: the test rig is broken, not (only) Lavender." >&2
+            exit 1
+          }
+          echo "KDE baseline logged in; Lavender results are in the report (report-only)."

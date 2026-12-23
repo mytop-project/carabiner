@@ -1,0 +1,32 @@
+# Is the logged-in session healthy: compositor, shell, the user's login bus, the desktop portal and the
+# graphical session target (the #1006 failures), and no crashes so far.
+use Mojo::Base 'basetest', -signatures;
+use testapi;
+use rainbowutils;
+
+sub check ($name, $cmd, $detail) {
+    my $rc = script_run("( $cmd )", timeout => 60);
+    record_row($name, $rc == 0 ? 'pass' : 'fail', $detail);
+}
+
+sub run ($self) {
+    root_console();
+    my $comp = compositor_name();
+    check('compositor running', "pgrep -u tester -x $comp", $comp);
+    check('shell running', 'pgrep -u tester -x plasmashell', 'plasmashell');
+    check('login bus up', 'busctl --user -M tester@ list --no-legend >/dev/null', 'busctl on the user bus');
+    check('desktop portal active', 'systemctl --user -M tester@ is-active -q xdg-desktop-portal.service', 'xdg-desktop-portal.service');
+    check('graphical-session.target active', 'systemctl --user -M tester@ is-active -q graphical-session.target', '');
+    my $cores = script_output('coredumpctl list --no-legend 2>/dev/null | wc -l', proceed_on_failure => 1);
+    $cores =~ s/\s+//g;
+    record_row('no crashes since boot', $cores eq '0' ? 'pass' : 'fail', "$cores core dumps");
+    script_run 'coredumpctl list --no-legend > /var/tmp/oqa/coredumps.txt 2>&1';
+    my $fds = script_output(q{journalctl -b --no-pager | grep -c 'Too many open files'; true}, proceed_on_failure => 1);
+    $fds =~ s/\s+//g;
+    record_row('bus broker never ran out of descriptors', $fds eq '0' ? 'pass' : 'fail', "$fds 'Too many open files' lines");
+    script_run 'ps -u tester -o pid,comm,args --no-headers | cut -c1-300 > /var/tmp/oqa/processes.txt';
+}
+
+sub test_flags ($self) { {fatal => 0} }
+
+1;

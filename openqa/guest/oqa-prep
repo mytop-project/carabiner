@@ -1,0 +1,32 @@
+#!/bin/bash
+# Runs once in the guest on first boot (cloud-init). Installs both desktops on one system.
+set -uo pipefail
+fail() { echo "OQA_PREP_RESULT=fail $*"; exit 1; }
+echo "OQA_PREP: start $(date -u +%FT%TZ)"
+dnf -y --setopt=max_parallel_downloads=10 install @kde-desktop-environment || fail 'dnf install @kde-desktop-environment'
+dnf -y install onii-lavender-desktop plasma-login-manager wayland-utils || fail 'dnf install onii-lavender-desktop'
+# The first-run wizard would sit in front of the first KDE login.
+dnf -y remove plasma-setup >/dev/null 2>&1 || true
+unit=$(rpm -ql plasma-login-manager | grep -E '/systemd/system/[^/]+\.service$' | head -1)
+test -n "$unit" || fail 'no Plasma Login service unit'
+systemctl disable sddm.service gdm.service >/dev/null 2>&1 || true
+systemctl enable --force "$(basename "$unit")" || fail "systemctl enable $unit"
+systemctl set-default graphical.target
+# Tests take longer than the default idle times: no sleep, no automatic screen lock or screen off.
+systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+install -d -o tester -g tester /home/tester/.config
+printf '[Daemon]\nAutolock=false\nLockOnResume=false\n' > /home/tester/.config/kscreenlockerrc
+printf '[AC][Display]\nDimDisplayWhenIdle=false\nTurnOffDisplayWhenIdle=false\n[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n' > /home/tester/.config/powerdevilrc
+chown tester:tester /home/tester/.config/*
+{
+  echo "openQA image built $(date -u +%FT%TZ)"
+  echo "display manager unit: $(basename "$unit")"
+  rpm -q onii-lavender-desktop lavender-session onii-carabiner lavender-workspace onii-lavender-settings \
+    plasma-workspace kwin plasma-login-manager qt6-qtbase kernel
+} > /etc/oqa-image.txt 2>&1
+cat /etc/oqa-image.txt
+dnf -q repoquery --installed --qf '%{name} %{version}-%{release}\n' | sort > /etc/oqa-packages.txt
+touch /etc/cloud/cloud-init.disabled
+sync
+echo "OQA_PREP: done $(date -u +%FT%TZ)"
+echo "OQA_PREP_RESULT=ok"
