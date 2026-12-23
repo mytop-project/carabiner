@@ -8,7 +8,7 @@
 set -uo pipefail
 out=$1
 mkdir -p "$out"
-debug='^\[ *[0-9]+\.[0-9]+\] '
+debug='^\[[0-9:. ]+\] '
 : > "$out/session-logs.txt"
 : > "$out/wayland-protocol-error.txt"
 find /home/tester \( -name 'lavender-session.log*' -o -name 'wayland-session.log' \) -type f 2>/dev/null | sort |
@@ -23,7 +23,7 @@ while read -r f; do
     obj=$(sed -n "$((line > 5 ? line - 5 : 1)),$((line + 5))p" "$f" | sed -n 's/.*invalid object \([0-9]*\).*/\1/p' | head -1)
     if [ -n "$obj" ]; then
       printf -- '-- protocol lines naming object %s before the error (last 60)\n' "$obj"
-      head -n "$line" "$f" | grep -anE "$debug" | grep -aE "@$obj[.(]|@$obj\$|delete_id\($obj\)|new id [a-z_0-9]+@$obj[,)]" | tail -n 60
+      head -n "$line" "$f" | grep -anE "$debug" | grep -aE "[@#]$obj[.(,)]|[@#]$obj\$|delete_id\($obj\)" | tail -n 60
     fi
     printf -- '-- the 150 protocol lines before the error\n'
     head -n "$line" "$f" | grep -aE "$debug" | tail -n 150
