@@ -4545,7 +4545,7 @@ static uint32_t session_layout_now(struct server *server) {
 static bool capture_session_state(struct window *window, struct session_window_state *state) {
     *state = (struct session_window_state){0};
     // The floating box, also while maximized, fullscreen or tiled: `restored` holds it then.
-    const bool floating = !window->maximized && !window->fullscreen && !window->tiled;
+    const bool floating = !window->maximized && !window->fullscreen && !window->tile_mode;
     const struct wlr_box box = floating ? window_layout_box(window) : window->restored;
     state->has_box = box.width > 0 && box.height > 0;
     if (state->has_box) {
@@ -4637,7 +4637,7 @@ static void session_owner(void *data, struct wl_client *client, char *out, size_
 
 static void *session_toplevel(void *data, struct wl_resource *resource) {
     (void)data;
-    return wlr_xdg_toplevel_try_from_resource(resource);
+    return wlr_xdg_toplevel_from_resource(resource);
 }
 
 static bool session_committed(void *data, void *toplevel) {
