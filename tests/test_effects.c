@@ -173,6 +173,38 @@ static void test_timeline(void) {
     CHECK(effects_timeline_done(&timeline, 0));
 }
 
+static void test_blur(void) {
+    struct effects_blur_params p;
+    effects_blur_params(1, &p);
+    CHECK(p.iterations == 1 && NEAR(p.offset, 1.5) && p.expand == 10);
+    effects_blur_params(2, &p);
+    CHECK(p.iterations == 1 && NEAR(p.offset, 2.0));
+    effects_blur_params(3, &p);
+    CHECK(p.iterations == 2 && NEAR(p.offset, 2.5) && p.expand == 20);
+    effects_blur_params(5, &p);
+    CHECK(p.iterations == 3 && fabs(p.offset - 2.6) < 1e-5 && p.expand == 50);
+    effects_blur_params(15, &p);   // KDE's default
+    CHECK(p.iterations == 4 && NEAR(p.offset, 8.0) && p.expand == 150);
+    effects_blur_params(99, &p);
+    CHECK(p.iterations == 4);
+    effects_blur_params(10, &p);
+    CHECK(p.iterations == 4 && fabs(p.offset - (3.0 + 5.0 / 6.0)) < 1e-5);
+
+    float m[9], o[3];
+    effects_saturation_matrix(1.0, m);
+    for (int i = 0; i < 9; i++) CHECK(NEAR(m[i], (i % 4) == 0 ? 1.0 : 0.0));
+    effects_saturation_matrix(0.0, m);
+    CHECK(NEAR(m[0], 0.2126) && NEAR(m[3], 0.2126) && NEAR(m[1], 0.7152));
+    effects_contrast_matrix(1.0, 1.0, 1.0, m, o);
+    for (int i = 0; i < 9; i++) CHECK(NEAR(m[i], (i % 4) == 0 ? 1.0 : 0.0));
+    CHECK(NEAR(o[0], 0) && NEAR(o[1], 0) && NEAR(o[2], 0));
+    // Lower contrast pulls towards mid grey; mid grey stays.
+    effects_contrast_matrix(0.5, 1.0, 1.0, m, o);
+    CHECK(NEAR(m[0] * 0.5 + o[0], 0.5) && NEAR(m[0] * 1.0 + o[0], 0.75));
+    effects_contrast_matrix(1.0, 0.5, 1.0, m, o);
+    CHECK(NEAR(m[0], 0.5) && NEAR(o[0], 0));
+}
+
 int main(void) {
     test_names();
     test_defaults();
@@ -181,6 +213,7 @@ int main(void) {
     test_geometry();
     test_spring();
     test_timeline();
+    test_blur();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

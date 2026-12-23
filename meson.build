@@ -298,6 +298,22 @@ session_restore_sources = ['session_restore.c', 'session_management.c', session_
   session_management_code, xdg_shell_code]
 
 libm = cc.find_library('m', required: false)
+# KDE's blur and background contrast protocols (plasma-wayland-protocols), for piece F's blur.
+effects_protocol_sources = []
+foreach name : ['kde-blur', 'kde-contrast']
+  effects_protocol_sources += custom_target(
+    name + '-server-header',
+    input: files('protocols/' + name + '.xml'),
+    output: name + '-server-protocol.h',
+    command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+  )
+  effects_protocol_sources += custom_target(
+    name + '-code',
+    input: files('protocols/' + name + '.xml'),
+    output: name + '-protocol.c',
+    command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+  )
+endforeach
 # The accessibility pass (zoom, invert, colour correction) draws with GLES through wlroots' GLES2 renderer.
 egl = dependency('egl', required: false)
 glesv2 = dependency('glesv2', required: false)
@@ -321,7 +337,8 @@ executable(
    'input_method_launch.c',
    'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
    'kwin_virtual_keyboard_dbus.c',
-   'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c',
+   'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c', 'effects_gl.c', 'blur.c',
+   effects_protocol_sources,
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers

@@ -121,6 +121,7 @@
 #include "effects_scene.h"
 #include "a11y_effects.h"
 #include "a11y_render.h"
+#include "blur.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -257,6 +258,7 @@ struct server {
     struct wlr_scene_tree *layers[SCENE_LAYER_COUNT];
     struct effects_scene *effects;   // window and desktop animations (piece F)
     struct a11y_render *a11y_render; // zoom, magnifier, invert, colour correction, visual bell
+    struct blur_manager *blur;        // KDE blur and background contrast behind panels and popups
     struct a11y_settings a11y_settings;
     struct a11y_state a11y;
     uint32_t a11y_swallowed[8];
@@ -1162,7 +1164,19 @@ static void a11y_load_settings(struct server *server) {
 
 static void effects_loaded_changed(void *data, enum effect_id id) {
     (void)id;
-    a11y_load_settings(data);
+    struct server *server = data;
+    a11y_load_settings(server);
+    blur_manager_refresh(server->blur);
+}
+
+static bool blur_effect_loaded(void *data, enum effect_id id) {
+    const struct server *server = data;
+    return server->effects && effects_scene_is_loaded(server->effects, id);
+}
+
+static const struct effects_config *blur_effects_config(void *data) {
+    const struct server *server = data;
+    return server->effects ? effects_scene_config(server->effects) : NULL;
 }
 
 // Zoom and invert keys (KWin's defaults: Meta+= / Meta++, Meta+-, Meta+0, Ctrl+Meta+I). Their
@@ -1216,6 +1230,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
         output->lock_frame_pending = true;
         output->lock_frame_seq = output->handle->commit_seq + 1;
     }
+    blur_manager_output_frame(output->server->blur, output->handle);
     struct a11y_frame a11y_frame;
     build_a11y_frame(output, &a11y_frame);
     bool committed;
@@ -10674,6 +10689,10 @@ int main(int argc, char *argv[]) {
     server.a11y_render = a11y_render_create(server.renderer, server.allocator);
     a11y_state_init(&server.a11y, server.effects ? effects_scene_config(server.effects)->zoom_initial : 1.0);
     a11y_load_settings(&server);
+    {
+        const struct blur_host blur_host = {.data = &server, .loaded = blur_effect_loaded, .config = blur_effects_config};
+        server.blur = blur_manager_create(server.display, server.renderer, server.allocator, server.scene, &blur_host);
+    }
     if (server.effects) effects_scene_set_changed_handler(server.effects, effects_loaded_changed, &server);
 
     {
@@ -11361,6 +11380,8 @@ cleanup:
     if (server.cursor_theme) {
         wlr_xcursor_manager_destroy(server.cursor_theme);
     }
+    blur_manager_destroy(server.blur);
+    server.blur = NULL;
     a11y_render_destroy(server.a11y_render);
     server.a11y_render = NULL;
     effects_scene_destroy(server.effects);
