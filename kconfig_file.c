@@ -153,6 +153,58 @@ bool kconfig_file_value(const char *path, const char *group, const char *key, ch
     return found;
 }
 
+char *kconfig_text_without_value(const char *text, const char *group, const char *key) {
+    if (!group || !key) return NULL;
+    if (!text) text = "";
+    char *out = malloc(strlen(text) + 1);
+    if (!out) return NULL;
+    size_t used = 0;
+    bool in_group = false;
+    for (const char *line = text; *line;) {
+        const char *newline = strchr(line, '\n');
+        const char *end = newline ? newline : line + strlen(line);
+        const char *next = newline ? newline + 1 : end;
+        const char *value_start, *value_end;
+        if (is_any_group_line(line, end)) {
+            in_group = is_group_line(line, end, group);
+        } else if (in_group && is_key_line(line, end, key, &value_start, &value_end)) {
+            line = next;
+            continue;
+        }
+        memcpy(out + used, line, (size_t)(next - line));
+        used += (size_t)(next - line);
+        line = next;
+    }
+    out[used] = '\0';
+    return out;
+}
+
+char *kconfig_file_read(const char *path) {
+    struct stat existing;
+    if (!path || stat(path, &existing) != 0 || existing.st_size > KCONFIG_MAX_FILE) return NULL;
+    return read_all(path);
+}
+
+bool kconfig_file_write(const char *path, const char *text) {
+    if (!path || !text || strlen(text) > KCONFIG_MAX_FILE) return false;
+    struct stat existing;
+    const bool exists = stat(path, &existing) == 0;
+    char temp[4096];
+    if (snprintf(temp, sizeof(temp), "%s.XXXXXX", path) >= (int)sizeof(temp)) return false;
+    const int fd = mkstemp(temp);
+    if (fd < 0) return false;
+    fchmod(fd, exists ? (existing.st_mode & 07777) : 0600);
+    const size_t length = strlen(text);
+    bool ok = write(fd, text, length) == (ssize_t)length;
+    ok = fsync(fd) == 0 && ok;
+    ok = close(fd) == 0 && ok;
+    if (!ok || rename(temp, path) != 0) {
+        unlink(temp);
+        return false;
+    }
+    return true;
+}
+
 bool kconfig_file_set_value(const char *path, const char *group, const char *key, const char *value) {
     if (!path || strchr(value, '\n') || strchr(key, '=') || strchr(key, '\n')) return false;
     struct stat existing;
@@ -163,25 +215,7 @@ bool kconfig_file_set_value(const char *path, const char *group, const char *key
     char *updated = kconfig_text_with_value(text, group, key, value);
     free(text);
     if (!updated) return false;
-    char temp[4096];
-    if (snprintf(temp, sizeof(temp), "%s.XXXXXX", path) >= (int)sizeof(temp)) {
-        free(updated);
-        return false;
-    }
-    const int fd = mkstemp(temp);
-    if (fd < 0) {
-        free(updated);
-        return false;
-    }
-    fchmod(fd, exists ? (existing.st_mode & 07777) : 0600);
-    const size_t length = strlen(updated);
-    bool ok = write(fd, updated, length) == (ssize_t)length;
-    ok = fsync(fd) == 0 && ok;
-    ok = close(fd) == 0 && ok;
+    const bool ok = kconfig_file_write(path, updated);
     free(updated);
-    if (!ok || rename(temp, path) != 0) {
-        unlink(temp);
-        return false;
-    }
-    return true;
+    return ok;
 }

@@ -335,7 +335,12 @@ toggles fullscreen. Dragging a window against the left or right edge tiles it to
 that half, near a corner to the quarter, against the top edge maximizes
 (`[Windows] ElectricBorderTiling`, `ElectricBorderMaximize`,
 `ElectricBorderCornerRatio` in kwinrc). Dragging or resizing a tiled window
-frees it. Night Light follows the `[NightColor]` group of `~/.config/kwinrc`
+frees it. Meta+left drag moves a window, Meta+middle click raises or lowers it,
+Meta+right drag resizes it (kwinrc `[MouseBindings]`), and the focus policy,
+click raise and auto raise follow kwinrc `[Windows]`, as KDE's Window Behavior
+page writes them. Screen edges and hot corners follow kwinrc `[ElectricBorders]`
+(Show Desktop, Lock Screen, KRunner, Application Launcher), with KWin's delay,
+one-pixel resistance and cooldown. Night Light follows the `[NightColor]` group of `~/.config/kwinrc`
 (`Active`, `Mode` 0 constant or 1 day and night, `DayTemperature`,
 `NightTemperature`) and is applied as a gamma ramp on every output that has
 one. Carabiner serves `org.kde.KWin.NightLight` (`inhibit`, `uninhibit`,
@@ -444,6 +449,30 @@ reply: window effects, `ScreenShot2`, `VirtualKeyboard`, the input-device and
 virtual-desktop interfaces, `showDesktop`, `Session`, `NightLight`. A program
 that skips a feature when the name is missing will now try it and fail instead.
 As with the shortcut service, the name is not claimed when it is already owned.
+
+Since tracker #1017 piece H the facade also has KWin's `/Effects`
+(`org.kde.kwin.Effects`, answered from the compositor's own effects),
+`/Compositor` (`org.kde.kwin.Compositing`: compositing is always on) and
+`/Session` (`org.kde.KWin.Session`: state and session names are kept; `quit`
+and `closeWaylandWindows` are refused for every caller on the bus).
+
+#### Screenshots for KDE tools (`org.kde.KWin.ScreenShot2`)
+
+Spectacle and other KDE tools take screenshots through
+`org.kde.KWin.ScreenShot2` (`/org/kde/KWin/ScreenShot2`, version 4): the
+workspace, one screen, the active screen, an area, the active window or a
+window by the id an earlier capture returned. The picture comes back as KWin's
+raw premultiplied ARGB32 through the caller's pipe. Only a program whose
+executable and folder belong to root, and that a root-owned desktop file in
+`/usr/share/applications` or `/usr/local/share/applications` lists with
+`X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2` (Spectacle's
+does), may call it, and never while the session is locked; everyone else gets
+`org.kde.KWin.ScreenShot2.Error.NoAuthorized`. The compositor never handles
+pixels: it plans the picture and runs `mytop-screenshot --raw` on a private
+connection that alone sees the capture protocols. A window is drawn alone from
+its own surfaces, so nothing on top of it shows.
+`CaptureInteractive` answers `Cancelled` for now and `hide-caller-windows` is
+not honoured yet.
 
 ### Portal output capture prerequisite
 
