@@ -7,8 +7,8 @@
 // (tools/mytop-screenshot.c, raw mode) on a private Wayland connection that alone sees the capture globals created
 // here, and hands it the caller's pipe. The helper draws the picture the compositor planned and reports its size;
 // the D-Bus reply goes out on that report and only then does the helper write the pixels, as KWin does. Calls run one
-// at a time from a short queue. A window is captured from a private scene holding only that window's surfaces, so
-// nothing on top of it shows.
+// at a time from a short queue. A window is drawn alone, from its own surfaces, into an offscreen buffer for the
+// helper, so nothing on top of it shows.
 //
 // Not done yet: CaptureInteractive answers Cancelled (it needs a pick by click in the input path), and
 // hide-caller-windows is not honoured, so the service reports version 4.

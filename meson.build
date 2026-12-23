@@ -298,15 +298,19 @@ session_restore_sources = ['session_restore.c', 'session_management.c', session_
   session_management_code, xdg_shell_code]
 
 libm = cc.find_library('m', required: false)
+# The accessibility pass (zoom, invert, colour correction) draws with GLES through wlroots' GLES2 renderer.
+egl = dependency('egl', required: false)
+glesv2 = dependency('glesv2', required: false)
+gles_args = egl.found() and glesv2.found() ? ['-DMYTOP_HAVE_GLES'] : []
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 decoration_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-decoration'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
-window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c')
+window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c')
 
 executable(
   'mytop-compositor',
-  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'overview.c', 'overview_layout.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'virtual_desktops.c', 'kwin_virtual_desktops.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
@@ -319,15 +323,15 @@ executable(
    'input_method_launch.c',
    'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
    'kwin_virtual_keyboard_dbus.c',
-   'effects.c', 'effects_scene.c',
+   'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
    + window_policy_sources
    + kde_output_server_headers + kde_output_code + private_server_headers + private_code
    + session_restore_sources,
-  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm],
-  c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
+  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm, egl, glesv2],
+  c_args: gles_args + ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
     '-DLAUNCH_ICON_HELPER="' + launch_icon_helper_path + '"',
     '-DDECORATION_HELPER="' + decoration_helper_path + '"'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : [])
     + (libinput.found() ? ['-DMYTOP_HAVE_LIBINPUT'] : []),
@@ -424,6 +428,23 @@ window_thumbnails_test = executable(
   include_directories: include_directories('.'),
 )
 test('window-thumbnails-geometry', window_thumbnails_test, timeout: 30)
+overview_layout_test = executable(
+  'test-overview-layout',
+  ['tests/test_overview_layout.c', 'overview_layout.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('overview-expo-layout', overview_layout_test, timeout: 30)
+overview_test = executable(
+  'test-overview',
+  ['tests/test_overview.c', 'overview.c', 'overview_layout.c', 'window_switcher.c', 'window_thumbnails.c',
+   'kconfig_file.c'],
+  dependencies: [wayland_server, wlroots, libdrm, pangocairo, xkbcommon, libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('overview-modes-and-input', overview_test, timeout: 30)
 plasma_shell_test = executable(
   'test-plasma-shell',
   ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_client_header, plasma_shell_code],
@@ -790,3 +811,19 @@ screen_edges_test = executable(
   include_directories: include_directories('.'),
 )
 test('screen-edges', screen_edges_test, timeout: 30)
+a11y_effects_test = executable(
+  'test-a11y-effects',
+  ['tests/test_a11y_effects.c', 'a11y_effects.c', 'kconfig_file.c'],
+  dependencies: [libm, xkbcommon],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('a11y-effects', a11y_effects_test, timeout: 30)
+
+window_rules_test = executable(
+  'test-window-rules',
+  ['tests/test_window_rules.c', 'window_rules.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('window-rules', window_rules_test, timeout: 30)

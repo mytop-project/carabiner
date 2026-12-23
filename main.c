@@ -124,7 +124,10 @@
 #include "tiling.h"
 #include "window_options.h"
 #include "screen_edges.h"
+#include "window_rules.h"
 #include "effects_scene.h"
+#include "a11y_effects.h"
+#include "a11y_render.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -141,6 +144,7 @@
 #include "virtual_desktops.h"
 #include "workspace_server.h"
 #include "window_switcher.h"
+#include "overview.h"
 #include <wlr/types/wlr_buffer.h>
 
 struct window;
@@ -259,6 +263,17 @@ struct server {
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_scene_tree *layers[SCENE_LAYER_COUNT];
     struct effects_scene *effects;   // window and desktop animations (piece F)
+    struct a11y_render *a11y_render; // zoom, magnifier, invert, colour correction, visual bell
+    struct a11y_settings a11y_settings;
+    struct a11y_state a11y;
+    uint32_t a11y_swallowed[8];
+    size_t a11y_swallowed_count;
+    // Overview, Present Windows and Grid View (piece C): buttons pressed while it was open, whose releases
+    // stay with it, and the four-finger touchpad swipe that opens it.
+    struct overview *overview;
+    uint32_t overview_buttons;
+    bool overview_swipe;
+    double overview_swipe_dy;
     struct wlr_cursor *cursor;
     struct wlr_relative_pointer_manager_v1 *relative_pointer;
     struct wlr_pointer_constraints_v1 *pointer_constraints;
@@ -302,6 +317,8 @@ struct server {
     struct wl_event_source *switcher_delay;
     struct window *switcher_lit;
     bool switcher_lit_forced;
+    struct window *switcher_hidden[SWITCHER_MAX_HIDDEN];
+    size_t switcher_hidden_count;
     struct window *front_fullscreen;
     struct window *grabbed_window;
     double move_offset_x, move_offset_y;
@@ -369,6 +386,8 @@ struct server {
     bool focus_without_raise;
     // Pointer screen edges and hot corners from kwinrc (screen_edges.h).
     struct screen_edges screen_edges;
+    // Window rules from kwinrulesrc (window_rules.h), read with the other window settings.
+    struct window_rules window_rules;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -534,6 +553,7 @@ struct device {
     struct wl_list link;
     uint32_t swallowed_shortcuts;
     uint32_t switching_swallowed; // piece C's keys (switching_shortcut) whose release is the compositor's
+    uint8_t overview_keys[32];    // keys pressed while the overview was open, whose releases stay with it
     bool touch_output_unavailable;
     bool switcher_touch_active, switcher_touch_picking, switcher_touch_invalid, switcher_touch_moved;
     int32_t switcher_touch_id;
@@ -631,6 +651,8 @@ struct window {
     // Keep above / keep below others (KWin's "Keep Above Others", "Keep Below Others"): only reorders windows
     // among themselves, never above panels, fullscreen, the capture indicator, the prompt or the lock screen.
     bool keep_above, keep_below;
+    // Set by window rules: kept off the task manager, or not closed by the window manager's own close actions.
+    bool skip_taskbar, not_closeable;
     bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
@@ -1002,26 +1024,28 @@ static void clear_pointer_constraint(struct server *server) {
     wlr_pointer_constraint_v1_send_deactivated(constraint);
 }
 
-static void set_buffer_opacity(struct wlr_scene_buffer *buffer, int sx, int sy, void *data) {
-    (void)sx;
-    (void)sy;
-    wlr_scene_buffer_set_opacity(buffer, *(const float *)data);
-}
-
 // Highlight Windows (KWin's highlightwindow effect, ghost opacity 0): while the switcher is up only the
-// selected window shows, even when it is minimized. NULL puts every window back.
+// selected window shows, even when it is minimized. Other windows are hidden, not faded, so the effects'
+// own overlays (dim inactive) go with them. NULL puts every window back as it was.
 static void highlight_switcher_window(struct server *server, struct window *selected) {
-    if (server->switcher_lit_forced && server->switcher_lit && server->switcher_lit != selected) {
+    for (size_t i = 0; i < server->switcher_hidden_count; i++) {
+        wlr_scene_node_set_enabled(&server->switcher_hidden[i]->tree->node, true);
+    }
+    server->switcher_hidden_count = 0;
+    if (server->switcher_lit_forced && server->switcher_lit) {
         wlr_scene_node_set_enabled(&server->switcher_lit->tree->node, false);
     }
-    if (server->switcher_lit != selected) server->switcher_lit_forced = false;
+    server->switcher_lit_forced = false;
     server->switcher_lit = selected;
+    if (!selected) return;
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        const float opacity = !selected || window == selected ? 1.0f : 0.0f;
-        wlr_scene_node_for_each_buffer(&window->tree->node, set_buffer_opacity, (void *)&opacity);
+        if (window == selected || !window->tree->node.enabled
+                || server->switcher_hidden_count == SWITCHER_MAX_HIDDEN) continue;
+        wlr_scene_node_set_enabled(&window->tree->node, false);
+        server->switcher_hidden[server->switcher_hidden_count++] = window;
     }
-    if (selected && !selected->tree->node.enabled) {
+    if (!selected->tree->node.enabled) {
         wlr_scene_node_set_enabled(&selected->tree->node, true);
         server->switcher_lit_forced = true;
     }
@@ -1048,6 +1072,14 @@ static void cancel_switcher(struct server *server) {
 
 static void cancel_switcher_for_window(struct window *window) {
     struct server *server = window->server;
+    // A window hidden by Highlight Windows that goes away is simply forgotten.
+    for (size_t i = 0; i < server->switcher_hidden_count; i++) {
+        if (server->switcher_hidden[i] == window) {
+            server->switcher_hidden[i] = server->switcher_hidden[--server->switcher_hidden_count];
+            break;
+        }
+    }
+    if (server->switcher_lit == window) cancel_switcher(server);
     for (size_t i = 0; i < server->switcher_count; i++) {
         if (server->switcher_windows[i] == window) {
             cancel_switcher(server);
@@ -1057,6 +1089,7 @@ static void cancel_switcher_for_window(struct window *window) {
 }
 
 static void cancel_layout_gestures(struct server *server) {
+    overview_close(server->overview);
     cancel_switcher(server);
     clear_pointer_constraint(server);
     cancel_touches(server);
@@ -1107,6 +1140,106 @@ static void acknowledge_lock(struct server *server) {
     wlr_session_lock_v1_send_locked(server->lock);
 }
 
+static int64_t a11y_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void schedule_all_frames(struct server *server) {
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->handle->enabled) wlr_output_schedule_frame(output->handle);
+    }
+}
+
+// What the accessibility pass draws on this output (a11y_effects.h); keeps frames coming while
+// the zoom animates or the visual bell flashes.
+static void build_a11y_frame(struct output *output, struct a11y_frame *frame) {
+    struct server *server = output->server;
+    const int64_t now = a11y_now_ms();
+    const bool animating = a11y_update(&server->a11y, &server->a11y_settings, now);
+    struct wlr_box box, all;
+    wlr_output_layout_get_box(server->layout, output->handle, &box);
+    wlr_output_layout_get_box(server->layout, NULL, &all);
+    a11y_build_frame(&server->a11y, &server->a11y_settings,
+        (struct a11y_rect){box.x, box.y, box.width, box.height}, (struct a11y_rect){all.x, all.y, all.width, all.height},
+        (int)output->handle->transform, (struct a11y_point){server->cursor->x, server->cursor->y}, now, frame);
+    if (animating || now < server->a11y.bell_until_ms) wlr_output_schedule_frame(output->handle);
+}
+
+// Settings for zoom, magnifier, invert and colour correction from the effects state (kwinrc,
+// or loadEffect/unloadEffect), and the visual bell from kaccessrc.
+static void a11y_load_settings(struct server *server) {
+    struct a11y_settings settings;
+    a11y_settings_defaults(&settings);
+    if (server->effects) {
+        const struct effects_config *config = effects_scene_config(server->effects);
+        settings.zoom = effects_scene_is_loaded(server->effects, EFFECT_ZOOM);
+        settings.magnifier = effects_scene_is_loaded(server->effects, EFFECT_MAGNIFIER);
+        settings.colorblind = effects_scene_is_loaded(server->effects, EFFECT_COLORBLINDNESS);
+        settings.invert = effects_scene_is_loaded(server->effects, EFFECT_INVERT);
+        settings.zoom_factor = config->zoom_factor;
+        settings.tracking = config->zoom_tracking;
+        settings.lens_width = config->magnifier_width;
+        settings.lens_height = config->magnifier_height;
+        settings.colorblind_mode = config->colorblind_mode;
+        settings.colorblind_intensity = config->colorblind_intensity;
+        settings.duration_factor = config->duration_factor;
+    }
+    char *kaccessrc = effects_config_text("kaccessrc");
+    a11y_settings_parse_bell(&settings, kaccessrc);
+    free(kaccessrc);
+    if (!settings.zoom && !settings.magnifier) {
+        server->a11y.zoom = server->a11y.target = server->a11y.source = 1.0;
+    }
+    if (!settings.invert) server->a11y.inverted = false;
+    server->a11y_settings = settings;
+    schedule_all_frames(server);
+}
+
+static void effects_loaded_changed(void *data, enum effect_id id) {
+    (void)id;
+    a11y_load_settings(data);
+}
+
+// Zoom and invert keys (KWin's defaults: Meta+= / Meta++, Meta+-, Meta+0, Ctrl+Meta+I). Their
+// releases are swallowed too, so the focused client never sees half a shortcut.
+static bool a11y_key(struct device *device, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    struct server *server = device->server;
+    for (size_t i = 0; i < server->a11y_swallowed_count; i++) {
+        if (server->a11y_swallowed[i] != event->keycode) continue;
+        if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+            server->a11y_swallowed[i] = server->a11y_swallowed[--server->a11y_swallowed_count];
+        }
+        return true;
+    }
+    if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED || !keyboard->keymap || !keyboard->xkb_state
+            || !a11y_render_available(server->a11y_render)) {
+        return false;
+    }
+    const xkb_keycode_t code = event->keycode + 8;
+    const xkb_layout_index_t layout = xkb_state_key_get_layout(keyboard->xkb_state, code);
+    const xkb_keysym_t *symbols = NULL;
+    const int count = xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, layout, 0, &symbols);
+    const uint32_t keysym = count > 0 ? symbols[0] : 0;
+    // A11Y_MOD_* use wlroots' modifier bit values.
+    const enum a11y_action action = a11y_shortcut(wlr_keyboard_get_modifiers(keyboard), keysym);
+    const struct a11y_settings *settings = &server->a11y_settings;
+    if (action == A11Y_ACTION_NONE || (action == A11Y_ACTION_INVERT && !settings->invert)
+            || (action != A11Y_ACTION_INVERT && !settings->zoom && !settings->magnifier)) {
+        return false;
+    }
+    a11y_apply(&server->a11y, settings, action, (struct a11y_point){server->cursor->x, server->cursor->y},
+        a11y_now_ms());
+    if (server->a11y_swallowed_count < sizeof(server->a11y_swallowed) / sizeof(server->a11y_swallowed[0])) {
+        server->a11y_swallowed[server->a11y_swallowed_count++] = event->keycode;
+    }
+    schedule_all_frames(server);
+    return true;
+}
+
 static void output_frame(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, frame);
@@ -1121,7 +1254,15 @@ static void output_frame(struct wl_listener *listener, void *data) {
         output->lock_frame_pending = true;
         output->lock_frame_seq = output->handle->commit_seq + 1;
     }
-    if (view && wlr_scene_output_commit(view, NULL)) {
+    struct a11y_frame a11y_frame;
+    build_a11y_frame(output, &a11y_frame);
+    bool committed;
+    if (view && a11y_render_wants(output->server->a11y_render, view, output->handle, &a11y_frame)) {
+        committed = a11y_render_commit(output->server->a11y_render, view, output->handle, &a11y_frame);
+    } else {
+        committed = view && wlr_scene_output_commit(view, NULL);
+    }
+    if (committed) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         wlr_scene_output_send_frame_done(view, &now);
@@ -2607,6 +2748,7 @@ static void stop_volume_repeat(struct server *server) {
 }
 
 static void set_locked(struct server *server, bool locked) {
+    overview_close(server->overview);
     cancel_switcher(server);
     if (locked && !server->locked) server->locker_recovery_attempted = false;
     if (locked) {
@@ -3864,7 +4006,7 @@ static struct output *window_output(struct server *server, double x, double y) {
 static bool task_in_scope(const struct window *window) {
     const struct server *server = window->server;
     return server->taskbar && server->panel_client && !server->locked
-        && window->workspace == server->workspace && window->surface->mapped
+        && window->workspace == server->workspace && window->surface->mapped && !window->skip_taskbar
         && !plasma_shell_is_applet_popup(server->plasma_shell, window->surface);
 }
 
@@ -3910,7 +4052,7 @@ static void task_maximize(struct wl_listener *listener, void *data) {
 static void task_close(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, task_close);
-    if (taskbar_can_control(window)) {
+    if (taskbar_can_control(window) && !window->not_closeable) {
         window->ops->request_close(window);
     }
 }
@@ -4778,6 +4920,75 @@ static bool session_capture(void *data, void *toplevel, struct session_window_st
     return false;
 }
 
+// Window rules (piece E of tracker #1017): what kwinrulesrc decides for this window, applied when it first maps
+// (`initial`) and again when the rules are reloaded, where only Force, ApplyNow and ForceTemporarily act.
+// Desktops wait for piece D's desktop ids, no-titlebar for piece I's decorations, opacity for piece F.
+static void apply_window_rules(struct window *window, bool initial) {
+    struct server *server = window->server;
+    if (server->window_rules.count == 0 || !window->surface->mapped || server->locked) {
+        return;
+    }
+    const struct window_identity identity = window->ops->get_identity(window);
+    const struct window_rule_subject subject = {
+        .resource_class = identity.app_id, .resource_name = identity.app_id, .title = identity.title,
+        .type_mask = window->handle && window->handle->parent ? WINDOW_TYPE_DIALOG_MASK : WINDOW_TYPE_NORMAL_MASK,
+    };
+    struct window_rules_decision d;
+    window_rules_evaluate(&server->window_rules, &subject, initial, &d);
+    if (d.screen.set && d.screen.value >= 0 && !window->fullscreen && !window->maximized && !window->tile_mode) {
+        // KWin numbers screens in its output order; here, the order displays were connected in.
+        int index = 0;
+        struct output *output, *target = NULL;
+        wl_list_for_each(output, &server->outputs, link) {
+            if (!output->handle->enabled) continue;
+            if (index++ == d.screen.value) {
+                target = output;
+                break;
+            }
+        }
+        const struct wlr_box box = window_layout_box(window);
+        struct output *current = usable_window_output(server, box.x + box.width / 2.0, box.y + box.height / 2.0);
+        if (target && target != current && target->usable.width > 0 && target->usable.height > 0) {
+            position_window(window,
+                target->usable.x + display_relative_offset(box.x, current ? current->usable.x : box.x,
+                    target->usable.width, box.width),
+                target->usable.y + display_relative_offset(box.y, current ? current->usable.y : box.y,
+                    target->usable.height, box.height));
+        }
+    }
+    if (d.size.set && d.size.x > 0 && d.size.y > 0 && !window->fullscreen && !window->maximized && !window->tile_mode) {
+        window->ops->request_size(window, d.size.x, d.size.y);
+    }
+    if (d.position.set && !window->fullscreen && !window->maximized && !window->tile_mode) {
+        position_window(window, d.position.x, d.position.y);
+    }
+    if (d.maximize_horizontal.set && d.maximize_vertical.set
+            && d.maximize_horizontal.value == d.maximize_vertical.value && window->ops->set_maximized
+            && window->maximized != d.maximize_horizontal.value) {
+        // Lavender maximizes both ways at once; a rule for only one direction is left alone.
+        maximize_window(window, d.maximize_horizontal.value);
+    }
+    if (d.fullscreen.set && window->fullscreen != d.fullscreen.value) {
+        fullscreen_window(window, d.fullscreen.value);
+    }
+    if (d.above.set) {
+        set_window_keep_above(window, d.above.value);
+    }
+    if (d.below.set) {
+        set_window_keep_below(window, d.below.value);
+    }
+    if (d.skip_taskbar.set && window->skip_taskbar != d.skip_taskbar.value) {
+        window->skip_taskbar = d.skip_taskbar.value;
+        sync_taskbar_window(window);
+    }
+    if (d.closeable.set) {
+        window->not_closeable = !d.closeable.value;
+    }
+    if (d.minimize.set && d.minimize.value && !window->minimized) {
+        minimize_window(window);
+    }
+}
+
 static void map_window(struct window *window, struct window *parent_window,
         bool initially_maximized, bool initially_fullscreen) {
     struct wlr_box box;
@@ -4821,6 +5032,7 @@ static void map_window(struct window *window, struct window *parent_window,
         wl_list_insert(&server->mapped_windows, &window->mapped_link);
     }
     update_window_suspension(window);
+    apply_window_rules(window, true);
 }
 
 /* Convert the shell's logical desktop coordinates to a placement that fits
@@ -4901,6 +5113,7 @@ static void unmap_window(struct window *window) {
     }
     cancel_switcher_for_window(window);
     forget_decoration_pointer(window);
+    overview_forget(window->server->overview, window);
     struct window_share *share = share_for_window(server, window);
     if (share) {
         stop_capture(share);
@@ -4911,6 +5124,8 @@ static void unmap_window(struct window *window) {
     if (server->focus_pending == window) server->focus_pending = NULL;
     if (server->raise_pending == window) server->raise_pending = NULL;
     window->tile_mode = TILE_NONE;
+    window->keep_above = window->keep_below = false;
+    window->skip_taskbar = window->not_closeable = false;
     bool active = next_workspace_window(server, &server->mapped_windows) == window;
     drop_taskbar_window(window);
     wl_list_remove(&window->mapped_link);
@@ -4983,6 +5198,7 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
     cancel_switcher_for_window(window);
+    overview_forget(window->server->overview, window);
     struct window_share *share = share_for_window(window->server, window);
     if (share) {
         stop_capture(share);
@@ -5798,6 +6014,7 @@ static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
     cancel_switcher_for_window(window);
+    overview_forget(window->server->overview, window);
     xwayland_detach(window);
     window->xsurface->data = NULL;
     wl_list_remove(&window->associate.link);
@@ -6498,14 +6715,125 @@ static void commit_switcher(struct server *server) {
     focus_window(server, window);
 }
 
+// Overview, Present Windows and Grid View (tracker #1017 piece C). The compositor hands the overview plain
+// data about windows, displays and desktops; it calls back to activate, close or switch.
+static void pointer_motion(struct server *server, uint32_t time);
+
+static bool open_overview(struct server *server, enum overview_mode mode) {
+    if (!server->overview || server->locked || server->sleep_veil) return false;
+    cancel_switcher(server);
+    struct overview_window windows[OVERVIEW_MAX_WINDOWS];
+    size_t count = 0;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (count == OVERVIEW_MAX_WINDOWS) break;
+        if (!window->surface || !window->surface->mapped
+                || plasma_shell_is_applet_popup(server->plasma_shell, window->surface)) continue;
+        const struct window_identity identity = window->ops->get_identity(window);
+        windows[count++] = (struct overview_window){.handle = window, .surface = window->surface,
+            .geometry = switcher_window_geometry, .box = window_layout_box(window), .desktop = window->workspace,
+            .minimized = window->minimized, .title = identity.title, .app_id = identity.app_id};
+    }
+    struct overview_output outputs[OVERVIEW_MAX_OUTPUTS];
+    size_t output_count = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output_count == OVERVIEW_MAX_OUTPUTS) break;
+        if (!output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)) continue;
+        struct wlr_box box;
+        wlr_output_layout_get_box(server->layout, output->handle, &box);
+        outputs[output_count++] = (struct overview_output){.box = box, .scale = output->handle->scale};
+    }
+    struct window *focused = keyboard_focused_window(server);
+    const char *app = focused ? focused->ops->get_identity(focused).app_id : NULL;
+    // Desktops and their rows come from piece D's virtual desktop manager.
+    const struct overview_desktops desktops = {.count = virtual_desktops_count(server->desktops),
+        .current = server->workspace, .rows = virtual_desktops_rows(server->desktops)};
+    if (!overview_open(server->overview, mode, windows, count, outputs, output_count, desktops, app)) return false;
+    // Nothing reaches a client while it is open: grabs end, the pointer leaves every surface.
+    finish_window_grab(server);
+    wlr_seat_pointer_end_grab(server->seat);
+    wlr_seat_keyboard_end_grab(server->seat);
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+    return true;
+}
+
+static void toggle_overview(struct server *server, enum overview_mode mode) {
+    if (overview_current_mode(server->overview) == mode) overview_close(server->overview);
+    else open_overview(server, mode);
+}
+
+static void overview_activate(void *data, void *handle) {
+    struct server *server = data;
+    struct window *window = handle;
+    if (server->locked || !window->surface || !window->surface->mapped) return;
+    if (window->workspace != server->workspace) select_workspace(server, window->workspace, false);
+    if (window->workspace != server->workspace) return;
+    restore_window(window);
+    focus_window(server, window);
+}
+
+static void overview_close_window(void *data, void *handle) {
+    (void)data;
+    struct window *window = handle;
+    window->ops->request_close(window);
+}
+
+static void overview_select_desktop(void *data, unsigned desktop, bool stay_open) {
+    struct server *server = data;
+    const enum overview_mode mode = overview_current_mode(server->overview);
+    select_workspace(server, desktop, false);
+    if (stay_open && mode != OVERVIEW_CLOSED) open_overview(server, mode);
+}
+
+// Keys while the overview is open go to it, and so do the releases of keys it saw pressed.
+static bool overview_key_event(struct device *device, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    struct server *server = device->server;
+    const uint32_t code = event->keycode;
+    const bool tracked = code < 256 && (device->overview_keys[code / 8] & (1u << (code % 8)));
+    if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        if (!tracked) return false;
+        device->overview_keys[code / 8] &= (uint8_t)~(1u << (code % 8));
+        return true;
+    }
+    if (overview_current_mode(server->overview) == OVERVIEW_CLOSED) return false;
+    // The shortcuts that open, switch or close a mode keep working (switching_shortcut).
+    const uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard)
+        & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL);
+    if ((modifiers == WLR_MODIFIER_LOGO && (code == KEY_W || code == KEY_G))
+            || ((modifiers == WLR_MODIFIER_LOGO || modifiers == WLR_MODIFIER_CTRL)
+                && (code == KEY_F7 || code == KEY_F9 || code == KEY_F10))) {
+        return false;
+    }
+    if (code < 256) device->overview_keys[code / 8] |= (uint8_t)(1u << (code % 8));
+    const xkb_keysym_t keysym = xkb_state_key_get_one_sym(keyboard->xkb_state, code + 8);
+    const uint32_t codepoint = (modifiers & (WLR_MODIFIER_CTRL | WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT))
+        ? 0 : xkb_state_key_get_utf32(keyboard->xkb_state, code + 8);
+    overview_key(server->overview, keysym, codepoint);
+    if (overview_current_mode(server->overview) == OVERVIEW_CLOSED) pointer_motion(server, event->time_msec);
+    return true;
+}
+
 // KWin's switching shortcuts that the shortcut table above doesn't hold (tracker #1017 piece C).
 enum {
     SWITCHING_KEY_GRAVE = 1u << 0,
+    SWITCHING_KEY_W = 1u << 1,
+    SWITCHING_KEY_G = 1u << 2,
+    SWITCHING_KEY_F7 = 1u << 3,
+    SWITCHING_KEY_F9 = 1u << 4,
+    SWITCHING_KEY_F10 = 1u << 5,
 };
 
 static uint32_t switching_key_bit(uint32_t keycode) {
     switch (keycode) {
     case KEY_GRAVE: return SWITCHING_KEY_GRAVE;
+    case KEY_W: return SWITCHING_KEY_W;
+    case KEY_G: return SWITCHING_KEY_G;
+    case KEY_F7: return SWITCHING_KEY_F7;
+    case KEY_F9: return SWITCHING_KEY_F9;
+    case KEY_F10: return SWITCHING_KEY_F10;
     default: return 0;
     }
 }
@@ -6531,7 +6859,20 @@ static bool switching_shortcut(struct device *device, struct wlr_keyboard *keybo
         device->switching_swallowed |= bit;
         return true;
     }
-    return false;
+    // Overview Meta+W, Grid View Meta+G; Present Windows Ctrl/Meta+F9 (this desktop), F10 (all), F7 (this app).
+    enum overview_mode mode = OVERVIEW_CLOSED;
+    if (modifiers == WLR_MODIFIER_LOGO && bit == SWITCHING_KEY_W) mode = OVERVIEW_OVERVIEW;
+    else if (modifiers == WLR_MODIFIER_LOGO && bit == SWITCHING_KEY_G) mode = OVERVIEW_GRID;
+    else if (modifiers == WLR_MODIFIER_LOGO || modifiers == WLR_MODIFIER_CTRL) {
+        mode = bit == SWITCHING_KEY_F9 ? OVERVIEW_PRESENT : bit == SWITCHING_KEY_F10 ? OVERVIEW_PRESENT_ALL
+            : bit == SWITCHING_KEY_F7 ? OVERVIEW_PRESENT_CLASS : OVERVIEW_CLOSED;
+    }
+    if (mode == OVERVIEW_CLOSED || !server->overview) return false;
+    device->switching_swallowed |= bit;
+    wlr_seat_set_keyboard(server->seat, keyboard);
+    toggle_overview(server, mode);
+    if (overview_current_mode(server->overview) == OVERVIEW_CLOSED) pointer_motion(server, event->time_msec);
+    return true;
 }
 
 static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboard,
@@ -6662,7 +7003,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             return true;
         }
         if (close_window) {
-            current->ops->request_close(current);
+            if (!current->not_closeable) current->ops->request_close(current);
         } else if (tile) {
             quick_tile_shortcut(current, shortcut == PREVIOUS_DISPLAY_KEY ? TILE_LEFT
                 : shortcut == NEXT_DISPLAY_KEY ? TILE_RIGHT : shortcut == MAXIMIZE_KEY ? TILE_TOP : TILE_BOTTOM);
@@ -6859,6 +7200,7 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     struct server *server = device->server;
     if (prompt_key(server, keyboard, event)) return;
+    if (overview_key_event(device, keyboard, event)) return;
     if (server->switcher_device && (server->switcher_device != device
             || (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_TAB
             && event->keycode != KEY_GRAVE && event->keycode != KEY_LEFTMETA && event->keycode != KEY_RIGHTMETA
@@ -6873,7 +7215,7 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     }
     const bool launch = super_launcher_released(device, event);
     if (switching_shortcut(device, keyboard, event) || keyboard_shortcut(device, keyboard, event)
-            || global_shortcut_key(device, keyboard, event)) {
+            || a11y_key(device, keyboard, event) || global_shortcut_key(device, keyboard, event)) {
         return;
     }
     wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
@@ -7675,8 +8017,8 @@ static void new_pointer_constraint(struct wl_listener *listener, void *data) {
     update_pointer_constraint(server, surface, sx, sy);
 }
 
-// Runs what a screen edge or hot corner is set to do (Edge::handleAction). Effects' corners (Overview, Present
-// Windows) belong to piece C and are switched off in window_policy_reload until it serves them.
+// Runs what a screen edge or hot corner is set to do (Edge::handleAction). Effects' corners (Overview, Grid
+// View, Present Windows) open piece C's overview.
 static void facade_set_showing_desktop(void *data, bool showing);
 
 static void run_screen_edge_action(struct server *server, enum screen_edge_action action) {
@@ -7693,6 +8035,11 @@ static void run_screen_edge_action(struct server *server, enum screen_edge_actio
     case SCREEN_EDGE_ACTION_APPLICATION_LAUNCHER:
         if (server->launcher && !server->locked) start_child(server, server->launcher, LAUNCHER_CHILD);
         break;
+    case SCREEN_EDGE_ACTION_OVERVIEW: toggle_overview(server, OVERVIEW_OVERVIEW); break;
+    case SCREEN_EDGE_ACTION_OVERVIEW_GRID: toggle_overview(server, OVERVIEW_GRID); break;
+    case SCREEN_EDGE_ACTION_WINDOW_VIEW: toggle_overview(server, OVERVIEW_PRESENT); break;
+    case SCREEN_EDGE_ACTION_WINDOW_VIEW_ALL: toggle_overview(server, OVERVIEW_PRESENT_ALL); break;
+    case SCREEN_EDGE_ACTION_WINDOW_VIEW_CLASS: toggle_overview(server, OVERVIEW_PRESENT_CLASS); break;
     default:
         break;
     }
@@ -7735,6 +8082,10 @@ static void pointer_motion(struct server *server, uint32_t time) {
         return;
     }
     check_screen_edges(server, time);
+    if (overview_current_mode(server->overview) != OVERVIEW_CLOSED) {
+        overview_pointer_motion(server->overview, server->cursor->x, server->cursor->y);
+        return;
+    }
     if (server->grabbed_window) {
         if (server->resize_edges) {
             resize_window(server);
@@ -7977,6 +8328,7 @@ static bool run_mouse_command(struct server *server, struct window *window, enum
         minimize_window(window);
         return true;
     case WINDOW_MOUSE_CLOSE:
+        if (window->not_closeable) return false;
         window->ops->request_close(window);
         return true;
     case WINDOW_MOUSE_ACTIVATE_RAISE_AND_MOVE:
@@ -8140,6 +8492,23 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         }
         return;
     }
+    // The overview takes every button while open, and the releases of buttons pressed in it.
+    const uint32_t overview_bit = event->button >= BTN_LEFT && event->button < BTN_LEFT + 32
+        ? 1u << (event->button - BTN_LEFT) : 0;
+    const bool overview_open_now = overview_current_mode(server->overview) != OVERVIEW_CLOSED;
+    if (overview_bit && (overview_open_now || (event->state == WL_POINTER_BUTTON_STATE_RELEASED
+            && (server->overview_buttons & overview_bit)))) {
+        const bool pressed = event->state == WL_POINTER_BUTTON_STATE_PRESSED;
+        if (pressed) server->overview_buttons |= overview_bit;
+        else server->overview_buttons &= ~overview_bit;
+        if (overview_open_now) {
+            overview_pointer_button(server->overview, server->cursor->x, server->cursor->y, event->button, pressed);
+        }
+        if (overview_current_mode(server->overview) == OVERVIEW_CLOSED && !server->overview_buttons) {
+            pointer_motion(server, event->time_msec);
+        }
+        return;
+    }
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
         server->super_tap_device = NULL;
         cancel_switcher(server);
@@ -8241,7 +8610,7 @@ static void cursor_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, axis);
     note_input_activity(server);
     struct wlr_pointer_axis_event *event = data;
-    if (prompt_up(server)) return;
+    if (prompt_up(server) || overview_current_mode(server->overview) != OVERVIEW_CLOSED) return;
     // Workspace switches clear pointer focus even if the cursor stays still.
     if (!server->seat->pointer_state.focused_surface &&
             server->seat->pointer_state.button_count == 0 &&
@@ -8273,6 +8642,10 @@ static void gesture_swipe_begin(struct wl_listener *listener, void *data) {
     note_input_activity(server);
     server->swipe_travel = 0;
     server->swipe_consumed = event->fingers == WORKSPACE_SWIPE_FINGERS && !server->locked;
+    // Four fingers belong to the overview (piece C).
+    server->overview_swipe = event->fingers == 4 && server->overview && !server->locked;
+    server->overview_swipe_dy = 0;
+    if (server->overview_swipe) return;
     if (!server->swipe_consumed) {
         wlr_pointer_gestures_v1_send_swipe_begin(server->pointer_gestures, server->seat,
             event->time_msec, event->fingers);
@@ -8282,6 +8655,10 @@ static void gesture_swipe_begin(struct wl_listener *listener, void *data) {
 static void gesture_swipe_update(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, swipe_update);
     const struct wlr_pointer_swipe_update_event *event = data;
+    if (server->overview_swipe) {
+        server->overview_swipe_dy += event->dy;
+        return;
+    }
     if (server->swipe_consumed) {
         server->swipe_travel += event->dx;
         return;
@@ -8293,6 +8670,22 @@ static void gesture_swipe_update(struct wl_listener *listener, void *data) {
 static void gesture_swipe_end(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, swipe_end);
     const struct wlr_pointer_swipe_end_event *event = data;
+    if (server->overview_swipe) {
+        // KWin's overview: up opens Overview, up again Grid View; down steps back, and opens Grid View when closed.
+        server->overview_swipe = false;
+        if (event->cancelled || server->locked) return;
+        const enum overview_mode mode = overview_current_mode(server->overview);
+        if (server->overview_swipe_dy <= -WORKSPACE_SWIPE_DISTANCE) {
+            if (mode == OVERVIEW_CLOSED) open_overview(server, OVERVIEW_OVERVIEW);
+            else if (mode == OVERVIEW_OVERVIEW) open_overview(server, OVERVIEW_GRID);
+        } else if (server->overview_swipe_dy >= WORKSPACE_SWIPE_DISTANCE) {
+            if (mode == OVERVIEW_CLOSED) open_overview(server, OVERVIEW_GRID);
+            else if (mode == OVERVIEW_GRID) open_overview(server, OVERVIEW_OVERVIEW);
+            else overview_close(server->overview);
+            if (overview_current_mode(server->overview) == OVERVIEW_CLOSED) pointer_motion(server, event->time_msec);
+        }
+        return;
+    }
     if (!server->swipe_consumed) {
         wlr_pointer_gestures_v1_send_swipe_end(server->pointer_gestures, server->seat,
             event->time_msec, event->cancelled);
@@ -10394,9 +10787,9 @@ static uint32_t saved_tablet_mode_override(void);
 
 // Window policy settings from kwinrc (piece E of tracker #1017): read at start and on org.kde.KWin.reconfigure,
 // which KDE's Window Behavior and Screen Edges pages call after saving.
-static char *read_kwinrc_text(void) {
+static char *read_config_text(const char *name) {
     char path[PATH_MAX];
-    if (!kconfig_config_path("kwinrc", path, sizeof(path))) return NULL;
+    if (!kconfig_config_path(name, path, sizeof(path))) return NULL;
     FILE *file = fopen(path, "r");
     if (!file) return NULL;
     const size_t limit = 256 * 1024;
@@ -10410,21 +10803,32 @@ static char *read_kwinrc_text(void) {
 }
 
 static void window_policy_reload(struct server *server) {
-    char *kwinrc = read_kwinrc_text();
+    char *kwinrc = read_config_text("kwinrc");
     tiling_config_from_kwinrc(kwinrc, &server->tiling);
     window_options_from_kwinrc(kwinrc, &server->window_options);
     struct screen_edges_config edge_config;
     screen_edges_config_from_kwinrc(kwinrc, &edge_config);
     free(kwinrc);
     for (int edge = 0; edge < SCREEN_EDGE_COUNT; edge++) {
-        // Lavender has no activities, and the effect corners wait for piece C's Overview and Present Windows.
-        if (edge_config.actions[edge] >= SCREEN_EDGE_ACTION_ACTIVITY_MANAGER
-                && edge_config.actions[edge] != SCREEN_EDGE_ACTION_APPLICATION_LAUNCHER) {
+        // Lavender has no activities. The effect corners open piece C's Overview and Present Windows.
+        if (edge_config.actions[edge] == SCREEN_EDGE_ACTION_ACTIVITY_MANAGER) {
             edge_config.actions[edge] = SCREEN_EDGE_ACTION_NONE;
         }
     }
     screen_edges_set_config(&server->screen_edges, &edge_config);
     update_screen_edge_layout(server);
+
+    char *rules_text = read_config_text("kwinrulesrc");
+    struct window_rules rules;
+    if (window_rules_parse(rules_text, &rules)) {
+        window_rules_free(&server->window_rules);
+        server->window_rules = rules;
+    }
+    free(rules_text);
+    struct window *window, *next;
+    wl_list_for_each_safe(window, next, &server->mapped_windows, mapped_link) {
+        apply_window_rules(window, false);
+    }
 }
 
 static void facade_reconfigure(void *data) {
@@ -10794,6 +11198,18 @@ int main(int argc, char *argv[]) {
     {
         const struct effects_scene_host effects_host = {.data = &server, .locked = effects_locked};
         server.effects = effects_scene_create(wl_display_get_event_loop(server.display), &effects_host);
+    }
+    // The output list is ready by now (a11y_load_settings schedules frames on it).
+    server.a11y_render = a11y_render_create(server.renderer, server.allocator);
+    a11y_state_init(&server.a11y, server.effects ? effects_scene_config(server.effects)->zoom_initial : 1.0);
+    a11y_load_settings(&server);
+    if (server.effects) effects_scene_set_changed_handler(server.effects, effects_loaded_changed, &server);
+
+    {
+        const struct overview_callbacks overview_callbacks = {.data = &server, .activate = overview_activate,
+            .close_window = overview_close_window, .select_desktop = overview_select_desktop};
+        server.overview = overview_create(wl_display_get_event_loop(server.display),
+            server.layers[WINDOW_SWITCHER], &overview_callbacks);
     }
     server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
     server.cursor = wlr_cursor_create();
@@ -11440,6 +11856,7 @@ cleanup:
     if (server.focus_timer) {
         wl_event_source_remove(server.focus_timer);
     }
+    window_rules_free(&server.window_rules);
     if (server.raise_timer) {
         wl_event_source_remove(server.raise_timer);
     }
@@ -11502,8 +11919,12 @@ cleanup:
     if (server.cursor_theme) {
         wlr_xcursor_manager_destroy(server.cursor_theme);
     }
+    a11y_render_destroy(server.a11y_render);
+    server.a11y_render = NULL;
     effects_scene_destroy(server.effects);
     server.effects = NULL;
+    overview_destroy(server.overview);
+    server.overview = NULL;
     if (server.scene) {
         wlr_scene_node_destroy(&server.scene->tree.node);
     }

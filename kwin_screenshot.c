@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,11 +28,18 @@
 #include <wlr/types/wlr_ext_foreign_toplevel_list_v1.h>
 #include <wlr/types/wlr_ext_image_capture_source_v1.h>
 #include <wlr/types/wlr_ext_image_copy_capture_v1.h>
-#include <wlr/types/wlr_scene.h>
+#include <drm_fourcc.h>
+#include <pixman.h>
+#include <time.h>
+#include <wlr/interfaces/wlr_ext_image_capture_source_v1.h>
+#include <wlr/render/drm_format_set.h>
+#include <wlr/render/pass.h>
+#include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 
 #include "caller_identity.h"
+#include "ext-image-capture-source-v1-server-protocol.h"
 
 extern char **environ;
 
@@ -95,8 +103,7 @@ struct kwin_screenshot {
     struct wlr_ext_output_image_capture_source_manager_v1 *output_sources;
     struct wlr_ext_image_copy_capture_manager_v1 *copy;
     struct wlr_ext_foreign_toplevel_list_v1 *toplevels;
-    struct wlr_ext_foreign_toplevel_image_capture_source_manager_v1 *toplevel_sources;
-    struct wl_listener toplevel_request;
+    struct wl_global *toplevel_sources; // ext_foreign_toplevel_image_capture_source_manager_v1 (wlroots 0.19 has none)
 
     struct shot_request *queue;
     size_t waiting;
@@ -110,7 +117,12 @@ struct kwin_screenshot {
     char status[64];
     size_t status_length;
     struct wl_event_source *timeout;
-    struct wlr_scene *window_scene;
+    // A window capture: the window drawn alone, at `window_scale`, offset so its extents start at 0,0.
+    struct wlr_ext_image_capture_source_v1 window_source;
+    bool window_source_live, window_source_issued, window_frame_pending;
+    struct wl_event_source *window_frame_timer;
+    int window_origin_x, window_origin_y;
+    double window_scale;
     struct wlr_ext_foreign_toplevel_handle_v1 *handle;
 
     struct window_id ids[MAX_WINDOW_IDS];
@@ -185,8 +197,8 @@ static void request_surface_destroyed(struct wl_listener *listener, void *data) 
     struct shot_request *request = wl_container_of(listener, request, surface_destroy);
     wl_list_remove(&request->surface_destroy.link);
     request->surface = NULL;
-    // A run already in progress keeps its private scene, whose nodes follow the surface away; the capture then fails
-    // and the caller gets Cancelled. A waiting request is cancelled when its turn comes.
+    // A run in progress then fails to draw the window and the caller gets Cancelled; a waiting request is refused
+    // when its turn comes.
 }
 
 static void watch_surface(struct shot_request *request, struct wlr_surface *surface) {
@@ -266,10 +278,18 @@ static void stop_run(struct kwin_screenshot *screenshot) {
         wlr_ext_foreign_toplevel_handle_v1_destroy(screenshot->handle);
         screenshot->handle = NULL;
     }
-    if (screenshot->window_scene) {
-        wlr_scene_node_destroy(&screenshot->window_scene->tree.node);
-        screenshot->window_scene = NULL;
+    if (screenshot->window_source_live) {
+        wlr_ext_image_capture_source_v1_finish(&screenshot->window_source);
+        free(screenshot->window_source.shm_formats);
+        memset(&screenshot->window_source, 0, sizeof(screenshot->window_source));
+        screenshot->window_source_live = false;
+        screenshot->window_source_issued = false;
     }
+    if (screenshot->window_frame_timer) {
+        wl_event_source_remove(screenshot->window_frame_timer);
+        screenshot->window_frame_timer = NULL;
+    }
+    screenshot->window_frame_pending = false;
     struct shot_request *request = screenshot->running;
     screenshot->running = NULL;
     screenshot->status_length = 0;
@@ -410,14 +430,10 @@ struct extents {
     int x1, y1, x2, y2;
 };
 
-static void add_buffer_extent(struct wlr_scene_buffer *buffer, int sx, int sy, void *data) {
+static void add_surface_extent(struct wlr_surface *surface, int sx, int sy, void *data) {
     struct extents *extents = data;
-    int width = buffer->dst_width, height = buffer->dst_height;
-    if ((width <= 0 || height <= 0) && buffer->buffer) {
-        width = buffer->buffer->width;
-        height = buffer->buffer->height;
-    }
-    if (width <= 0 || height <= 0) return;
+    const int width = surface->current.width, height = surface->current.height;
+    if (width <= 0 || height <= 0 || !wlr_surface_has_buffer(surface)) return;
     if (!extents->any) {
         *extents = (struct extents){true, sx, sy, sx + width, sy + height};
         return;
@@ -428,26 +444,183 @@ static void add_buffer_extent(struct wlr_scene_buffer *buffer, int sx, int sy, v
     if (sy + height > extents->y2) extents->y2 = sy + height;
 }
 
-// Puts the window's surfaces in a scene of their own and plans the picture from what they cover.
+struct draw_context {
+    struct wlr_render_pass *pass;
+    int origin_x, origin_y;
+    double scale;
+};
+
+static void draw_surface(struct wlr_surface *surface, int sx, int sy, void *data) {
+    struct draw_context *context = data;
+    struct wlr_texture *texture = wlr_surface_get_texture(surface);
+    if (!texture || surface->current.width <= 0 || surface->current.height <= 0) return;
+    struct wlr_fbox source;
+    wlr_surface_get_buffer_source_box(surface, &source);
+    const int x1 = (int)lround((sx - context->origin_x) * context->scale);
+    const int y1 = (int)lround((sy - context->origin_y) * context->scale);
+    const int x2 = (int)lround((sx - context->origin_x + surface->current.width) * context->scale);
+    const int y2 = (int)lround((sy - context->origin_y + surface->current.height) * context->scale);
+    wlr_render_pass_add_texture(context->pass, &(struct wlr_render_texture_options){
+        .texture = texture,
+        .src_box = source,
+        .dst_box = {.x = x1, .y = y1, .width = x2 - x1, .height = y2 - y1},
+        .transform = surface->current.transform,
+        .filter_mode = WLR_SCALE_FILTER_BILINEAR,
+        .blend_mode = WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
+    });
+}
+
+// Draws the window's surfaces, and nothing else, into an offscreen buffer and copies it into the helper's
+// shared-memory buffer.
+static bool draw_window(struct kwin_screenshot *screenshot, struct wlr_buffer *target) {
+    struct shot_request *request = screenshot->running;
+    if (!request || !request->surface || !request->surface->mapped) return false;
+    const int width = (int)screenshot->window_source.width, height = (int)screenshot->window_source.height;
+    if (!target || target->width != width || target->height != height) return false;
+    const struct wlr_drm_format *format = wlr_drm_format_set_get(
+        wlr_renderer_get_render_formats(screenshot->host.renderer), DRM_FORMAT_ARGB8888);
+    if (!format) return false;
+    struct wlr_buffer *offscreen = wlr_allocator_create_buffer(screenshot->host.allocator, width, height, format);
+    if (!offscreen) return false;
+    bool ok = false;
+    struct wlr_render_pass *pass = wlr_renderer_begin_buffer_pass(screenshot->host.renderer, offscreen, NULL);
+    if (pass) {
+        wlr_render_pass_add_rect(pass, &(struct wlr_render_rect_options){
+            .box = {.width = width, .height = height},
+            .color = {0, 0, 0, 0},
+            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+        });
+        struct draw_context context = {
+            .pass = pass,
+            .origin_x = screenshot->window_origin_x,
+            .origin_y = screenshot->window_origin_y,
+            .scale = screenshot->window_scale,
+        };
+        wlr_surface_for_each_surface(request->surface, draw_surface, &context);
+        ok = wlr_render_pass_submit(pass);
+    }
+    struct wlr_texture *drawn = ok ? wlr_texture_from_buffer(screenshot->host.renderer, offscreen) : NULL;
+    ok = false;
+    void *pixels = NULL;
+    uint32_t pixel_format = 0;
+    size_t stride = 0;
+    if (drawn && wlr_buffer_begin_data_ptr_access(target, WLR_BUFFER_DATA_PTR_ACCESS_WRITE, &pixels, &pixel_format,
+            &stride)) {
+        ok = pixel_format == DRM_FORMAT_ARGB8888 && stride == (size_t)width * 4
+            && wlr_texture_read_pixels(drawn, &(struct wlr_texture_read_pixels_options){
+                .data = pixels,
+                .format = pixel_format,
+                .stride = (uint32_t)stride,
+                .src_box = {.width = width, .height = height},
+            });
+        wlr_buffer_end_data_ptr_access(target);
+    }
+    if (drawn) wlr_texture_destroy(drawn);
+    wlr_buffer_drop(offscreen);
+    return ok;
+}
+
+static void window_copy_frame(struct wlr_ext_image_capture_source_v1 *source,
+        struct wlr_ext_image_copy_capture_frame_v1 *frame,
+        struct wlr_ext_image_capture_source_v1_frame_event *event) {
+    (void)event;
+    struct kwin_screenshot *screenshot = wl_container_of(source, screenshot, window_source);
+    if (screenshot->host.locked(screenshot->host.data) || !draw_window(screenshot, frame->buffer)) {
+        wlr_ext_image_copy_capture_frame_v1_fail(frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+        return;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    wlr_ext_image_copy_capture_frame_v1_ready(frame, WL_OUTPUT_TRANSFORM_NORMAL, &now);
+}
+
+static int window_emit_frame(void *data) {
+    struct kwin_screenshot *screenshot = data;
+    screenshot->window_frame_pending = false;
+    if (!screenshot->window_source_live) return 0;
+    pixman_region32_t damage;
+    pixman_region32_init_rect(&damage, 0, 0, screenshot->window_source.width, screenshot->window_source.height);
+    struct wlr_ext_image_capture_source_v1_frame_event event = {.damage = &damage};
+    wl_signal_emit_mutable(&screenshot->window_source.events.frame, &event);
+    pixman_region32_fini(&damage);
+    return 0;
+}
+
+static void window_schedule_frame(struct wlr_ext_image_capture_source_v1 *source) {
+    struct kwin_screenshot *screenshot = wl_container_of(source, screenshot, window_source);
+    if (!screenshot->window_frame_pending && screenshot->window_frame_timer) {
+        screenshot->window_frame_pending = wl_event_source_timer_update(screenshot->window_frame_timer, 1) == 0;
+    }
+}
+
+static void window_start(struct wlr_ext_image_capture_source_v1 *source, bool with_cursors) {
+    (void)source;
+    (void)with_cursors; // a window picture never shows the pointer
+}
+
+static void window_stop(struct wlr_ext_image_capture_source_v1 *source) {
+    (void)source;
+}
+
+static const struct wlr_ext_image_capture_source_v1_interface window_source_ops = {
+    .start = window_start,
+    .stop = window_stop,
+    .schedule_frame = window_schedule_frame,
+    .copy_frame = window_copy_frame,
+};
+
+static void create_window_source(struct wl_client *client, struct wl_resource *resource, uint32_t id,
+        struct wl_resource *toplevel) {
+    struct kwin_screenshot *screenshot = wl_resource_get_user_data(resource);
+    if (!screenshot || client != screenshot->client || !screenshot->window_source_live
+            || screenshot->window_source_issued || !screenshot->handle
+            || wlr_ext_foreign_toplevel_handle_v1_from_resource(toplevel) != screenshot->handle) {
+        wlr_ext_image_capture_source_v1_create_resource(NULL, client, id);
+        return;
+    }
+    screenshot->window_source_issued =
+        wlr_ext_image_capture_source_v1_create_resource(&screenshot->window_source, client, id);
+}
+
+static void destroy_manager_resource(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct ext_foreign_toplevel_image_capture_source_manager_v1_interface toplevel_manager_ops = {
+    .create_source = create_window_source,
+    .destroy = destroy_manager_resource,
+};
+
+static void bind_toplevel_manager(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct kwin_screenshot *screenshot = data;
+    if (client != screenshot->client) {
+        wl_client_post_implementation_error(client, "Window capture is only for the screenshot helper");
+        return;
+    }
+    struct wl_resource *resource = wl_resource_create(client,
+        &ext_foreign_toplevel_image_capture_source_manager_v1_interface, version, id);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &toplevel_manager_ops, screenshot, NULL);
+}
+
+// Plans the picture from what the window's surfaces cover and gets its capture source ready.
 static bool prepare_window(struct kwin_screenshot *screenshot, struct shot_request *request,
         const struct kwin_screenshot_window *window) {
-    screenshot->window_scene = wlr_scene_create();
-    if (!screenshot->window_scene) return false;
-    struct wlr_scene_tree *tree = window->xdg
-        ? wlr_scene_xdg_surface_create(&screenshot->window_scene->tree, window->xdg)
-        : wlr_scene_subsurface_tree_create(&screenshot->window_scene->tree, window->surface);
-    if (!tree) return false;
     struct extents extents = {0};
-    wlr_scene_node_for_each_buffer(&screenshot->window_scene->tree.node, add_buffer_extent, &extents);
+    wlr_surface_for_each_surface(window->surface, add_surface_extent, &extents);
     if (!extents.any) return false;
     const int width = extents.x2 - extents.x1, height = extents.y2 - extents.y1;
     // With the shadow (KWin's default) the picture is everything the client draws. Without it, only the window's
-    // own geometry, which the scene puts at the origin.
+    // own geometry.
     int area_x = extents.x1, area_y = extents.y1, area_width = width, area_height = height;
     if (!request->options.shadow && window->xdg && window->xdg->geometry.width > 0
             && window->xdg->geometry.height > 0) {
-        area_x = 0;
-        area_y = 0;
+        area_x = window->xdg->geometry.x;
+        area_y = window->xdg->geometry.y;
         area_width = window->xdg->geometry.width;
         area_height = window->xdg->geometry.height;
     }
@@ -458,27 +631,29 @@ static bool prepare_window(struct kwin_screenshot *screenshot, struct shot_reque
     request->plan.sources[0].y = extents.y1 - area_y;
     request->plan.sources[0].width = width;
     request->plan.sources[0].height = height;
+    // The window is drawn at the scale of its screen, so the picture keeps its detail when native-resolution is on.
+    const double scale = window->scale > 0 && window->scale <= 8 ? window->scale : 1.0;
+    const double pixel_width = ceil(width * scale), pixel_height = ceil(height * scale);
+    if (pixel_width > SHOT_MAX_SIDE || pixel_height > SHOT_MAX_SIDE) return false;
+    wlr_ext_image_capture_source_v1_init(&screenshot->window_source, &window_source_ops);
+    screenshot->window_source_live = true;
+    screenshot->window_source.width = (uint32_t)pixel_width;
+    screenshot->window_source.height = (uint32_t)pixel_height;
+    screenshot->window_source.shm_formats = malloc(sizeof(uint32_t));
+    if (!screenshot->window_source.shm_formats) return false;
+    screenshot->window_source.shm_formats[0] = DRM_FORMAT_ARGB8888;
+    screenshot->window_source.shm_formats_len = 1;
+    screenshot->window_origin_x = extents.x1;
+    screenshot->window_origin_y = extents.y1;
+    screenshot->window_scale = scale;
+    screenshot->window_frame_timer = wl_event_loop_add_timer(screenshot->loop, window_emit_frame, screenshot);
+    if (!screenshot->window_frame_timer) return false;
     const struct wlr_ext_foreign_toplevel_handle_v1_state state = {
         .title = window->title ? window->title : "",
         .app_id = window->app_id ? window->app_id : "",
     };
     screenshot->handle = wlr_ext_foreign_toplevel_handle_v1_create(screenshot->toplevels, &state);
     return screenshot->handle != NULL;
-}
-
-static void handle_toplevel_request(struct wl_listener *listener, void *data) {
-    struct kwin_screenshot *screenshot = wl_container_of(listener, screenshot, toplevel_request);
-    struct wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request *request = data;
-    if (!screenshot->client || request->client != screenshot->client || !screenshot->handle
-            || request->toplevel_handle != screenshot->handle || !screenshot->window_scene) {
-        return;
-    }
-    struct wlr_ext_image_capture_source_v1 *source = wlr_ext_image_capture_source_v1_create_with_scene_node(
-        &screenshot->window_scene->tree.node, screenshot->loop, screenshot->host.allocator,
-        screenshot->host.renderer);
-    if (!source || !wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_accept(request, source)) {
-        wlr_log(WLR_ERROR, "Could not make a capture source for the window");
-    }
 }
 
 static bool launch(struct kwin_screenshot *screenshot, struct shot_request *request) {
@@ -867,7 +1042,7 @@ bool kwin_screenshot_filter_global(const struct kwin_screenshot *screenshot, con
     const bool ours = (screenshot->output_sources && global == screenshot->output_sources->global)
         || (screenshot->copy && global == screenshot->copy->global)
         || (screenshot->toplevels && global == screenshot->toplevels->global)
-        || (screenshot->toplevel_sources && global == screenshot->toplevel_sources->global);
+        || (screenshot->toplevel_sources && global == screenshot->toplevel_sources);
     const bool helper = screenshot->client && client == screenshot->client;
     if (!ours && !helper) return false;
     const bool unlocked = !screenshot->host.locked(screenshot->host.data);
@@ -899,14 +1074,13 @@ struct kwin_screenshot *kwin_screenshot_create(const struct kwin_screenshot_host
     screenshot->output_sources = wlr_ext_output_image_capture_source_manager_v1_create(host->display, 1);
     screenshot->copy = wlr_ext_image_copy_capture_manager_v1_create(host->display, 1);
     screenshot->toplevels = wlr_ext_foreign_toplevel_list_v1_create(host->display, 1);
-    screenshot->toplevel_sources = wlr_ext_foreign_toplevel_image_capture_source_manager_v1_create(host->display, 1);
+    screenshot->toplevel_sources = wl_global_create(host->display,
+        &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1, screenshot, bind_toplevel_manager);
     if (!screenshot->output_sources || !screenshot->copy || !screenshot->toplevels || !screenshot->toplevel_sources) {
         wlr_log(WLR_ERROR, "Could not create the screenshot capture globals");
         free(screenshot);
         return NULL;
     }
-    screenshot->toplevel_request.notify = handle_toplevel_request;
-    wl_signal_add(&screenshot->toplevel_sources->events.new_request, &screenshot->toplevel_request);
 
     int r = sd_bus_open_user(&screenshot->bus);
     if (r < 0 || sd_event_new(&screenshot->event) < 0 || sd_bus_attach_event(screenshot->bus, screenshot->event, 0) < 0
@@ -944,7 +1118,8 @@ void kwin_screenshot_destroy(struct kwin_screenshot *screenshot) {
     for (size_t i = 0; i < MAX_WINDOW_IDS; i++) {
         if (screenshot->ids[i].surface) window_id_destroyed(&screenshot->ids[i].destroy, NULL);
     }
-    if (screenshot->toplevel_sources) wl_list_remove(&screenshot->toplevel_request.link);
+    // The manager global's user data is this struct; remove it so no late bind reaches freed memory.
+    if (screenshot->toplevel_sources) wl_global_destroy(screenshot->toplevel_sources);
     if (screenshot->bus_source) wl_event_source_remove(screenshot->bus_source);
     sd_bus_slot_unref(screenshot->slot);
     if (screenshot->bus) {

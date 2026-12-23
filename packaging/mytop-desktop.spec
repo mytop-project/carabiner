@@ -31,6 +31,8 @@ BuildRequires:  pkgconfig(wlroots-0.19)
 BuildRequires:  pkgconfig(xcb-icccm)
 BuildRequires:  pkgconfig(xcb-ewmh)
 BuildRequires:  pkgconfig(xkbcommon)
+BuildRequires:  pkgconfig(egl)
+BuildRequires:  pkgconfig(glesv2)
 # Launch feedback's icon helper draws the icon with Qt, outside the compositor.
 BuildRequires:  gcc-c++
 BuildRequires:  pkgconfig(Qt6Gui)

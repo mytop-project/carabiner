@@ -28,7 +28,8 @@ jobs:
             'pkgconfig(libdrm)' 'pkgconfig(libsystemd)' 'pkgconfig(pixman-1)' 'pkgconfig(pangocairo)' 'pkgconfig(cairo)' \
             'pkgconfig(wayland-client)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
             'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xcb-icccm)' 'pkgconfig(xcb-ewmh)' \
-            'pkgconfig(xkbcommon)' 'pkgconfig(libinput)' 'pkgconfig(Qt6Gui)' gcc-c++ dejavu-sans-fonts
+            'pkgconfig(xkbcommon)' 'pkgconfig(libinput)' 'pkgconfig(Qt6Gui)' gcc-c++ dejavu-sans-fonts \
+            'pkgconfig(egl)' 'pkgconfig(glesv2)'
       - name: Install the decoration helper's build dependencies (tracker #1017 K21)
         run: dnf -y install cmake 'cmake(KDecoration3)' 'cmake(KF6CoreAddons)' 'cmake(KF6Config)' 'cmake(KF6ColorScheme)'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

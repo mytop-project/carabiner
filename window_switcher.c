@@ -478,3 +478,34 @@ void switcher_view_destroy(struct switcher_view *view) {
     wlr_scene_node_destroy(&view->tree->node);
     free(view);
 }
+
+struct wlr_buffer *switcher_text_buffer(const char *value, int width, int height, double scale, bool centered,
+        bool field, bool dim) {
+    if (!value || width < 8 || height < 8 || width > 4096 || height > 512) return NULL;
+    if (scale < 1) scale = 1;
+    if (scale > 3) scale = 3;
+    const int pw = (int)lround(width * scale), ph = (int)lround(height * scale);
+    struct switcher_image *image = image_new(pw, ph);
+    if (!image) return NULL;
+    cairo_t *cr = cairo_create(image->surface);
+    cairo_scale(cr, scale, scale);
+    if (field) {
+        rounded(cr, 0.5, 0.5, width - 1, height - 1, 4);
+        cairo_set_source_rgba(cr, 0.125, 0.137, 0.149, 0.92);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 0.239, 0.682, 0.914, 0.8);
+        cairo_set_line_width(cr, 1);
+        cairo_stroke(cr);
+    }
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    const double shade = dim ? 0.65 : 0.988;
+    cairo_set_source_rgb(cr, shade, shade, shade);
+    const int inset = field ? 10 : 0;
+    text_aligned(cr, layout, value, inset, (height - 18) / 2, width - 2 * inset, false,
+        centered ? PANGO_ALIGN_CENTER : PANGO_ALIGN_LEFT);
+    g_object_unref(layout);
+    cairo_destroy(cr);
+    cairo_surface_flush(image->surface);
+    wlr_buffer_init(&image->buffer, &image_impl, pw, ph);
+    return &image->buffer;
+}
