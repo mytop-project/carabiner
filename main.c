@@ -8663,6 +8663,41 @@ static bool run_mouse_command(struct server *server, struct window *window, enum
     return false;
 }
 
+// A titlebar double click or a maximize-button click, as kwinrc names them ([Windows]
+// TitlebarDoubleClickCommand, MaximizeButton*ClickCommand; Options::WindowOperation). For piece I's titlebars:
+// run_window_operation(window, server->window_options.titlebar_double_click) and, for titlebar presses,
+// run_mouse_command(server, window, command_active_titlebar[button] or command_inactive_titlebar[button]).
+static bool run_window_operation(struct window *window, enum window_operation operation) __attribute__((unused));
+static bool run_window_operation(struct window *window, enum window_operation operation) {
+    struct server *server = window->server;
+    switch (operation) {
+    case WINDOW_OP_MAXIMIZE:
+        if (!window->ops->set_maximized || window->fullscreen) return false;
+        maximize_window(window, !window->maximized);
+        return true;
+    case WINDOW_OP_MINIMIZE:
+        minimize_window(window);
+        return true;
+    case WINDOW_OP_CLOSE:
+        if (window->not_closeable) return false;
+        window->ops->request_close(window);
+        return true;
+    case WINDOW_OP_LOWER:
+        lower_window(window);
+        return true;
+    case WINDOW_OP_MOVE:
+        return run_mouse_command(server, window, WINDOW_MOUSE_MOVE);
+    case WINDOW_OP_RESIZE:
+        return run_mouse_command(server, window, WINDOW_MOUSE_RESIZE);
+    case WINDOW_OP_ON_ALL_DESKTOPS:     // waits for piece D's desktops
+    case WINDOW_OP_MAXIMIZE_VERTICAL:   // Lavender maximizes both ways at once; one-way maximize is not built yet
+    case WINDOW_OP_MAXIMIZE_HORIZONTAL:
+    case WINDOW_OP_NONE:
+        return false;
+    }
+    return false;
+}
+
 // Meta+left drag moves, Meta+middle click raises or lowers, Meta+right drag resizes ([MouseBindings]
 // CommandAllKey, CommandAll1-3). The press and its release stay with the compositor, as in KWin.
 static bool window_command_press(struct server *server, uint32_t button) {
