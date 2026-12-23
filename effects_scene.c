@@ -10,6 +10,7 @@
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/pass.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 
 // About 120 updates a second while something animates; nothing runs otherwise.
@@ -20,6 +21,9 @@
 #define MAXIMIZE_MS 250
 #define SQUASH_MS 250
 #define DIM_MS 250
+// KWin fadingpopups: in over animationTime(150), out over four times that.
+#define POPUP_IN_MS 150
+#define POPUP_OUT_MS 600
 
 struct snapshot_item {
     struct wlr_scene_node *node;
@@ -31,12 +35,22 @@ struct snapshot_item {
 
 struct snapshot {
     struct wlr_scene_tree *tree;
+    struct wl_listener tree_destroy;   // the parent can go first (a popup's window closing)
+    bool listening;
     struct effects_box base;      // the window box the items were taken at
     struct snapshot_item *items;
     size_t count, capacity;
 };
 
-enum anim_kind { ANIM_OPEN, ANIM_CLOSE, ANIM_MINIMIZE, ANIM_RESTORE, ANIM_MORPH };
+enum anim_kind { ANIM_OPEN, ANIM_CLOSE, ANIM_MINIMIZE, ANIM_RESTORE, ANIM_MORPH, ANIM_POPUP_IN, ANIM_POPUP_OUT };
+
+struct popup_watch {
+    struct wl_list link;
+    struct effects_scene *fx;
+    struct wlr_xdg_popup *popup;
+    struct wlr_scene_tree *tree;
+    struct wl_listener map, unmap, destroy;
+};
 
 struct window_anim {
     struct wl_list link;
@@ -88,6 +102,7 @@ struct effects_scene {
     struct wl_event_source *tick;
     struct wl_list anims;   // window_anim.link
     struct wl_list dims;    // dim.link
+    struct wl_list popups;  // popup_watch.link
     struct slide slide;
     struct wlr_buffer *black;
 };
@@ -228,7 +243,17 @@ static void snapshot_node(struct snapshot *snapshot, struct wlr_scene_node *node
     }
 }
 
+static void snapshot_tree_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct snapshot *snapshot = wl_container_of(listener, snapshot, tree_destroy);
+    wl_list_remove(&snapshot->tree_destroy.link);
+    snapshot->listening = false;
+    snapshot->tree = NULL;   // its nodes went with it
+    snapshot->count = 0;
+}
+
 static void snapshot_free(struct snapshot *snapshot) {
+    if (snapshot->listening) wl_list_remove(&snapshot->tree_destroy.link);
     if (snapshot->tree) wlr_scene_node_destroy(&snapshot->tree->node);
     free(snapshot->items);
     memset(snapshot, 0, sizeof(*snapshot));
@@ -246,6 +271,9 @@ static bool snapshot_take(struct snapshot *snapshot, struct wlr_scene_tree *live
     if (!parent) return false;
     snapshot->tree = wlr_scene_tree_create(parent);
     if (!snapshot->tree) return false;
+    snapshot->tree_destroy.notify = snapshot_tree_destroyed;
+    wl_signal_add(&snapshot->tree->node.events.destroy, &snapshot->tree_destroy);
+    snapshot->listening = true;
     if (parent == live->node.parent) wlr_scene_node_place_above(&snapshot->tree->node, &live->node);
     int origin_x = 0, origin_y = 0;
     wlr_scene_node_coords(&live->node, &origin_x, &origin_y);
@@ -337,7 +365,8 @@ static void anim_live_destroyed(struct wl_listener *listener, void *data) {
     wl_list_init(&anim->live_destroy.link);
     anim->live = NULL;
     // A window destroyed while its morph waits has nothing left to morph into.
-    if (anim->waiting || anim->kind == ANIM_OPEN || anim->kind == ANIM_RESTORE || anim->kind == ANIM_MORPH) {
+    if (anim->waiting || anim->kind == ANIM_OPEN || anim->kind == ANIM_RESTORE || anim->kind == ANIM_MORPH
+            || anim->kind == ANIM_POPUP_IN) {
         anim_free(anim);
     }
 }
@@ -421,7 +450,9 @@ static int tick(void *data) {
             if (now - anim->waiting_since > GEOMETRY_WAIT_MS) anim_free(anim);
             continue;
         }
-        if (effects_timeline_done(&anim->timeline, now)) {
+        const bool copy_gone = !anim->snapshot.tree && (anim->kind == ANIM_CLOSE || anim->kind == ANIM_MINIMIZE
+            || anim->kind == ANIM_POPUP_OUT);
+        if (copy_gone || effects_timeline_done(&anim->timeline, now)) {
             anim_free(anim);
             continue;
         }
@@ -460,6 +491,7 @@ struct effects_scene *effects_scene_create(struct wl_event_loop *loop, const str
     if (host) fx->host = *host;
     wl_list_init(&fx->anims);
     wl_list_init(&fx->dims);
+    wl_list_init(&fx->popups);
     fx->black = black_pixel();
     effects_config_load(&fx->config);
     return fx;
@@ -471,6 +503,14 @@ void effects_scene_destroy(struct effects_scene *fx) {
     struct dim *dim, *next;
     wl_list_for_each_safe(dim, next, &fx->dims, link) {
         dim_free(dim);
+    }
+    struct popup_watch *watch, *next_watch;
+    wl_list_for_each_safe(watch, next_watch, &fx->popups, link) {
+        wl_list_remove(&watch->map.link);
+        wl_list_remove(&watch->unmap.link);
+        wl_list_remove(&watch->destroy.link);
+        wl_list_remove(&watch->link);
+        free(watch);
     }
     if (fx->tick) wl_event_source_remove(fx->tick);
     if (fx->black) wlr_buffer_drop(fx->black);
@@ -794,4 +834,86 @@ void effects_scene_desktop_switching(struct effects_scene *fx, struct wlr_scene_
         }
     }
     schedule(fx);
+}
+
+/* --- Popups (KWin fadingpopups) ----------------------------------------- */
+
+static void popup_mapped(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct popup_watch *watch = wl_container_of(listener, watch, map);
+    struct effects_scene *fx = watch->fx;
+    if (!animates(fx, EFFECT_FADINGPOPUPS) || fx->slide.active || !tree_visible(watch->tree)) return;
+    struct window_anim *old = find_anim(fx, watch->tree);
+    if (old) anim_free(old);
+    struct window_anim *anim = calloc(1, sizeof(*anim));
+    if (!anim) return;
+    anim->fx = fx;
+    anim->kind = ANIM_POPUP_IN;
+    anim->live = watch->tree;
+    anim->live_destroy.notify = anim_live_destroyed;
+    wl_signal_add(&watch->tree->node.events.destroy, &anim->live_destroy);
+    anim->live_crossfade = true;   // the popup itself fades in; nothing is copied
+    anim->timeline.start_ms = now_ms();
+    anim->timeline.duration_ms = effects_duration_ms(&fx->config, POPUP_IN_MS);
+    anim->timeline.curve = EFFECTS_CURVE_LINEAR;
+    wl_list_insert(&fx->anims, &anim->link);
+    set_live_opacity(&watch->tree->node, 0.0f);
+    schedule(fx);
+}
+
+static void popup_unmapped(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct popup_watch *watch = wl_container_of(listener, watch, unmap);
+    struct effects_scene *fx = watch->fx;
+    struct window_anim *old = find_anim(fx, watch->tree);
+    if (old) anim_free(old);
+    if (!animates(fx, EFFECT_FADINGPOPUPS) || fx->slide.active || !watch->tree->node.parent) return;
+    // A popup whose window is hidden or gone has nothing on screen to fade.
+    int x, y;
+    if (!wlr_scene_node_coords(&watch->tree->node.parent->node, &x, &y)) return;
+    const struct wlr_box box = {watch->tree->node.x, watch->tree->node.y, 0, 0};
+    struct window_anim *anim = calloc(1, sizeof(*anim));
+    if (!anim) return;
+    anim->fx = fx;
+    anim->kind = ANIM_POPUP_OUT;
+    if (!snapshot_take(&anim->snapshot, watch->tree, box, NULL)) {
+        free(anim);
+        return;
+    }
+    wl_list_init(&anim->live_destroy.link);
+    anim->from = anim->to = (struct effects_box){box.x, box.y, 0, 0};
+    anim->opacity_from = 1.0;
+    anim->opacity_to = 0.0;
+    anim->timeline.start_ms = now_ms();
+    anim->timeline.duration_ms = effects_duration_ms(&fx->config, POPUP_OUT_MS);
+    anim->timeline.curve = EFFECTS_CURVE_OUT_QUART;
+    wl_list_insert(&fx->anims, &anim->link);
+    anim_apply(anim, anim->timeline.start_ms);
+    schedule(fx);
+}
+
+static void popup_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct popup_watch *watch = wl_container_of(listener, watch, destroy);
+    wl_list_remove(&watch->map.link);
+    wl_list_remove(&watch->unmap.link);
+    wl_list_remove(&watch->destroy.link);
+    wl_list_remove(&watch->link);
+    free(watch);
+}
+
+void effects_scene_popup_created(struct effects_scene *fx, struct wlr_xdg_popup *popup, struct wlr_scene_tree *tree) {
+    if (!fx || !popup || !tree) return;
+    struct popup_watch *watch = calloc(1, sizeof(*watch));
+    if (!watch) return;
+    watch->fx = fx;
+    watch->popup = popup;
+    watch->tree = tree;
+    watch->map.notify = popup_mapped;
+    watch->unmap.notify = popup_unmapped;
+    watch->destroy.notify = popup_destroyed;
+    wl_signal_add(&popup->base->surface->events.map, &watch->map);
+    wl_signal_add(&popup->base->surface->events.unmap, &watch->unmap);
+    wl_signal_add(&popup->events.destroy, &watch->destroy);
+    wl_list_insert(&fx->popups, &watch->link);
 }
