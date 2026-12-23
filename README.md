@@ -5,8 +5,13 @@ repeat rate in keys per second (default 25, range 0–100). Zero disables repeat
 Set `MYTOP_KEYBOARD_REPEAT_DELAY_MS` to change the initial delay (default 600,
 range 0–5000). Restart the session to apply the settings.
 
-Set `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT`, and `XKB_DEFAULT_OPTIONS` in the
-session environment to configure the keymap. If compilation fails, the compositor
+The keymap comes from KDE's `kxkbrc` (`[Layout]` `LayoutList`, `VariantList`, `Model`,
+and `Options` with `ResetOldOptions=true`), and repeat and Num Lock from `kcminputrc`
+`[Keyboard]`, as KWin reads them; System Settings' saves apply at once. Several
+layouts switch with Meta+Alt+K, the XKB toggle options, or `org.kde.keyboard`
+(see `keyboard_layouts.h`). Fields `kxkbrc` leaves empty fall back to
+`XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT`, and `XKB_DEFAULT_OPTIONS` in the
+session environment, and the repeat variables above apply when `kcminputrc` has no value. If compilation fails, the compositor
 tries a US layout so the keyboard remains usable. Desktop shortcuts follow the
 physical key positions shown for a US keyboard.
 

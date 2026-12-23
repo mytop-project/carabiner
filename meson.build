@@ -269,6 +269,13 @@ activation_feedback_code = custom_target(
   output: 'plasma-activation-feedback-protocol.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
+keystate_xml = files('protocols/keystate.xml')
+keystate_header = custom_target('keystate-server-header', input: keystate_xml,
+  output: 'keystate-server-protocol.h', command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+keystate_client_header = custom_target('keystate-client-header', input: keystate_xml,
+  output: 'keystate-client-protocol.h', command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+keystate_code = custom_target('keystate-code', input: keystate_xml,
+  output: 'keystate-protocol.c', command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 # Session restore (tracker #1017, K22): xdg-session-management-v1 from wayland-protocols (1.49 and later,
 # the version KWin 6.8 builds against). Its code names xdg_toplevel, so xdg-shell's interface code is
 # generated here too; wlroots keeps its own copy private. Other modules may reuse xdg_shell_code.
@@ -306,7 +313,7 @@ launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rai
 decoration_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-decoration'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
-window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c')
+window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c', 'kwin_window_info.c')
 
 executable(
   'mytop-compositor',
@@ -315,6 +322,7 @@ executable(
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
+   'keyboard_layouts.c', 'kde_keyboard_dbus.c', 'kde_keystate.c', keystate_header, keystate_code, 'keyboard_a11y.c',
    'decoration.c',
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    'lock_logind.c',
@@ -586,6 +594,40 @@ dpms_test = executable(
 )
 test('dpms', dpms_test, timeout: 30)
 
+keyboard_layouts_test = executable(
+  'test-keyboard-layouts',
+  ['tests/test_keyboard_layouts.c', 'keyboard_layouts.c', 'kconfig_file.c'],
+  dependencies: [xkbcommon],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('keyboard-layouts', keyboard_layouts_test, timeout: 30)
+if systemd.found()
+  kde_keyboard_dbus_test = executable(
+    'test-kde-keyboard-dbus',
+    ['tests/test_kde_keyboard_dbus.c', 'kde_keyboard_dbus.c', 'keyboard_layouts.c', 'kconfig_file.c'],
+    dependencies: [wayland_server, wlroots, xkbcommon, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kde-keyboard-dbus', kde_keyboard_dbus_test, timeout: 60)
+endif
+kde_keystate_test = executable(
+  'test-kde-keystate',
+  ['tests/test_kde_keystate.c', 'kde_keystate.c', keystate_header, keystate_client_header, keystate_code],
+  dependencies: [wayland_server, wayland_client, xkbcommon],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('kde-keystate', kde_keystate_test, timeout: 30)
+keyboard_a11y_test = executable(
+  'test-keyboard-a11y',
+  ['tests/test_keyboard_a11y.c', 'keyboard_a11y.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('keyboard-a11y', keyboard_a11y_test, timeout: 30)
+
 nightlight_test = executable(
   'test-nightlight',
   ['tests/test_nightlight.c', 'nightlight.c'],
@@ -696,6 +738,7 @@ test('input-panel', input_panel_test, timeout: 30)
 touch_edges_test = executable(
   'test-touch-edges',
   ['tests/test_touch_edges.c', 'touch_edges.c', 'screen_edges.c', 'kconfig_file.c'],
+  dependencies: [libm],
   c_args: test_c_args,
   include_directories: include_directories('.'),
 )
@@ -845,3 +888,14 @@ window_menu_test = executable(
   include_directories: include_directories('.'),
 )
 test('window-menu', window_menu_test, timeout: 30)
+
+if systemd.found()
+  kwin_window_info_test = executable(
+    'test-kwin-window-info',
+    ['tests/test_kwin_window_info.c', 'kwin_window_info.c'],
+    dependencies: [systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-window-info', kwin_window_info_test, timeout: 60)
+endif
