@@ -13,7 +13,7 @@ fail() {
 }
 mark "start $(date -u +%FT%TZ)"
 # Mirrors drop downloads now and then; try each install three times.
-install() {
+dnf_install() {
   for attempt in 1 2 3; do
     dnf -y --setopt=max_parallel_downloads=10 --setopt=retries=10 install "$@" && return 0
     mark "dnf install $* failed (attempt $attempt)"
@@ -21,9 +21,9 @@ install() {
   done
   return 1
 }
-install @kde-desktop-environment || fail 'dnf install @kde-desktop-environment'
+dnf_install @kde-desktop-environment || fail 'dnf install @kde-desktop-environment'
 mark "KDE installed $(date -u +%FT%TZ)"
-install onii-lavender-desktop plasma-login-manager wayland-utils || fail 'dnf install onii-lavender-desktop'
+dnf_install onii-lavender-desktop plasma-login-manager wayland-utils || fail 'dnf install onii-lavender-desktop'
 mark "Lavender installed $(date -u +%FT%TZ)"
 # The first-run wizard would sit in front of the first KDE login.
 dnf -y remove plasma-setup >/dev/null 2>&1 || true
