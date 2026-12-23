@@ -55,6 +55,20 @@ jobs:
           grep -rn "TouchBorderActivate\|TouchEdges\|registerTouchscreenSwipeShortcut\|X-KDE-Wayland-VirtualKeyboard\|TabletMode\b" \
             $(cat /out/files.txt) > /out/grep.txt || true
           head -c 60000 /out/grep.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Print the parts the design reads (artifacts are not readable from every session)
+        run: |
+          cd /src
+          show() { for f in $(grep -E "$1" /out/files.txt); do echo "===== $f"; cat "$f"; done; }
+          show '/tabletmodemanager\.(cpp|h)$'
+          show '/inputmethod\.cpp$'
+          show 'VirtualKeyboard.*\.xml$'
+          show 'kwin/src/kwin\.kcfg$'
+          show 'workspaceoptions.*\.kcfg$'
+          show 'org\.kde\.plasma\.keyboard\.desktop'
+          show '/inputpanelv1window\.cpp$'
+          echo "===== grep: touch edges, touchscreen gestures, auto rotation, virtual keyboard"
+          grep -n -B2 -A12 "TouchBorderActivate\|registerTouchscreenSwipeShortcut\|touchEdge\|TouchEdges\|autoRotat\|AutoRotation\|X-KDE-Wayland-VirtualKeyboard\|devicePointToGlobalPosition\|applyScreenToDevice" \
+            $(grep -E '/(screenedge|tabbox|tabboxconfig|virtualdesktops|overvieweffect|windowvieweffect|outputconfigurationstore|connection|device|gestures|globalshortcuts|placement)\.(cpp|h)$|\.kcfg$' /out/files.txt) || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: kde-reference
