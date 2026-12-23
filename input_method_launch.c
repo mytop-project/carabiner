@@ -136,3 +136,18 @@ bool input_method_restart_after_crash(struct input_method_restarts *restarts, ui
     restarts->last_crash_ms = now_ms;
     return restarts->crashes < 5;
 }
+
+uint32_t input_method_v1_purpose(uint32_t purpose) {
+    // text-input-v3: normal 0 ... password 8, pin 9, date 10, time 11, datetime 12, terminal 13.
+    // input-method v1 (text-input-v1 numbering): ... password 8, date 9, time 10, datetime 11, terminal 12.
+    if (purpose <= 8) return purpose;
+    if (purpose == 9) return 8;
+    if (purpose <= 13) return purpose - 1;
+    return 0;
+}
+
+bool input_method_sensitive_field(uint32_t hint, uint32_t purpose) {
+    const uint32_t hidden_text = 0x40, sensitive_data = 0x80;
+    return purpose == 8 || purpose == 9 || (hint & (hidden_text | sensitive_data)) != 0;
+}
+

@@ -278,6 +278,7 @@ executable(
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    'lock_logind.c',
    'input_method_launch.c',
+   'input_method_v1.c', input_method_server_header, input_method_code,
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers

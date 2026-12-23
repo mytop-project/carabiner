@@ -38,3 +38,11 @@ struct input_method_restarts {
     uint64_t last_crash_ms;
 };
 bool input_method_restart_after_crash(struct input_method_restarts *restarts, uint64_t now_ms);
+
+// text-input-v3 content types for input-method v1, whose purpose values are
+// numbered differently from PIN on (hint bits are the same). A PIN goes over
+// as a password.
+uint32_t input_method_v1_purpose(uint32_t text_input_v3_purpose);
+// A field whose text the keyboard must not read back: password or PIN, or
+// marked hidden or sensitive (text-input-v3 values).
+bool input_method_sensitive_field(uint32_t text_input_v3_hint, uint32_t text_input_v3_purpose);

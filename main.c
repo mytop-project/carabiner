@@ -101,6 +101,8 @@
 #include "auto_rotate.h"
 #include "form_factor.h"
 #include "input_transform.h"
+#include "input_method_launch.h"
+#include "input_method_v1.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "nightlight.h"
@@ -331,6 +333,17 @@ struct server {
     size_t auto_rotate_policy_count;
     struct wl_global *data_control_global, *ext_data_control_global;
     struct virtual_keyboard *virtual_keyboard;
+    // The on-screen keyboard (tracker #1018, 3.4): started by Carabiner on a
+    // private connection, the only client that sees zwp_input_method_v1.
+    struct input_method_v1 *input_method;
+    struct wl_client *input_method_client;
+    struct wl_listener input_method_client_destroy;
+    pid_t input_method_pid;
+    struct input_method_restarts input_method_restarts;
+    char input_method_desktop[PATH_MAX];      // kwinrc [Wayland] InputMethod when it was last started
+    struct text_input *input_method_target;   // the text field the keyboard types into
+    uint32_t input_method_serial;
+    bool last_input_touch;                    // KWin's "non-mouse input": touch or pen came last
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
@@ -497,6 +510,7 @@ struct child_process {
     bool audio_shortcut;
     struct window_share *share;
     struct compartment_view *compartment_view;
+    bool input_method;
 };
 
 struct window_size_limits {
@@ -628,6 +642,8 @@ static void recover_floating_windows(struct server *server);
 static void apply_lid_policy(struct server *server);
 static void apply_auto_rotation(struct server *server);
 static void update_form_factor_inputs(struct server *server);
+static void start_input_method(struct server *server);
+static bool input_method_exited(struct server *server, pid_t pid, bool crashed);
 static void nightlight_apply(struct server *server, bool force);
 static bool output_is_internal_panel(const struct wlr_output *handle);
 static bool place_shell_applet_popup(struct window *window);
@@ -2893,6 +2909,7 @@ static int reap_children(int signal, void *data) {
     bool panel_exited = false;
     bool restart_portal = false;
     bool recover_locker = false;
+    bool restart_input_method = false;
     bool desktop_session_ended = false;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
@@ -2966,6 +2983,9 @@ static int reap_children(int signal, void *data) {
                 server->panel_recovery_attempted = false;
             }
             server->panel_recovery_pending = failed && !server->panel_recovery_attempted;
+        } else if (child->input_method) {
+            restart_input_method |= input_method_exited(server, child->pid,
+                exited == child->pid && WIFSIGNALED(child_status));
         } else if (server->polkit_agent_pid == child->pid) {
             server->polkit_agent_pid = 0;
             wlr_log(WLR_ERROR, "The desktop authentication agent exited");
@@ -3073,6 +3093,9 @@ static int reap_children(int signal, void *data) {
         free(child);
     }
     if (desktop_session_ended) return 0;
+    if (restart_input_method) {
+        start_input_method(server);
+    }
     if (recover_locker && server->locker) {
         wlr_log(WLR_INFO, "Restarting the locker once without revealing the desktop");
         start_child(server, server->locker, LOCKER_CHILD);
@@ -5328,6 +5351,50 @@ static void update_form_factor_inputs(struct server *server) {
     form_factor_set_inputs(server->form_factor, &inputs);
 }
 
+static struct text_input *focused_text_input(struct server *server) {
+    struct text_input *entry;
+    wl_list_for_each(entry, &server->text_inputs, link) {
+        if (entry->input->focused_surface && entry->input->current_enabled) {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+// Keeps the on-screen keyboard's context on the focused, enabled text field
+// (docs/input-method-v1-design.md steps 1, 2 and 4). Never while locked: lock
+// surfaces get no text input. For a password, PIN, hidden or sensitive field
+// the keyboard gets the content type but not the text already there.
+static void sync_input_method(struct server *server) {
+    if (!server->input_method) {
+        return;
+    }
+    struct text_input *target = server->locked ? NULL : focused_text_input(server);
+    if (target != server->input_method_target) {
+        if (server->input_method_target) {
+            input_method_v1_deactivate(server->input_method);
+            server->input_method_target = NULL;
+        }
+        if (target) {
+            const struct wlr_text_input_v3 *input = target->input;
+            if (input_method_v1_activate(server->input_method, input->current.content_type.hint,
+                    input_method_v1_purpose(input->current.content_type.purpose), ++server->input_method_serial)) {
+                server->input_method_target = target;
+            }
+        }
+    }
+    if (server->input_method_target) {
+        const struct wlr_text_input_v3 *input = server->input_method_target->input;
+        const bool share = !input_method_sensitive_field(input->current.content_type.hint,
+                input->current.content_type.purpose)
+            && (input->current.features & WLR_TEXT_INPUT_V3_FEATURE_SURROUNDING_TEXT)
+            && input->current.surrounding.text;
+        input_method_v1_update(server->input_method, share ? input->current.surrounding.text : "",
+            share ? input->current.surrounding.cursor : 0, share ? input->current.surrounding.anchor : 0,
+            ++server->input_method_serial);
+    }
+}
+
 static void update_text_input_support(struct server *server) {
     bool supported = false;
     const struct text_input *entry;
@@ -5335,6 +5402,7 @@ static void update_text_input_support(struct server *server) {
         supported |= entry->input->focused_surface && entry->input->current_enabled;
     }
     virtual_keyboard_set_client_supports_text_input(server->virtual_keyboard, supported);
+    sync_input_method(server);
 }
 
 static void text_input_changed(struct wl_listener *listener, void *data) {
@@ -5353,6 +5421,10 @@ static void text_input_destroyed(struct wl_listener *listener, void *data) {
     (void)data;
     struct text_input *entry = wl_container_of(listener, entry, destroy);
     struct server *server = entry->server;
+    if (server->input_method_target == entry) {
+        input_method_v1_deactivate(server->input_method);
+        server->input_method_target = NULL;
+    }
     wl_list_remove(&entry->commit.link);
     wl_list_remove(&entry->disable.link);
     wl_list_remove(&entry->destroy.link);
@@ -5841,6 +5913,7 @@ static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyb
 static void keyboard_key(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, key);
     note_input_activity(device->server);
+    device->server->last_input_touch = false;
     struct wlr_keyboard_key_event *event = data;
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
     if (key_trace_enabled()) {
@@ -6369,6 +6442,7 @@ static void touch_down(struct wl_listener *listener, void *data) {
     const struct wlr_touch_down_event *event = data;
     struct server *server = device->server;
     server->super_tap_device = NULL;
+    server->last_input_touch = true;
     note_input_activity(server);
     if (find_touch(device, event->touch_id)) {
         return;
@@ -6876,6 +6950,7 @@ static void snap_released_window(struct server *server) {
 static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
     note_input_activity(server);
+    server->last_input_touch = false;
     struct wlr_pointer_button_event *event = data;
     if (prompt_up(server)) {
         if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && event->button == BTN_LEFT) {
@@ -7242,6 +7317,10 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     }
     if (screenshot_global) {
         return false;
+    }
+    bool input_method_visible = false;
+    if (input_method_v1_filter_global(server->input_method, client, global, &input_method_visible)) {
+        return input_method_visible;
     }
     bool plasma_shell_visible = false;
     if (plasma_shell_filter_global(server->plasma_shell, client, global, &plasma_shell_visible)) {
@@ -7811,6 +7890,186 @@ static void open_settings_page(struct server *server, const char *page) {
         return;
     }
     wl_list_insert(&server->children, &child->link);
+}
+
+// ------------------------------------------------- on-screen keyboard
+// KWin starts the keyboard named in kwinrc [Wayland] InputMethod on a private
+// connection; so does Carabiner, after input_method_launch.c has checked that
+// the system installed it (tracker #1018, 3.4).
+
+static struct wl_client *input_method_authorized_client(void *data) {
+    const struct server *server = data;
+    return server->input_method_client;
+}
+
+static void input_method_client_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, input_method_client_destroy);
+    wl_list_remove(&server->input_method_client_destroy.link);
+    server->input_method_client = NULL;
+}
+
+static void stop_input_method(struct server *server) {
+    if (server->input_method_pid > 0) {
+        // The child entry stays listed and is reaped as an ordinary exit.
+        kill(-server->input_method_pid, SIGTERM);
+    }
+    server->input_method_pid = 0;
+    if (server->input_method_client) {
+        wl_client_destroy(server->input_method_client);
+    }
+}
+
+static void configured_input_method(char *out, size_t size) {
+    char path[PATH_MAX];
+    out[0] = '\0';
+    if (!kconfig_config_path("kwinrc", path, sizeof(path))
+            || !kconfig_file_value(path, "Wayland", "InputMethod", out, size)) {
+        out[0] = '\0';
+    }
+}
+
+static void start_input_method(struct server *server) {
+    stop_input_method(server);
+    if (!server->input_method) {
+        return;
+    }
+    char configured[PATH_MAX];
+    configured_input_method(configured, sizeof(configured));
+    snprintf(server->input_method_desktop, sizeof(server->input_method_desktop), "%s", configured);
+    if (!configured[0]) {
+        return;
+    }
+    const char *data_dirs = getenv("XDG_DATA_DIRS");
+    if (!data_dirs || !*data_dirs) {
+        data_dirs = "/usr/local/share:/usr/share";
+    }
+    struct input_method_command command;
+    char why[160];
+    if (!input_method_choose(configured, data_dirs, "/usr/local/bin:/usr/bin", "/usr/", 0, &command, why,
+            sizeof(why))) {
+        wlr_log(WLR_ERROR, "Not starting the on-screen keyboard %s: %s", configured, why);
+        return;
+    }
+    struct child_process *child = calloc(1, sizeof(*child));
+    int connection[2];
+    if (!child || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
+        free(child);
+        wlr_log(WLR_ERROR, "Could not open the on-screen keyboard's connection");
+        return;
+    }
+    server->input_method_client = attach_private_client(server->display, connection[0], "The on-screen keyboard");
+    if (!server->input_method_client) {
+        close(connection[1]);
+        free(child);
+        return;
+    }
+    server->input_method_client_destroy.notify = input_method_client_destroyed;
+    wl_client_add_destroy_listener(server->input_method_client, &server->input_method_client_destroy);
+    const int result = spawn_session_client(&child->pid, command.argv, NULL, NULL, connection[0], connection[1], true);
+    close(connection[1]);
+    if (result) {
+        wl_client_destroy(server->input_method_client);
+        free(child);
+        wlr_log(WLR_ERROR, "Could not start the on-screen keyboard %s: %s", command.program, strerror(result));
+        return;
+    }
+    child->input_method = true;
+    server->input_method_pid = child->pid;
+    wl_list_insert(&server->children, &child->link);
+    wlr_log(WLR_INFO, "Started the on-screen keyboard %s", command.program);
+}
+
+// Returns true when the crashed keyboard should be started again.
+static bool input_method_exited(struct server *server, pid_t pid, bool crashed) {
+    if (server->input_method_pid != pid) {
+        return false;   // one Carabiner stopped itself
+    }
+    server->input_method_pid = 0;
+    if (server->input_method_client) {
+        wl_client_destroy(server->input_method_client);
+    }
+    if (!crashed) {
+        return false;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const uint64_t now_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+    if (input_method_restart_after_crash(&server->input_method_restarts, now_ms)) {
+        wlr_log(WLR_ERROR, "The on-screen keyboard crashed; starting it again");
+        return true;
+    }
+    wlr_log(WLR_ERROR, "The on-screen keyboard keeps crashing; leaving it stopped");
+    return false;
+}
+
+static struct wlr_text_input_v3 *input_method_target_input(struct server *server) {
+    return server->input_method_target ? server->input_method_target->input : NULL;
+}
+
+static void input_method_commit_string(void *data, uint32_t serial, const char *text) {
+    (void)serial;
+    struct wlr_text_input_v3 *input = input_method_target_input(data);
+    if (input && text) {
+        wlr_text_input_v3_send_commit_string(input, text);
+        wlr_text_input_v3_send_done(input);
+    }
+}
+
+static void input_method_preedit_string(void *data, uint32_t serial, const char *text, const char *commit) {
+    (void)serial;
+    (void)commit;
+    struct wlr_text_input_v3 *input = input_method_target_input(data);
+    if (input && text) {
+        const int32_t end = (int32_t)strlen(text);
+        wlr_text_input_v3_send_preedit_string(input, text, end, end);
+        wlr_text_input_v3_send_done(input);
+    }
+}
+
+static void input_method_delete_surrounding(void *data, int32_t index, uint32_t length) {
+    struct wlr_text_input_v3 *input = input_method_target_input(data);
+    if (!input) {
+        return;
+    }
+    // input-method v1 counts from the cursor (negative is before it); v3 wants
+    // byte counts before and after the cursor.
+    const uint32_t before = index < 0 ? (uint32_t)-(int64_t)index : 0;
+    const uint32_t after = index < 0 ? (length > before ? length - before : 0) : (uint32_t)index + length;
+    wlr_text_input_v3_send_delete_surrounding_text(input, before, after);
+    wlr_text_input_v3_send_done(input);
+}
+
+static void input_method_keysym(void *data, uint32_t serial, uint32_t time, uint32_t sym, uint32_t state,
+        uint32_t modifiers) {
+    (void)serial;
+    (void)modifiers;
+    struct server *server = data;
+    struct wlr_text_input_v3 *input = input_method_target_input(server);
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    if (!input || !keyboard || !keyboard->keymap
+            || server->seat->keyboard_state.focused_surface != input->focused_surface) {
+        return;
+    }
+    // A key the focused window receives as typed (Backspace, Enter, arrows).
+    for (xkb_keycode_t code = xkb_keymap_min_keycode(keyboard->keymap);
+            code <= xkb_keymap_max_keycode(keyboard->keymap); code++) {
+        const xkb_keysym_t *symbols = NULL;
+        const int count = xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, 0, 0, &symbols);
+        for (int i = 0; i < count; i++) {
+            if (symbols[i] == sym) {
+                wlr_seat_keyboard_notify_key(server->seat, time, code - 8,
+                    state == WL_KEYBOARD_KEY_STATE_PRESSED ? WL_KEYBOARD_KEY_STATE_PRESSED
+                        : WL_KEYBOARD_KEY_STATE_RELEASED);
+                return;
+            }
+        }
+    }
+}
+
+static void input_method_context_closed(void *data) {
+    struct server *server = data;
+    server->input_method_target = NULL;
 }
 
 static bool install_screenshot_capture(struct server *server) {
@@ -8587,6 +8846,12 @@ static void facade_reconfigure(void *data) {
     if (server->form_factor) {
         form_factor_load_override(server->form_factor, saved_tablet_mode_override());
     }
+    char input_method[PATH_MAX];
+    configured_input_method(input_method, sizeof(input_method));
+    if (strcmp(input_method, server->input_method_desktop) != 0) {
+        server->input_method_restarts = (struct input_method_restarts){0};
+        start_input_method(server);
+    }
     nightlight_reload(server);
     nightlight_apply(server, false);
 }
@@ -9093,6 +9358,17 @@ int main(int argc, char *argv[]) {
         if (!server.virtual_keyboard) {
             goto cleanup;
         }
+        const struct input_method_v1_host input_method_host = {
+            .data = &server,
+            .authorized_client = input_method_authorized_client,
+            .commit_string = input_method_commit_string,
+            .preedit_string = input_method_preedit_string,
+            .delete_surrounding_text = input_method_delete_surrounding,
+            .keysym = input_method_keysym,
+            .context_closed = input_method_context_closed,
+        };
+        // Optional, like the other KDE services: without it there is no on-screen keyboard.
+        server.input_method = input_method_v1_create(server.display, &input_method_host);
         const struct form_factor_host form_factor_host = {
             .data = &server,
             .authorized_client = private_shell_client,
@@ -9275,6 +9551,7 @@ int main(int argc, char *argv[]) {
         }
         reset_idle_lock(&server);
     }
+    start_input_method(&server);
     wlr_log(WLR_INFO, "Mytop compositor listening on %s", server.display_socket);
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
     if (server.x11_display) {
@@ -9391,7 +9668,10 @@ cleanup:
         wl_list_remove(&server.constraint_pointer_focus.link);
         wl_list_remove(&server.constraint_keyboard_focus.link);
     }
+    stop_input_method(&server);
     wl_display_destroy_clients(server.display);
+    input_method_v1_destroy(server.input_method);
+    server.input_method = NULL;
     for (size_t i = 0; i < server.compartment_view_count; i++) {
         if (server.compartment_views[i].fd >= 0) close(server.compartment_views[i].fd);
     }
