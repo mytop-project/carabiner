@@ -117,6 +117,7 @@
 #include "tiling.h"
 #include "window_options.h"
 #include "screen_edges.h"
+#include "window_rules.h"
 #include "effects_scene.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
@@ -353,6 +354,8 @@ struct server {
     bool focus_without_raise;
     // Pointer screen edges and hot corners from kwinrc (screen_edges.h).
     struct screen_edges screen_edges;
+    // Window rules from kwinrulesrc (window_rules.h), read with the other window settings.
+    struct window_rules window_rules;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -609,6 +612,8 @@ struct window {
     // Keep above / keep below others (KWin's "Keep Above Others", "Keep Below Others"): only reorders windows
     // among themselves, never above panels, fullscreen, the capture indicator, the prompt or the lock screen.
     bool keep_above, keep_below;
+    // Set by window rules: kept off the task manager, or not closed by the window manager's own close actions.
+    bool skip_taskbar, not_closeable;
     bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
@@ -3787,7 +3792,7 @@ static struct output *window_output(struct server *server, double x, double y) {
 static bool task_in_scope(const struct window *window) {
     const struct server *server = window->server;
     return server->taskbar && server->panel_client && !server->locked
-        && window->workspace == server->workspace && window->surface->mapped
+        && window->workspace == server->workspace && window->surface->mapped && !window->skip_taskbar
         && !plasma_shell_is_applet_popup(server->plasma_shell, window->surface);
 }
 
@@ -3833,7 +3838,7 @@ static void task_maximize(struct wl_listener *listener, void *data) {
 static void task_close(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, task_close);
-    if (taskbar_can_control(window)) {
+    if (taskbar_can_control(window) && !window->not_closeable) {
         window->ops->request_close(window);
     }
 }
@@ -4693,6 +4698,75 @@ static bool session_capture(void *data, void *toplevel, struct session_window_st
     return false;
 }
 
+// Window rules (piece E of tracker #1017): what kwinrulesrc decides for this window, applied when it first maps
+// (`initial`) and again when the rules are reloaded, where only Force, ApplyNow and ForceTemporarily act.
+// Desktops wait for piece D's desktop ids, no-titlebar for piece I's decorations, opacity for piece F.
+static void apply_window_rules(struct window *window, bool initial) {
+    struct server *server = window->server;
+    if (server->window_rules.count == 0 || !window->surface->mapped || server->locked) {
+        return;
+    }
+    const struct window_identity identity = window->ops->get_identity(window);
+    const struct window_rule_subject subject = {
+        .resource_class = identity.app_id, .resource_name = identity.app_id, .title = identity.title,
+        .type_mask = window->handle && window->handle->parent ? WINDOW_TYPE_DIALOG_MASK : WINDOW_TYPE_NORMAL_MASK,
+    };
+    struct window_rules_decision d;
+    window_rules_evaluate(&server->window_rules, &subject, initial, &d);
+    if (d.screen.set && d.screen.value >= 0 && !window->fullscreen && !window->maximized && !window->tile_mode) {
+        // KWin numbers screens in its output order; here, the order displays were connected in.
+        int index = 0;
+        struct output *output, *target = NULL;
+        wl_list_for_each(output, &server->outputs, link) {
+            if (!output->handle->enabled) continue;
+            if (index++ == d.screen.value) {
+                target = output;
+                break;
+            }
+        }
+        const struct wlr_box box = window_layout_box(window);
+        struct output *current = usable_window_output(server, box.x + box.width / 2.0, box.y + box.height / 2.0);
+        if (target && target != current && target->usable.width > 0 && target->usable.height > 0) {
+            position_window(window,
+                target->usable.x + display_relative_offset(box.x, current ? current->usable.x : box.x,
+                    target->usable.width, box.width),
+                target->usable.y + display_relative_offset(box.y, current ? current->usable.y : box.y,
+                    target->usable.height, box.height));
+        }
+    }
+    if (d.size.set && d.size.x > 0 && d.size.y > 0 && !window->fullscreen && !window->maximized && !window->tile_mode) {
+        window->ops->request_size(window, d.size.x, d.size.y);
+    }
+    if (d.position.set && !window->fullscreen && !window->maximized && !window->tile_mode) {
+        position_window(window, d.position.x, d.position.y);
+    }
+    if (d.maximize_horizontal.set && d.maximize_vertical.set
+            && d.maximize_horizontal.value == d.maximize_vertical.value && window->ops->set_maximized
+            && window->maximized != d.maximize_horizontal.value) {
+        // Lavender maximizes both ways at once; a rule for only one direction is left alone.
+        maximize_window(window, d.maximize_horizontal.value);
+    }
+    if (d.fullscreen.set && window->fullscreen != d.fullscreen.value) {
+        fullscreen_window(window, d.fullscreen.value);
+    }
+    if (d.above.set) {
+        set_window_keep_above(window, d.above.value);
+    }
+    if (d.below.set) {
+        set_window_keep_below(window, d.below.value);
+    }
+    if (d.skip_taskbar.set && window->skip_taskbar != d.skip_taskbar.value) {
+        window->skip_taskbar = d.skip_taskbar.value;
+        sync_taskbar_window(window);
+    }
+    if (d.closeable.set) {
+        window->not_closeable = !d.closeable.value;
+    }
+    if (d.minimize.set && d.minimize.value && !window->minimized) {
+        minimize_window(window);
+    }
+}
+
 static void map_window(struct window *window, struct window *parent_window,
         bool initially_maximized, bool initially_fullscreen) {
     struct wlr_box box;
@@ -4736,6 +4810,7 @@ static void map_window(struct window *window, struct window *parent_window,
         wl_list_insert(&server->mapped_windows, &window->mapped_link);
     }
     update_window_suspension(window);
+    apply_window_rules(window, true);
 }
 
 /* Convert the shell's logical desktop coordinates to a placement that fits
@@ -4825,6 +4900,8 @@ static void unmap_window(struct window *window) {
     if (server->focus_pending == window) server->focus_pending = NULL;
     if (server->raise_pending == window) server->raise_pending = NULL;
     window->tile_mode = TILE_NONE;
+    window->keep_above = window->keep_below = false;
+    window->skip_taskbar = window->not_closeable = false;
     bool active = next_workspace_window(server, &server->mapped_windows) == window;
     drop_taskbar_window(window);
     wl_list_remove(&window->mapped_link);
@@ -6223,7 +6300,7 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
             return true;
         }
         if (close_window) {
-            current->ops->request_close(current);
+            if (!current->not_closeable) current->ops->request_close(current);
         } else if (tile) {
             quick_tile_shortcut(current, shortcut == PREVIOUS_DISPLAY_KEY ? TILE_LEFT
                 : shortcut == NEXT_DISPLAY_KEY ? TILE_RIGHT : shortcut == MAXIMIZE_KEY ? TILE_TOP : TILE_BOTTOM);
@@ -7535,6 +7612,7 @@ static bool run_mouse_command(struct server *server, struct window *window, enum
         minimize_window(window);
         return true;
     case WINDOW_MOUSE_CLOSE:
+        if (window->not_closeable) return false;
         window->ops->request_close(window);
         return true;
     case WINDOW_MOUSE_ACTIVATE_RAISE_AND_MOVE:
@@ -9848,9 +9926,9 @@ static uint32_t saved_tablet_mode_override(void);
 
 // Window policy settings from kwinrc (piece E of tracker #1017): read at start and on org.kde.KWin.reconfigure,
 // which KDE's Window Behavior and Screen Edges pages call after saving.
-static char *read_kwinrc_text(void) {
+static char *read_config_text(const char *name) {
     char path[PATH_MAX];
-    if (!kconfig_config_path("kwinrc", path, sizeof(path))) return NULL;
+    if (!kconfig_config_path(name, path, sizeof(path))) return NULL;
     FILE *file = fopen(path, "r");
     if (!file) return NULL;
     const size_t limit = 256 * 1024;
@@ -9864,7 +9942,7 @@ static char *read_kwinrc_text(void) {
 }
 
 static void window_policy_reload(struct server *server) {
-    char *kwinrc = read_kwinrc_text();
+    char *kwinrc = read_config_text("kwinrc");
     tiling_config_from_kwinrc(kwinrc, &server->tiling);
     window_options_from_kwinrc(kwinrc, &server->window_options);
     struct screen_edges_config edge_config;
@@ -9879,6 +9957,18 @@ static void window_policy_reload(struct server *server) {
     }
     screen_edges_set_config(&server->screen_edges, &edge_config);
     update_screen_edge_layout(server);
+
+    char *rules_text = read_config_text("kwinrulesrc");
+    struct window_rules rules;
+    if (window_rules_parse(rules_text, &rules)) {
+        window_rules_free(&server->window_rules);
+        server->window_rules = rules;
+    }
+    free(rules_text);
+    struct window *window, *next;
+    wl_list_for_each_safe(window, next, &server->mapped_windows, mapped_link) {
+        apply_window_rules(window, false);
+    }
 }
 
 static void facade_reconfigure(void *data) {
@@ -10850,6 +10940,7 @@ cleanup:
     if (server.focus_timer) {
         wl_event_source_remove(server.focus_timer);
     }
+    window_rules_free(&server.window_rules);
     if (server.raise_timer) {
         wl_event_source_remove(server.raise_timer);
     }
