@@ -32,7 +32,9 @@ jobs:
           for srpm in /srpm/*.src.rpm; do
             rpm2cpio "$srpm" | cpio -idm --quiet
           done
-          for tarball in *.tar.*; do tar -xf "$tarball"; done
+          for tarball in *.tar.xz *.tar.gz *.tar.bz2; do
+            [ -f "$tarball" ] && { tar -xf "$tarball" || echo "could not unpack $tarball"; }
+          done
           ls
       - name: Collect the files the design reads
         run: |
