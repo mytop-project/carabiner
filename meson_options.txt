@@ -3,3 +3,9 @@ option(
   type: 'string',
   description: 'Path to matching wlroots source when the layer-shell protocol header is not installed',
 )
+option(
+  'launch_icon_helper',
+  type: 'feature',
+  value: 'auto',
+  description: 'Build rainbow-launch-icon (needs Qt 6 Gui), which draws the launch feedback icon',
+)

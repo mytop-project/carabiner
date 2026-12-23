@@ -82,6 +82,12 @@
 #include "output_setups.h"
 #include "battery_guard.h"
 #include "plasma_shell.h"
+#include "activation_feedback.h"
+#include "launch_session.h"
+
+#ifndef LAUNCH_ICON_HELPER
+#define LAUNCH_ICON_HELPER "/usr/libexec/rainbow-launch-icon"
+#endif
 #include "global_shortcuts.h"
 #include "kglobalaccel_host.h"
 #include "caller_identity.h"
@@ -269,6 +275,8 @@ struct server {
     bool setups_idle_remember, setups_idle_reconcile, setups_skip_remember;
     struct global_shortcuts *global_shortcuts;
     struct plasma_shell *plasma_shell;
+    struct activation_feedback *activation_feedback;
+    struct launch_session *launch;
     struct kglobalaccel_host *kglobalaccel;
     // What the person has allowed programs to do over the bus (see caller_rules.h); lives as long as the session.
     struct caller_rules *caller_rules;
@@ -2321,6 +2329,7 @@ static void set_locked(struct server *server, bool locked) {
         }
         clear_pointer_constraint(server);
         stop_all_shares(server);
+        launch_session_clear(server->launch);
         server->portal_restart_pending = false;
         stop_portal(server);
     }
@@ -3635,6 +3644,7 @@ static void sync_taskbar_identity(struct window *window) {
     if (!window->task->app_id || strcmp(window->task->app_id, app_id) != 0) {
         wlr_foreign_toplevel_handle_v1_set_app_id(window->task, app_id);
     }
+    launch_session_window_shown(window->server->launch, app_id);
 }
 
 static void window_title_changed(struct wl_listener *listener, void *data) {
@@ -6497,6 +6507,7 @@ static void new_pointer_constraint(struct wl_listener *listener, void *data) {
 }
 
 static void pointer_motion(struct server *server, uint32_t time) {
+    launch_session_pointer_moved(server->launch);
     if (server->drag_icon) {
         wlr_scene_node_set_position(&server->drag_icon->node,
             layout_coordinate(server->cursor->x), layout_coordinate(server->cursor->y));
@@ -6837,27 +6848,40 @@ static bool client_controls_cursor(const struct server *server, const struct wlr
         && server->seat->pointer_state.focused_client == client;
 }
 
-static void new_activation_token(struct wl_listener *listener, void *data) {
-    struct server *server = wl_container_of(listener, server, new_activation_token);
-    struct wlr_xdg_activation_token_v1 *token = data;
+static bool grant_activation_token(struct server *server, struct wlr_xdg_activation_token_v1 *token) {
     if (server->locked || token->seat != server->seat || !token->surface) {
-        return;
+        return false;
     }
     struct wlr_surface *keyboard = server->seat->keyboard_state.focused_surface;
     struct wlr_surface *pointer = server->seat->pointer_state.focused_surface;
     if (token->surface != keyboard && token->surface != pointer) {
-        return;
+        return false;
     }
     struct wl_client *client = wl_resource_get_client(token->surface->resource);
     struct wlr_seat_client *seat_client = wlr_seat_client_for_wl_client(server->seat, client);
-    if (seat_client && wlr_seat_client_validate_event_serial(seat_client, token->serial)) {
+    return seat_client && wlr_seat_client_validate_event_serial(seat_client, token->serial);
+}
+
+static void new_activation_token(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_activation_token);
+    struct wlr_xdg_activation_token_v1 *token = data;
+    const bool granted = grant_activation_token(server, token);
+    if (granted) {
         token->data = server;
+    }
+    // Launch feedback (KWin's startup feedback): for a token carabiner grants, and for every token the shell
+    // asks for when it launches an app (KWin treats the shell as privileged the same way).
+    const bool from_shell = token->surface && server->panel_client
+        && wl_resource_get_client(token->surface->resource) == server->panel_client;
+    if (!server->locked && token->app_id && (granted || from_shell)) {
+        launch_session_start(server->launch, token->app_id, token->token);
     }
 }
 
 static void request_activation(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, request_activation);
     const struct wlr_xdg_activation_v1_request_activate_event *event = data;
+    launch_session_token_used(server->launch, event->token->token);
     if (server->locked || exclusive_layer(server) || event->token->data != server || !event->surface->mapped) {
         return;
     }
@@ -7028,6 +7052,10 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     bool plasma_shell_visible = false;
     if (plasma_shell_filter_global(server->plasma_shell, client, global, &plasma_shell_visible)) {
         return plasma_shell_visible;
+    }
+    bool activation_feedback_visible = false;
+    if (activation_feedback_filter_global(server->activation_feedback, client, global, &activation_feedback_visible)) {
+        return activation_feedback_visible;
     }
     bool output_management_visible = false;
     if (output_management_filter_global(server->output_management, client, global, &output_management_visible)) {
@@ -8455,6 +8483,47 @@ static void form_factor_state_changed(void *data) {
     kwin_facade_tablet_mode_changed(server->kwin_facade);
 }
 
+static void launch_pointer(void *data, struct launch_session_pointer *pointer) {
+    struct server *server = data;
+    pointer->x = server->cursor->x;
+    pointer->y = server->cursor->y;
+    pointer->hidden = server->locked;
+    pointer->scale = 1.0f;
+    struct wlr_output *output = wlr_output_layout_output_at(server->layout, server->cursor->x, server->cursor->y);
+    struct wlr_box box = {0};
+    if (output) {
+        wlr_output_layout_get_box(server->layout, output, &box);
+        pointer->scale = output->scale;
+    }
+    if (wlr_box_empty(&box)) {
+        box = (struct wlr_box){.x = (int)server->cursor->x - 4096, .y = (int)server->cursor->y - 4096,
+            .width = 8192, .height = 8192};
+    }
+    pointer->box_x = box.x;
+    pointer->box_y = box.y;
+    pointer->box_width = box.width;
+    pointer->box_height = box.height;
+}
+
+static const char *launch_active_app_id(void *data) {
+    struct server *server = data;
+    struct window *window = keyboard_focused_window(server);
+    return window ? window->ops->get_identity(window).app_id : NULL;
+}
+
+static void launch_track_child(void *data, pid_t pid) {
+    struct server *server = data;
+    struct child_process *child = calloc(1, sizeof(*child));
+    if (!child) {
+        // Not tracked: SIGCHLD stays set to reap through the child list only, so kill it now.
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return;
+    }
+    child->pid = pid;
+    wl_list_insert(&server->children, &child->link);
+}
+
 int main(int argc, char *argv[]) {
     struct server server = {.compartment_socket = -1};
     int lock_fd = -1;
@@ -8638,6 +8707,12 @@ int main(int argc, char *argv[]) {
         };
         server.plasma_shell = plasma_shell_create(server.display, &shell_host);
         if (!server.plasma_shell) goto cleanup;
+        const struct activation_feedback_host feedback_host = {
+            .data = &server,
+            .authorized_client = private_shell_client,
+        };
+        server.activation_feedback = activation_feedback_create(server.display, &feedback_host);
+        if (!server.activation_feedback) goto cleanup;
         server.global_shortcuts = global_shortcuts_create(server.display, &shortcuts_host);
         if (!server.global_shortcuts) {
             goto cleanup;
@@ -8877,6 +8952,21 @@ int main(int argc, char *argv[]) {
             }
         }
     }
+    {
+        const struct launch_session_host launch_host = {
+            .data = &server,
+            .loop = wl_display_get_event_loop(server.display),
+            .layer = server.layers[DRAG_ICON],
+            .feedback = server.activation_feedback,
+            .helper_path = LAUNCH_ICON_HELPER,
+            .cursor_size = cursor_size,
+            .pointer = launch_pointer,
+            .active_app_id = launch_active_app_id,
+            .track_child = launch_track_child,
+        };
+        // Optional: without it there is simply no launch feedback.
+        server.launch = launch_session_create(&launch_host);
+    }
     if (!server.activation_timer && !start_desktop_components(&server)) {
         goto cleanup;
     }
@@ -9045,6 +9135,10 @@ cleanup:
     server.kglobalaccel = NULL;
     global_shortcuts_destroy(server.global_shortcuts);
     server.global_shortcuts = NULL;
+    launch_session_destroy(server.launch);
+    server.launch = NULL;
+    activation_feedback_destroy(server.activation_feedback);
+    server.activation_feedback = NULL;
     plasma_shell_destroy(server.plasma_shell);
     server.plasma_shell = NULL;
     output_management_destroy(server.output_management);

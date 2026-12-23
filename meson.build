@@ -243,18 +243,43 @@ plasma_shell_code = custom_target(
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# KDE's activation feedback (two interfaces of plasma-window-management.xml), for the shell's task manager.
+activation_feedback_xml = files('protocols/plasma-activation-feedback.xml')
+activation_feedback_header = custom_target(
+  'plasma-activation-feedback-server-header',
+  input: activation_feedback_xml,
+  output: 'plasma-activation-feedback-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+activation_feedback_client_header = custom_target(
+  'plasma-activation-feedback-client-header',
+  input: activation_feedback_xml,
+  output: 'plasma-activation-feedback-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+activation_feedback_code = custom_target(
+  'plasma-activation-feedback-code',
+  input: activation_feedback_xml,
+  output: 'plasma-activation-feedback-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+libm = cc.find_library('m', required: false)
+launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
+
 executable(
   'mytop-compositor',
   ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
+   'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
    + kde_output_server_headers + kde_output_code + private_server_headers + private_code,
-  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput],
-  c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : [])
+  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm],
+  c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
+    '-DLAUNCH_ICON_HELPER="' + launch_icon_helper_path + '"'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : [])
     + (libinput.found() ? ['-DMYTOP_HAVE_LIBINPUT'] : []),
   install: true,
 )
@@ -288,6 +313,21 @@ executable(
   install: true,
   install_dir: get_option('libexecdir'),
 )
+
+# Launch feedback's icon helper (Qt: KDE's icon theme, outside the compositor). Optional: without it the
+# compositor still tells the task manager, but draws no icon by the pointer.
+qt6_gui = dependency('Qt6Gui', required: get_option('launch_icon_helper'))
+if qt6_gui.found() and add_languages('cpp', native: false, required: get_option('launch_icon_helper'))
+  executable(
+    'rainbow-launch-icon',
+    ['tools/rainbow-launch-icon.cpp'],
+    dependencies: [qt6_gui],
+    override_options: ['cpp_std=c++17'],
+    cpp_args: ['-fPIC'],
+    install: true,
+    install_dir: get_option('libexecdir'),
+  )
+endif
 
 # Protocol tests on wlroots' headless backend. Run with `meson test`.
 test_c_args = ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L']
@@ -472,3 +512,21 @@ if systemd.found()
   )
   test('screensaver-host', screensaver_host_test, timeout: 60)
 endif
+
+launch_feedback_test = executable(
+  'test-launch-feedback',
+  ['tests/test_launch_feedback.c', 'launch_feedback.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('launch-feedback', launch_feedback_test, timeout: 30)
+activation_feedback_test = executable(
+  'test-activation-feedback',
+  ['tests/test_activation_feedback.c', 'activation_feedback.c', activation_feedback_header,
+   activation_feedback_client_header, activation_feedback_code],
+  dependencies: [wayland_server, wayland_client],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('activation-feedback', activation_feedback_test, timeout: 30)

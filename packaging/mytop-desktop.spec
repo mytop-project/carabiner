@@ -31,6 +31,9 @@ BuildRequires:  pkgconfig(wlroots-0.19)
 BuildRequires:  pkgconfig(xcb-icccm)
 BuildRequires:  pkgconfig(xcb-ewmh)
 BuildRequires:  pkgconfig(xkbcommon)
+# Launch feedback's icon helper draws the icon with Qt, outside the compositor.
+BuildRequires:  gcc-c++
+BuildRequires:  pkgconfig(Qt6Gui)
 Suggests:       xorg-x11-server-Xwayland
 Provides:       mytop-compositor = %{version}-%{release}
 Provides:       mytop-compositor%{?_isa} = %{version}-%{release}
@@ -193,7 +196,7 @@ mkdir -p wlroots/protocol
 cp %{SOURCE2} wlroots/protocol/
 
 %build
-%meson -Dwlroots_source_dir="$PWD/wlroots"
+%meson -Dwlroots_source_dir="$PWD/wlroots" -Dlaunch_icon_helper=enabled
 %meson_build
 
 %install
@@ -242,6 +245,7 @@ grep -Fx 'DesktopNames=Mytop-Lavender;Mytop;KDE;' "$preview_entry"
 test -x %{buildroot}%{_bindir}/mytop-session
 test -x %{buildroot}%{_bindir}/mytop-compositor
 test -x %{buildroot}%{_libexecdir}/mytop-screenshot
+test -x %{buildroot}%{_libexecdir}/rainbow-launch-icon
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-launcher
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-lock
@@ -295,6 +299,7 @@ fi
 %doc README.md
 %{_bindir}/mytop-compositor
 %{_libexecdir}/mytop-screenshot
+%{_libexecdir}/rainbow-launch-icon
 
 %files -n rainbow-session-common
 %license LICENSE windowcast/LICENSE
