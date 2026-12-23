@@ -125,6 +125,7 @@
 #include "window_options.h"
 #include "screen_edges.h"
 #include "window_rules.h"
+#include "window_menu.h"
 #include "effects_scene.h"
 #include "a11y_effects.h"
 #include "a11y_render.h"
@@ -397,6 +398,13 @@ struct server {
     struct screen_edges screen_edges;
     // Window rules from kwinrulesrc (window_rules.h), read with the other window settings.
     struct window_rules window_rules;
+    // The window menu (window_menu.h): its panels on screen, the window it is for, and a key or button press the
+    // menu took, so its release is kept too. `menu_grab` is a Move or Resize chosen in the menu, ended by a click.
+    struct window_menu window_menu;
+    bool window_menu_open, menu_grab;
+    struct window *window_menu_window;
+    struct wlr_scene_buffer *window_menu_surfaces[WINDOW_MENU_PANEL_COUNT];
+    uint32_t window_menu_key, window_menu_button;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -667,6 +675,7 @@ struct window {
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
     struct wl_listener request_resize;
     struct wl_listener request_minimize;
+    struct wl_listener request_show_window_menu;
     struct wl_listener title_changed, app_id_changed;
     struct wl_listener task_activate, task_minimize, task_maximize, task_close, task_destroy;
     // Server-side decoration: the frame, which protocol asked for it, and the outer frame size last asked for
@@ -861,6 +870,7 @@ static void check_capture_output(struct server *server) {
 static void maximize_window(struct window *window, bool maximize);
 static void sync_decoration(struct window *window);
 static void forget_decoration_pointer(struct window *window);
+static void adopt_kde_decoration(struct window *window);
 static struct decoration_extents frame_extents(const struct window *window);
 static void position_window(struct window *window, int x, int y);
 static void xdg_window_request_size(struct window *window, int width, int height);
@@ -1021,6 +1031,9 @@ static void finish_window_grab(struct server *server);
 static bool prompt_up(const struct server *server);
 static void prompt_refresh(struct server *server);
 static bool prompt_key(struct server *server, struct wlr_keyboard *keyboard, const struct wlr_keyboard_key_event *event);
+static bool window_menu_handle_key(struct server *server, struct wlr_keyboard *keyboard,
+    const struct wlr_keyboard_key_event *event);
+static void window_menu_hide(struct server *server);
 static void prompt_press(struct server *server, double lx, double ly);
 static int prompt_timer_tick(void *data);
 
@@ -2380,6 +2393,7 @@ static void finish_window_grab(struct server *server) {
     }
     server->grabbed_window = NULL;
     server->resize_edges = WLR_EDGE_NONE;
+    server->menu_grab = false;
 #if WLR_HAS_XWAYLAND
     server->xwayland_press_window = NULL;
 #endif
@@ -4753,6 +4767,25 @@ static void request_move(struct wl_listener *listener, void *data) {
     begin_window_grab(window, event->seat, event->serial);
 }
 
+static void show_window_menu(struct server *server, struct window *window, int x, int y);
+
+// An app drawing its own titlebar asks for the window menu on right click (xdg_toplevel.show_window_menu). Like a
+// move request, it counts only with a valid serial from this seat's pointer.
+static void request_show_window_menu(struct wl_listener *listener, void *data) {
+    struct window *window = wl_container_of(listener, window, request_show_window_menu);
+    const struct wlr_xdg_toplevel_show_window_menu_event *event = data;
+    struct server *server = window->server;
+    struct wlr_surface *origin = server->seat->pointer_state.focused_surface;
+    if (event->seat->seat != server->seat || !origin || wlr_surface_get_root_surface(origin) != window->surface
+            || !wlr_seat_validate_pointer_grab_serial(server->seat, origin, event->serial)) {
+        return;
+    }
+    // The request is in surface coordinates; the window's node sits at its geometry's top-left corner.
+    const struct wlr_box geometry = window->ops->get_geometry(window);
+    show_window_menu(server, window, window->tree->node.x + event->x - geometry.x,
+        window->tree->node.y + event->y - geometry.y);
+}
+
 static void request_minimize(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, request_minimize);
@@ -5023,9 +5056,12 @@ static void map_window(struct window *window, struct window *parent_window,
     position_window(window,
         box.x + display_relative_offset(x_offset, 0, box.width, geometry.width),
         box.y + display_relative_offset(y_offset, 0, box.height, geometry.height));
-    // Under the touch profile a new top-level window fills the screen.
+    // A new top-level window fills the screen only when the shell chose the touch
+    // profile (Lilac, as Plasma Mobile does). Lavender's own tablet mode follows
+    // KWin on the desktop, which places windows as usual (tracker #1018, 3.6).
     const bool touch_profile = !parent_window && !server->locked && server->form_factor
-        && form_factor_profile(server->form_factor) == FORM_FACTOR_PROFILE_TOUCH;
+        && form_factor_profile(server->form_factor) == FORM_FACTOR_PROFILE_TOUCH
+        && form_factor_profile_chosen(server->form_factor);
     if (initially_maximized || touch_profile) {
         maximize_window(window, true);
     }
@@ -5131,6 +5167,7 @@ static void unmap_window(struct window *window) {
         finish_window_grab(server);
     }
     if (server->focus_pending == window) server->focus_pending = NULL;
+    if (server->window_menu_window == window) window_menu_hide(server);
     if (server->raise_pending == window) server->raise_pending = NULL;
     window->tile_mode = TILE_NONE;
     window->keep_above = window->keep_below = false;
@@ -5238,6 +5275,7 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&window->request_move.link);
     wl_list_remove(&window->request_resize.link);
     wl_list_remove(&window->request_minimize.link);
+    wl_list_remove(&window->request_show_window_menu.link);
     wl_list_remove(&window->title_changed.link);
     wl_list_remove(&window->app_id_changed.link);
     wlr_scene_node_destroy(&window->tree->node);
@@ -5765,6 +5803,8 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     listen_wayland(&handle->events.request_move, &window->request_move, request_move);
     listen_wayland(&handle->events.request_resize, &window->request_resize, request_resize);
     listen_wayland(&handle->events.request_minimize, &window->request_minimize, request_minimize);
+    listen_wayland(&handle->events.request_show_window_menu, &window->request_show_window_menu,
+        request_show_window_menu);
     listen_wayland(&handle->events.set_title, &window->title_changed, window_title_changed);
     listen_wayland(&handle->events.set_app_id, &window->app_id_changed, window_app_id_changed);
 }
@@ -7241,6 +7281,7 @@ static void keyboard_key_deliver(struct wl_listener *listener, void *data) {
         kglobalaccel_host_cancel_modifier_only(server->kglobalaccel);
     }
     if (prompt_key(server, keyboard, event)) return;
+    if (window_menu_handle_key(server, keyboard, event)) return;
     if (overview_key_event(device, keyboard, event)) return;
     if (server->switcher_device && (server->switcher_device != device
             || (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_TAB
@@ -8252,6 +8293,267 @@ static void new_pointer_constraint(struct wl_listener *listener, void *data) {
     update_pointer_constraint(server, surface, sx, sy);
 }
 
+// The window menu (piece E of tracker #1017, window_menu.h): KWin's UserActionsMenu, drawn by the compositor on
+// the switcher's layer, taking keys and clicks from the physical seat only while it is open.
+static void window_menu_hide(struct server *server) {
+    for (int i = 0; i < WINDOW_MENU_PANEL_COUNT; i++) {
+        if (server->window_menu_surfaces[i]) {
+            wlr_scene_node_destroy(&server->window_menu_surfaces[i]->node);
+            server->window_menu_surfaces[i] = NULL;
+        }
+    }
+    server->window_menu_open = false;
+    server->window_menu_window = NULL;
+}
+
+static void window_menu_redraw(struct server *server) {
+    for (int i = 0; i < WINDOW_MENU_PANEL_COUNT; i++) {
+        if (server->window_menu_surfaces[i]) {
+            wlr_scene_node_destroy(&server->window_menu_surfaces[i]->node);
+            server->window_menu_surfaces[i] = NULL;
+        }
+    }
+    if (!server->window_menu_open) return;
+    const struct window_menu_panel *main_panel = &server->window_menu.panels[WINDOW_MENU_MAIN];
+    struct wlr_output *at = wlr_output_layout_output_at(server->layout, main_panel->x, main_panel->y);
+    const double scale = !at ? 1 : at->scale > 4 ? 4 : at->scale < 1 ? 1 : at->scale;
+    for (int id = 0; id < WINDOW_MENU_PANEL_COUNT; id++) {
+        struct wlr_buffer *pixels = window_menu_render(&server->window_menu, id, scale);
+        if (!pixels) continue;
+        struct wlr_scene_buffer *surface = wlr_scene_buffer_create(server->layers[WINDOW_SWITCHER], pixels);
+        wlr_buffer_drop(pixels);
+        if (!surface) continue;
+        const struct window_menu_panel *panel = &server->window_menu.panels[id];
+        wlr_scene_buffer_set_dest_size(surface, panel->width, panel->height);
+        wlr_scene_node_set_position(&surface->node, panel->x, panel->y);
+        server->window_menu_surfaces[id] = surface;
+    }
+}
+
+static void show_window_menu(struct server *server, struct window *window, int x, int y) {
+    if (server->locked || prompt_up(server) || !window->surface->mapped || !window_visible(window)) {
+        return;
+    }
+    cancel_switcher(server);
+    if (server->grabbed_window) finish_window_grab(server);
+    struct window_menu_window_state state = {
+        .desktop_count = WORKSPACE_COUNT, .current_desktop = (int)window->workspace,
+        .maximizable = window->ops->set_maximized != NULL, .maximized = window->maximized,
+        .minimizable = true, .closeable = !window->not_closeable,
+        .movable = !window->fullscreen && !window->maximized, .resizable = !window->fullscreen && !window->maximized,
+        .keep_above = window->keep_above, .keep_below = window->keep_below,
+        .fullscreenable = window->ops->set_fullscreen != NULL, .fullscreen = window->fullscreen,
+        .rules_supported = server->settings_app != NULL,
+    };
+    const struct wlr_box box = window_layout_box(window);
+    struct output *current = usable_window_output(server, box.x + box.width / 2.0, box.y + box.height / 2.0);
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!output->handle->enabled || state.screen_count == WINDOW_MENU_MAX_SCREENS) continue;
+        if (output == current) state.current_screen = state.screen_count;
+        snprintf(state.screen_names[state.screen_count++], sizeof(state.screen_names[0]), "%s", output->handle->name);
+    }
+    window_menu_build(&server->window_menu, &state);
+    struct output *place = output_for(server, wlr_output_layout_output_at(server->layout, x, y));
+    if (!place) place = current;
+    if (!place) return;
+    struct wlr_box bounds;
+    wlr_output_layout_get_box(server->layout, place->handle, &bounds);
+    window_menu_place(&server->window_menu, x, y, bounds.x, bounds.y, bounds.width, bounds.height);
+    server->window_menu_open = true;
+    server->window_menu_window = window;
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+    window_menu_redraw(server);
+}
+
+static void send_window_to_workspace(struct window *window, unsigned workspace) {
+    struct server *server = window->server;
+    if (workspace >= WORKSPACE_COUNT || workspace == window->workspace) return;
+    const bool was_focused = keyboard_focused_window(server) == window;
+    window->workspace = workspace;
+    wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
+    update_window_suspension(window);
+    sync_taskbar_window(window);
+    if (was_focused && !window_visible(window)) {
+        set_window_activated(window, false);
+        restore_focus(server);
+    }
+}
+
+static void send_window_to_screen(struct window *window, int index) {
+    struct server *server = window->server;
+    struct output *output, *target = NULL;
+    int n = 0;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!output->handle->enabled) continue;
+        if (n++ == index) {
+            target = output;
+            break;
+        }
+    }
+    if (!target || target->usable.width <= 0 || target->usable.height <= 0) return;
+    if (window->tile_mode && !window->fullscreen && !window->maximized) {
+        tile_window_on(window, window->tile_mode, target);
+        return;
+    }
+    const struct wlr_box box = window_layout_box(window);
+    struct output *current = usable_window_output(server, box.x + box.width / 2.0, box.y + box.height / 2.0);
+    if (current == target) return;
+    position_window(window,
+        target->usable.x + display_relative_offset(box.x, current ? current->usable.x : box.x, target->usable.width,
+            box.width),
+        target->usable.y + display_relative_offset(box.y, current ? current->usable.y : box.y, target->usable.height,
+            box.height));
+    if (window->maximized || window->fullscreen) {
+        window->configured_area = (struct wlr_box){0};
+        window->fullscreen_moved = window->fullscreen;
+        update_window_area(window);
+    }
+}
+
+// Move and Resize from the menu: the window follows the pointer until the next click, as in KWin.
+static void start_menu_grab(struct window *window, bool resize) {
+    struct server *server = window->server;
+    if (window->fullscreen || window->maximized || server->grabbed_window) return;
+    const struct wlr_box box = window_layout_box(window);
+    wlr_cursor_warp(server->cursor, NULL, resize ? box.x + box.width - 1 : box.x + box.width / 2.0,
+        resize ? box.y + box.height - 1 : box.y + box.height / 2.0);
+    if (!grab_window_now(window)) return;
+    if (resize) start_window_resize(window, WLR_EDGE_BOTTOM | WLR_EDGE_RIGHT);
+    server->menu_grab = true;
+}
+
+static void run_window_menu_command(struct server *server, struct window *window, enum window_menu_command command,
+        int argument) {
+    if (!window || !window->surface->mapped || server->locked) return;
+    switch (command) {
+    case WINDOW_MENU_MOVE_TO_DESKTOP:
+        send_window_to_workspace(window, (unsigned)argument);
+        break;
+    case WINDOW_MENU_MOVE_TO_SCREEN:
+        send_window_to_screen(window, argument);
+        break;
+    case WINDOW_MENU_MAXIMIZE:
+        maximize_window(window, !window->maximized);
+        break;
+    case WINDOW_MENU_MINIMIZE:
+        minimize_window(window);
+        break;
+    case WINDOW_MENU_KEEP_ABOVE:
+        set_window_keep_above(window, !window->keep_above);
+        break;
+    case WINDOW_MENU_KEEP_BELOW:
+        set_window_keep_below(window, !window->keep_below);
+        break;
+    case WINDOW_MENU_FULLSCREEN:
+        fullscreen_window(window, !window->fullscreen);
+        break;
+    case WINDOW_MENU_MOVE:
+    case WINDOW_MENU_RESIZE:
+        start_menu_grab(window, command == WINDOW_MENU_RESIZE);
+        break;
+    case WINDOW_MENU_WINDOW_RULES:
+    case WINDOW_MENU_APPLICATION_RULES:
+        // RuleBook::edit opens the rules page for this window; filling it in needs getWindowInfo, still to come.
+        open_settings_page(server, "kcm_kwinrules");
+        break;
+    case WINDOW_MENU_CLOSE:
+        if (!window->not_closeable) window->ops->request_close(window);
+        break;
+    default:
+        break;
+    }
+}
+
+static void finish_window_menu(struct server *server, struct window_menu_result result) {
+    if (result.close) {
+        struct window *window = server->window_menu_window;
+        window_menu_hide(server);
+        if (result.command != WINDOW_MENU_NONE) run_window_menu_command(server, window, result.command, result.argument);
+    } else if (result.redraw) {
+        window_menu_redraw(server);
+    }
+}
+
+static bool window_menu_pointer_moved(struct server *server) {
+    if (!server->window_menu_open) return false;
+    if (server->locked) {
+        window_menu_hide(server);
+        return false;
+    }
+    finish_window_menu(server, window_menu_pointer_motion(&server->window_menu, server->cursor->x, server->cursor->y));
+    return true;
+}
+
+static bool window_menu_button(struct server *server, const struct wlr_pointer_button_event *event) {
+    if (server->window_menu_button && event->state == WL_POINTER_BUTTON_STATE_RELEASED
+            && event->button == server->window_menu_button) {
+        server->window_menu_button = 0;
+        return true;
+    }
+    if (!server->window_menu_open) return false;
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        server->window_menu_button = event->button;
+        finish_window_menu(server, window_menu_pointer_press(&server->window_menu, server->cursor->x,
+            server->cursor->y));
+    }
+    return true;
+}
+
+// Alt+F3 opens the menu for the focused window (KWin's "Window Operations Menu"); while it is open every key
+// goes to it.
+static bool window_menu_handle_key(struct server *server, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    if (server->window_menu_key && event->keycode == server->window_menu_key
+            && event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        server->window_menu_key = 0;
+        return true;
+    }
+    const uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard)
+        & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL);
+    if (!server->window_menu_open) {
+        if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED || event->keycode != KEY_F3 || modifiers != WLR_MODIFIER_ALT
+                || server->locked || server->focused_layer) {
+            return false;
+        }
+        struct window *window = keyboard_focused_window(server);
+        if (!window) return false;
+        const struct wlr_box box = window_layout_box(window);
+        show_window_menu(server, window, box.x, box.y);
+        server->window_menu_key = event->keycode;
+        return server->window_menu_open;
+    }
+    if (server->locked) {
+        window_menu_hide(server);
+        return false;
+    }
+    if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED) return true;
+    const xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->xkb_state, event->keycode + 8);
+    enum window_menu_key key;
+    switch (sym) {
+    case XKB_KEY_Up: key = WINDOW_MENU_KEY_UP; break;
+    case XKB_KEY_Down: key = WINDOW_MENU_KEY_DOWN; break;
+    case XKB_KEY_Left: key = WINDOW_MENU_KEY_LEFT; break;
+    case XKB_KEY_Right: key = WINDOW_MENU_KEY_RIGHT; break;
+    case XKB_KEY_Home: key = WINDOW_MENU_KEY_HOME; break;
+    case XKB_KEY_End: key = WINDOW_MENU_KEY_END; break;
+    case XKB_KEY_Return:
+    case XKB_KEY_KP_Enter:
+    case XKB_KEY_space: key = WINDOW_MENU_KEY_ACTIVATE; break;
+    case XKB_KEY_Escape: key = WINDOW_MENU_KEY_ESCAPE; break;
+    default: {
+        const uint32_t codepoint = xkb_keysym_to_utf32(sym);
+        if (codepoint > 0x20 && codepoint < 0x7f) {
+            finish_window_menu(server, window_menu_mnemonic(&server->window_menu, (char)codepoint));
+        }
+        return true;
+    }
+    }
+    finish_window_menu(server, window_menu_key(&server->window_menu, key));
+    return true;
+}
+
 // Runs what a screen edge or hot corner is set to do (Edge::handleAction). Effects' corners (Overview, Grid
 // View, Present Windows) open piece C's overview.
 static void facade_set_showing_desktop(void *data, bool showing);
@@ -8314,6 +8616,9 @@ static void pointer_motion(struct server *server, uint32_t time) {
     if (prompt_up(server)) {
         // No client sees the pointer while the prompt is up.
         wlr_seat_pointer_notify_clear_focus(server->seat);
+        return;
+    }
+    if (window_menu_pointer_moved(server)) {
         return;
     }
     check_screen_edges(server, time);
@@ -8582,10 +8887,47 @@ static bool run_mouse_command(struct server *server, struct window *window, enum
         start_window_resize(window, edges);
         return true;
     }
-    case WINDOW_MOUSE_OPERATIONS_MENU: // the window menu comes with piece E's part 5
+    case WINDOW_MOUSE_OPERATIONS_MENU:
+        show_window_menu(server, window, (int)server->cursor->x, (int)server->cursor->y);
+        return server->window_menu_open;
     case WINDOW_MOUSE_OPACITY_MORE:    // opacity belongs to piece F's effects
     case WINDOW_MOUSE_OPACITY_LESS:
     case WINDOW_MOUSE_NOTHING:
+        return false;
+    }
+    return false;
+}
+
+// A titlebar double click or a maximize-button click, as kwinrc names them ([Windows]
+// TitlebarDoubleClickCommand, MaximizeButton*ClickCommand; Options::WindowOperation). For piece I's titlebars:
+// run_window_operation(window, server->window_options.titlebar_double_click) and, for titlebar presses,
+// run_mouse_command(server, window, command_active_titlebar[button] or command_inactive_titlebar[button]).
+static bool run_window_operation(struct window *window, enum window_operation operation) __attribute__((unused));
+static bool run_window_operation(struct window *window, enum window_operation operation) {
+    struct server *server = window->server;
+    switch (operation) {
+    case WINDOW_OP_MAXIMIZE:
+        if (!window->ops->set_maximized || window->fullscreen) return false;
+        maximize_window(window, !window->maximized);
+        return true;
+    case WINDOW_OP_MINIMIZE:
+        minimize_window(window);
+        return true;
+    case WINDOW_OP_CLOSE:
+        if (window->not_closeable) return false;
+        window->ops->request_close(window);
+        return true;
+    case WINDOW_OP_LOWER:
+        lower_window(window);
+        return true;
+    case WINDOW_OP_MOVE:
+        return run_mouse_command(server, window, WINDOW_MOUSE_MOVE);
+    case WINDOW_OP_RESIZE:
+        return run_mouse_command(server, window, WINDOW_MOUSE_RESIZE);
+    case WINDOW_OP_ON_ALL_DESKTOPS:     // waits for piece D's desktops
+    case WINDOW_OP_MAXIMIZE_VERTICAL:   // Lavender maximizes both ways at once; one-way maximize is not built yet
+    case WINDOW_OP_MAXIMIZE_HORIZONTAL:
+    case WINDOW_OP_NONE:
         return false;
     }
     return false;
@@ -8751,6 +9093,15 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
         server->super_tap_device = NULL;
         cancel_switcher(server);
+    }
+    if (window_menu_button(server, event)) {
+        return;
+    }
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && server->menu_grab && server->grabbed_window) {
+        snap_released_window(server);
+        finish_window_grab(server);
+        server->policy_button = event->button;
+        return;
     }
     if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && server->policy_button
             && server->policy_button == event->button) {
