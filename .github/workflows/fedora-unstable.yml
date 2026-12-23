@@ -476,20 +476,23 @@ jobs:
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
         shell: bash
         run: |
-          # Tracker #1013. Fails for the Lavender packages built or pinned here; the other Lavender
-          # forks (Settings, Power) are reported, since their names belong to their own repositories.
+          # Tracker #1013. Fails for the Lavender packages built or pinned here and for Lavender Power
+          # (renamed to the Rainbow names); Lavender Settings is still reported only, since its names
+          # belong to its own repository.
           set -euo pipefail
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           mkdir "$tmp/stock" "$tmp/own" "$tmp/other"
           dnf5 -y --enablerepo=updates download --destdir "$tmp/stock" --arch x86_64 --arch noarch \
             plasma-desktop plasma-workspace plasma-workspace-libs libkworkspace6 powerdevil systemsettings >/dev/null
-          cp repository/lavender-*.rpm "$tmp/own/"
+          cp repository/lavender-*.rpm repository/onii-lavender-*.rpm "$tmp/own/"
+          if ls "$tmp"/own/onii-lavender-settings-[0-9]*.rpm >/dev/null 2>&1; then
+            mv "$tmp"/own/onii-lavender-settings-[0-9]*.rpm "$tmp/other/"
+          fi
           bash compositor/packaging/check-kde-name-overlap.sh "$tmp/own" "$tmp/stock"
-          if ls repository/onii-lavender-*.rpm >/dev/null 2>&1; then
-            cp repository/onii-lavender-*.rpm "$tmp/other/"
+          if ls "$tmp"/other/*.rpm >/dev/null 2>&1; then
             bash compositor/packaging/check-kde-name-overlap.sh "$tmp/other" "$tmp/stock" ||
-              echo '::warning::Lavender Settings or Power share a name with KDE; report it on their repository (tracker #1013).'
+              echo '::warning::Lavender Settings shares a name with KDE; report it on its repository (tracker #1013).'
           fi
       - name: Include the verified Pythia RPM
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
