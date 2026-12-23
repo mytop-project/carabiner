@@ -145,13 +145,17 @@ row settings pass "live with visible change"
 kill "$settings"
 sleep 5
 stage=manager
+set -x
 shot before-manager
 setsid "${client[@]}" /usr/bin/mytop-containers > manager.log 2>&1 &
 manager=$!
 sleep 25
 shot manager
 pgrep -g "$manager"
+compare -metric AE before-manager.png manager.png null: 2>&1 || :
+tail -n 20 manager.log || :
 drawn before-manager manager
+set +x
 row manager pass "live with visible change"
 kill -- "-$manager"
 sleep 5
