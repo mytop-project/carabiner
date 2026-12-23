@@ -49,6 +49,8 @@ void form_factor_set_inputs(struct form_factor *form_factor, const struct form_f
 void form_factor_load_override(struct form_factor *form_factor, uint32_t mode);
 
 enum form_factor_profile form_factor_profile(const struct form_factor *form_factor);
+// True when the shell chose the profile (Lilac's environment settings do), false when it follows the hardware.
+bool form_factor_profile_chosen(const struct form_factor *form_factor);
 bool form_factor_available(const struct form_factor *form_factor);
 bool form_factor_engaged(const struct form_factor *form_factor);
 

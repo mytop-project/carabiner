@@ -165,12 +165,15 @@ int main(void) {
     CHECK(seen.engaged == 1 && seen.profile == MYTOP_FORM_FACTOR_V1_PROFILE_TOUCH);
 
     // An explicit profile beats the hardware, docked is only ever explicit.
+    CHECK(!form_factor_profile_chosen(module));
     mytop_form_factor_v1_set_profile(proxy, MYTOP_FORM_FACTOR_V1_PROFILE_DOCKED);
     harness_pump();
+    CHECK(form_factor_profile_chosen(module));
     CHECK(seen.profile == MYTOP_FORM_FACTOR_V1_PROFILE_DOCKED && seen.engaged == 1);
     CHECK(form_factor_profile(module) == FORM_FACTOR_PROFILE_DOCKED && last_profile == FORM_FACTOR_PROFILE_DOCKED);
     mytop_form_factor_v1_set_profile(proxy, MYTOP_FORM_FACTOR_V1_PROFILE_AUTO);
     harness_pump();
+    CHECK(!form_factor_profile_chosen(module));
     CHECK(seen.profile == MYTOP_FORM_FACTOR_V1_PROFILE_TOUCH);
 
     // A tablet-mode switch turning off while a mouse is attached.

@@ -303,6 +303,7 @@ egl = dependency('egl', required: false)
 glesv2 = dependency('glesv2', required: false)
 gles_args = egl.found() and glesv2.found() ? ['-DMYTOP_HAVE_GLES'] : []
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
+decoration_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-decoration'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
 window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c')
@@ -314,6 +315,7 @@ executable(
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
+   'decoration.c',
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    'lock_logind.c',
    'kwin_input_devices.c',
@@ -330,7 +332,8 @@ executable(
    + session_restore_sources,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm, egl, glesv2],
   c_args: gles_args + ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
-    '-DLAUNCH_ICON_HELPER="' + launch_icon_helper_path + '"'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : [])
+    '-DLAUNCH_ICON_HELPER="' + launch_icon_helper_path + '"',
+    '-DDECORATION_HELPER="' + decoration_helper_path + '"'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : [])
     + (libinput.found() ? ['-DMYTOP_HAVE_LIBINPUT'] : []),
   install: true,
 )
@@ -374,6 +377,33 @@ if qt6_gui.found() and add_languages('cpp', native: false, required: get_option(
     ['tools/rainbow-launch-icon.cpp'],
     dependencies: [qt6_gui],
     override_options: ['cpp_std=c++17'],
+    cpp_args: ['-fPIC'],
+    install: true,
+    install_dir: get_option('libexecdir'),
+  )
+endif
+
+# Server-side decorations' helper (tracker #1017 K21): runs KDE's decoration plug-ins (KDecoration: Breeze,
+# Aurorae) outside the compositor. Optional: without it every client draws its own decorations.
+decoration_helper_option = get_option('decoration_helper')
+kdecoration_dep = dependency('KDecoration3', method: 'cmake',
+  modules: ['KDecoration3::KDecoration', 'KDecoration3::KDecoration3Private'], required: decoration_helper_option)
+kf6_coreaddons_dep = dependency('KF6CoreAddons', method: 'cmake', modules: ['KF6::CoreAddons'],
+  required: decoration_helper_option)
+kf6_config_dep = dependency('KF6Config', method: 'cmake', modules: ['KF6::ConfigCore', 'KF6::ConfigGui'],
+  required: decoration_helper_option)
+kf6_colorscheme_dep = dependency('KF6ColorScheme', method: 'cmake', modules: ['KF6::ColorScheme'],
+  required: decoration_helper_option)
+qt6_decoration_deps = dependency('Qt6Gui', required: decoration_helper_option)
+if kdecoration_dep.found() and kf6_coreaddons_dep.found() and kf6_config_dep.found() and kf6_colorscheme_dep.found() \
+    and qt6_decoration_deps.found() and add_languages('cpp', native: false, required: decoration_helper_option)
+  executable(
+    'rainbow-decoration',
+    ['tools/rainbow-decoration.cpp'],
+    dependencies: [qt6_decoration_deps, dependency('Qt6Core'), kdecoration_dep, kf6_coreaddons_dep,
+      kf6_config_dep, kf6_colorscheme_dep],
+    include_directories: include_directories('.'),
+    override_options: ['cpp_std=c++20'],
     cpp_args: ['-fPIC'],
     install: true,
     install_dir: get_option('libexecdir'),
@@ -692,6 +722,14 @@ launch_feedback_test = executable(
   include_directories: include_directories('.'),
 )
 test('launch-feedback', launch_feedback_test, timeout: 30)
+decoration_test = executable(
+  'test-decoration',
+  ['tests/test_decoration.c', 'decoration.c'],
+  dependencies: [wayland_server, wlroots, libdrm, libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('decoration', decoration_test, timeout: 30)
 activation_feedback_test = executable(
   'test-activation-feedback',
   ['tests/test_activation_feedback.c', 'activation_feedback.c', activation_feedback_header,
