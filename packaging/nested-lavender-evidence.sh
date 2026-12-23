@@ -17,6 +17,15 @@ finish() {
         row "$tool" info "exit $? (see $tool.txt)"
     done
     find "$HOME" -name lavender-session.log -type f -exec cp {} . \;
+    if (( status )); then
+        # Artifacts can't always be fetched by whoever reads the run, so print the tail of each log.
+        for f in session.log lavender-session.log sway.log panel.log; do
+            [ -f "$f" ] && { echo "== last lines of $f"; tail -n 60 "$f"; }
+        done
+        find "$HOME/.local/state/lavender-autostart" -name '*.log' -type f 2>/dev/null | while read -r f; do
+            echo "== last lines of $f"; tail -n 30 "$f"
+        done
+    fi
     exit "$status"
 }
 trap finish EXIT
@@ -57,6 +66,7 @@ drawn() {
 }
 shot empty
 stage=session
+set -x
 mytop-session --native-lavender > session.log 2>&1 &
 wait_for 300 pgrep -u "$UID" -x plasmashell
 shell=$(pgrep -nu "$UID" -x plasmashell)
@@ -80,6 +90,7 @@ shot desktop
 drawn empty desktop
 wait_for 30 panel || row panel fail "no confirmed live panel (see panel.log)"
 kill -0 "$comp" "$shell"
+set +x
 row session pass "compositor $comp and plasmashell $shell"
 stage=tray
 # Report only: what the panel and its system tray hold, and why a tray widget such as the battery is
