@@ -94,6 +94,9 @@ struct action {
     int *defaults;
     size_t default_count;
     bool inactive;
+    // An action the compositor answers itself (as KWin does for its own components): run instead of a signal.
+    kglobalaccel_internal_fn internal;
+    void *internal_data;
 };
 
 struct component {
@@ -106,6 +109,7 @@ struct component {
 struct pressed {
     uint32_t keycode;
     char *component, *action, *path;
+    bool internal; // no globalShortcutReleased for it
 };
 
 struct kglobalaccel_host {
@@ -122,6 +126,10 @@ struct kglobalaccel_host {
     struct bus_call_log call_log;
     sd_bus_slot *call_log_slot;
     struct pending_call *pending; // guarded calls waiting for the person's answer
+    // Modifier-only shortcuts, as kglobalacceld's GlobalShortcutsRegistry::keyEvent: the state and the
+    // modifiers (Qt bits) of a press that so far had no other key, button or scroll.
+    enum { MODIFIER_NORMAL, MODIFIER_PRESSING, MODIFIER_RELEASING } modifier_state;
+    int current_modifiers;
 };
 
 // A guarded call held open while the compositor asks the person.
@@ -135,6 +143,50 @@ struct pending_call {
 
 static int guard(struct kglobalaccel_host *host, sd_bus_message *m, enum kglobalaccel_guarded what,
     const char *detail);
+
+#define QT_MODIFIER_MASK ((int)0xfe000000u)
+#define QT_KEY_SHIFT 0x01000020
+#define QT_KEY_CONTROL 0x01000021
+#define QT_KEY_META 0x01000022
+#define QT_KEY_ALT 0x01000023
+#define QT_KEY_SUPER_L 0x01000053
+#define QT_KEY_SUPER_R 0x01000054
+
+// The Qt modifier a modifier key's keysym stands for (Utils::keyToModifier), or 0.
+static int modifier_for_keysym(uint32_t keysym) {
+    switch (keysym) {
+    case 0xffe1: case 0xffe2: return QT_SHIFT;          // Shift_L, Shift_R
+    case 0xffe3: case 0xffe4: return QT_CTRL;           // Control_L, Control_R
+    case 0xffe9: case 0xffea: return QT_ALT;            // Alt_L, Alt_R
+    case 0xffe7: case 0xffe8: case 0xffeb: case 0xffec: // Meta_L, Meta_R, Super_L, Super_R
+        return QT_META;
+    default: return 0;
+    }
+}
+
+static int qt_modifiers(uint32_t modifiers) {
+    return kglobalaccel_qt_combined('a', modifiers) & QT_MODIFIER_MASK;
+}
+
+// kglobalacceld's normalizeKey: a modifier key becomes its modifier bit, and a combination of modifiers only is
+// written with its last modifier as the key (Shift, then Alt, then Control, then Meta), so Meta alone is Key_Meta.
+static int normalize_key(int combined) {
+    int key = combined & ~QT_MODIFIER_MASK;
+    int modifiers = combined & QT_MODIFIER_MASK;
+    switch (key) {
+    case QT_KEY_SHIFT: modifiers |= QT_SHIFT; key = 0; break;
+    case QT_KEY_CONTROL: modifiers |= QT_CTRL; key = 0; break;
+    case QT_KEY_ALT: modifiers |= QT_ALT; key = 0; break;
+    case QT_KEY_META: case QT_KEY_SUPER_L: case QT_KEY_SUPER_R: modifiers |= QT_META; key = 0; break;
+    default: break;
+    }
+    if (key) return key | modifiers;
+    if (modifiers & QT_SHIFT) return QT_KEY_SHIFT | (modifiers & ~QT_SHIFT);
+    if (modifiers & QT_ALT) return QT_KEY_ALT | (modifiers & ~QT_ALT);
+    if (modifiers & QT_CTRL) return QT_KEY_CONTROL | (modifiers & ~QT_CTRL);
+    if (modifiers & QT_META) return QT_KEY_META | (modifiers & ~QT_META);
+    return modifiers;
+}
 
 static void free_action(struct action *action) {
     if (!action) return;
@@ -1056,6 +1108,47 @@ static void emit(struct kglobalaccel_host *host, const char *path, const char *s
     }
 }
 
+static struct action *action_for_key(const struct kglobalaccel_host *host, int combined,
+        const struct component **owner) {
+    for (size_t c = 0; c < host->component_count; c++) {
+        const struct component *component = host->components[c];
+        for (size_t a = 0; a < component->action_count; a++) {
+            struct action *action = component->actions[a];
+            for (size_t k = 0; !action->inactive && k < action->key_count; k++) {
+                if (normalize_key(action->keys[k]) == combined) {
+                    if (owner) *owner = component;
+                    return action;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+// GlobalShortcutsRegistry::keyEvent on the release of a modifier pressed alone: the action whose key is that
+// modifier (or those modifiers) is pressed and released at once.
+static void modifier_only(struct kglobalaccel_host *host, int modifiers, uint32_t time_msec) {
+    if (host->blocked || (host->callbacks.locked && host->callbacks.locked(host->callbacks.data))) return;
+    const struct component *component = NULL;
+    struct action *action = action_for_key(host, normalize_key(modifiers), &component);
+    if (host->trace) wlr_log(WLR_INFO, "Shortcut host: modifier-only 0x%x %s", modifiers, action ? "matched" : "unheld");
+    if (!action) return;
+    if (action->internal) {
+        action->internal(action->internal_data);
+        return;
+    }
+    emit(host, component->path, "globalShortcutPressed", component->unique, action->unique, time_msec);
+    emit(host, component->path, "globalShortcutReleased", component->unique, action->unique, time_msec);
+}
+
+void kglobalaccel_host_cancel_modifier_only(struct kglobalaccel_host *host) {
+    if (host) host->modifier_state = MODIFIER_NORMAL;
+}
+
+bool kglobalaccel_host_holds_modifier_only(const struct kglobalaccel_host *host, uint32_t modifier) {
+    return host && !host->blocked && action_for_key(host, normalize_key(qt_modifiers(modifier)), NULL) != NULL;
+}
+
 bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, uint32_t keycode,
         uint32_t keysym, uint32_t modifiers, bool pressed) {
     if (!host) return false;
@@ -1064,11 +1157,43 @@ bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, u
             keycode, keysym, modifiers, pressed ? "pressed" : "released", kglobalaccel_qt_combined(keysym, modifiers),
             host->blocked, host->callbacks.locked ? host->callbacks.locked(host->callbacks.data) : 0);
     }
+    const int modifier = modifier_for_keysym(keysym);
+    if (modifier) {
+        bool handled = false;
+        if (!pressed) {
+            for (size_t i = 0; i < MAX_PRESSED; i++) {
+                struct pressed *entry = &host->pressed[i];
+                if (entry->component && entry->keycode == keycode) {
+                    if (!entry->internal) {
+                        emit(host, entry->path, "globalShortcutReleased", entry->component, entry->action, time_msec);
+                    }
+                    clear_pressed(entry);
+                    handled = true;
+                }
+            }
+            if (host->modifier_state == MODIFIER_PRESSING) {
+                host->modifier_state = MODIFIER_RELEASING;
+                modifier_only(host, host->current_modifiers, time_msec);
+            }
+            host->current_modifiers = qt_modifiers(modifiers) & ~modifier;
+            if (host->modifier_state == MODIFIER_RELEASING && !host->current_modifiers) {
+                host->modifier_state = MODIFIER_NORMAL;
+            }
+        } else {
+            host->modifier_state = MODIFIER_PRESSING;
+            host->current_modifiers = modifier | qt_modifiers(modifiers);
+        }
+        // The modifier itself still reaches the focused window, as with kglobalacceld.
+        return handled;
+    }
+    host->modifier_state = MODIFIER_NORMAL;
     if (!pressed) {
         for (size_t i = 0; i < MAX_PRESSED; i++) {
             struct pressed *entry = &host->pressed[i];
             if (entry->component && entry->keycode == keycode) {
-                emit(host, entry->path, "globalShortcutReleased", entry->component, entry->action, time_msec);
+                if (!entry->internal) {
+                    emit(host, entry->path, "globalShortcutReleased", entry->component, entry->action, time_msec);
+                }
                 clear_pressed(entry);
                 return true;
             }
@@ -1088,7 +1213,7 @@ bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, u
         for (size_t a = 0; a < component->action_count; a++) {
             struct action *action = component->actions[a];
             for (size_t k = 0; !action->inactive && k < action->key_count; k++) {
-                if (action->keys[k] != combined) continue;
+                if (normalize_key(action->keys[k]) != combined) continue;
                 struct pressed *slot = NULL;
                 for (size_t i = 0; i < MAX_PRESSED && !slot; i++) {
                     if (!host->pressed[i].component || host->pressed[i].keycode == keycode) slot = &host->pressed[i];
@@ -1099,9 +1224,14 @@ bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, u
                     slot->component = strdup(component->unique);
                     slot->action = strdup(action->unique);
                     slot->path = strdup(component->path);
+                    slot->internal = action->internal != NULL;
                     if (!slot->component || !slot->action || !slot->path) clear_pressed(slot);
                 }
-                emit(host, component->path, "globalShortcutPressed", component->unique, action->unique, time_msec);
+                if (action->internal) {
+                    action->internal(action->internal_data);
+                } else {
+                    emit(host, component->path, "globalShortcutPressed", component->unique, action->unique, time_msec);
+                }
                 return true;
             }
         }
@@ -1110,7 +1240,61 @@ bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, u
     return false;
 }
 
+bool kglobalaccel_host_add_internal(struct kglobalaccel_host *host, const char *component_unique,
+        const char *component_friendly, const char *action_unique, const char *action_friendly,
+        const int *default_keys, size_t default_count, kglobalaccel_internal_fn fn, void *data) {
+    if (!host || !fn || default_count > MAX_KEYS) return false;
+    struct component *component = ensure_component(host, component_unique, component_friendly);
+    struct action *action = component ? ensure_action(host, component, action_unique, action_friendly) : NULL;
+    if (!action) return false;
+    action->internal = fn;
+    action->internal_data = data;
+    int *defaults = default_count ? malloc(default_count * sizeof(*defaults)) : NULL;
+    int *keys = default_count ? malloc(default_count * sizeof(*keys)) : NULL;
+    if (default_count && (!defaults || !keys)) {
+        free(defaults);
+        free(keys);
+        return false;
+    }
+    if (default_count) {
+        memcpy(defaults, default_keys, default_count * sizeof(*defaults));
+        memcpy(keys, default_keys, default_count * sizeof(*keys));
+    }
+    free(action->defaults);
+    action->defaults = defaults;
+    action->default_count = default_count;
+    // KGlobalAccel::setGlobalShortcut: the defaults are the keys unless something else already holds them.
+    if (!action->key_count && default_count) apply_keys(host, action, keys, default_count, 0);
+    free(keys);
+    return true;
+}
+
 #else // !MYTOP_HAVE_LOGIND
+
+void kglobalaccel_host_cancel_modifier_only(struct kglobalaccel_host *host) {
+    (void)host;
+}
+
+bool kglobalaccel_host_holds_modifier_only(const struct kglobalaccel_host *host, uint32_t modifier) {
+    (void)host;
+    (void)modifier;
+    return false;
+}
+
+bool kglobalaccel_host_add_internal(struct kglobalaccel_host *host, const char *component_unique,
+        const char *component_friendly, const char *action_unique, const char *action_friendly,
+        const int *default_keys, size_t default_count, kglobalaccel_internal_fn fn, void *data) {
+    (void)host;
+    (void)component_unique;
+    (void)component_friendly;
+    (void)action_unique;
+    (void)action_friendly;
+    (void)default_keys;
+    (void)default_count;
+    (void)fn;
+    (void)data;
+    return false;
+}
 
 void kglobalaccel_host_set_trace(struct kglobalaccel_host *host, bool trace) {
     (void)host;
