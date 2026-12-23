@@ -25,6 +25,8 @@
 #define SINCE_DEVICE_REMOVED 21
 #define SINCE_CAPABILITY_DISABLE 25
 #define SINCE_CONFIG_FAILURE_REASON 12
+#define SINCE_DEVICE_AUTO_ROTATE 4
+#define AUTO_ROTATE_POLICY_ALWAYS 2
 
 struct om_output;
 struct om_device;
@@ -61,6 +63,7 @@ struct om_snapshot {
     int transform;
     uint32_t vrr_policy;
     int priority;
+    uint32_t auto_rotate;
 };
 
 struct om_output {
@@ -100,6 +103,8 @@ struct om_change {
     uint32_t vrr_policy;
     bool has_priority;
     uint32_t priority;
+    bool has_auto_rotate;
+    uint32_t auto_rotate;
 };
 
 struct om_config {
@@ -138,6 +143,16 @@ static int host_priority(const struct om_output *output) {
     return om->host.get_priority ? om->host.get_priority(om->host.data, output->wlr) : 0;
 }
 
+static bool host_can_auto_rotate(const struct om_output *output) {
+    const struct output_management *om = output->om;
+    return om->host.can_auto_rotate && om->host.can_auto_rotate(om->host.data, output->wlr);
+}
+
+static uint32_t host_auto_rotate(const struct om_output *output) {
+    const struct output_management *om = output->om;
+    return om->host.get_auto_rotate ? om->host.get_auto_rotate(om->host.data, output->wlr) : 0;
+}
+
 // ---------------------------------------------------------------- snapshots
 
 static void snapshot_take(struct om_output *output, struct om_snapshot *snapshot) {
@@ -160,13 +175,14 @@ static void snapshot_take(struct om_output *output, struct om_snapshot *snapshot
         snapshot->vrr_policy = KDE_OUTPUT_DEVICE_V2_VRR_POLICY_NEVER;
     }
     snapshot->priority = host_priority(output);
+    snapshot->auto_rotate = host_auto_rotate(output);
 }
 
 static bool snapshot_equal(const struct om_snapshot *a, const struct om_snapshot *b) {
     return a->enabled == b->enabled && a->in_layout == b->in_layout && a->x == b->x && a->y == b->y
         && a->width == b->width && a->height == b->height && a->refresh == b->refresh
         && fabsf(a->scale - b->scale) < 0.0001f && a->transform == b->transform
-        && a->vrr_policy == b->vrr_policy && a->priority == b->priority;
+        && a->vrr_policy == b->vrr_policy && a->priority == b->priority && a->auto_rotate == b->auto_rotate;
 }
 
 // ------------------------------------------------------------------- modes
@@ -287,6 +303,9 @@ static uint32_t device_capabilities(const struct om_output *output, uint32_t ver
     if (version >= SINCE_CAPABILITY_DISABLE) {
         flags |= KDE_OUTPUT_DEVICE_V2_CAPABILITY_DISABLE;
     }
+    if (version >= SINCE_DEVICE_AUTO_ROTATE && host_can_auto_rotate(output)) {
+        flags |= KDE_OUTPUT_DEVICE_V2_CAPABILITY_AUTO_ROTATE;
+    }
     return flags;
 }
 
@@ -312,6 +331,9 @@ static void device_send_state(struct om_device *device, const struct om_snapshot
     kde_output_device_v2_send_vrr_policy(resource, snapshot->vrr_policy);
     if (version >= SINCE_DEVICE_PRIORITY) {
         kde_output_device_v2_send_priority(resource, (uint32_t)(snapshot->priority < 0 ? 0 : snapshot->priority));
+    }
+    if (version >= SINCE_DEVICE_AUTO_ROTATE) {
+        kde_output_device_v2_send_auto_rotate_policy(resource, snapshot->auto_rotate);
     }
     kde_output_device_v2_send_done(resource);
 }
@@ -629,6 +651,8 @@ struct plan {
     int x, y;
     bool priority_change;
     int priority;
+    bool auto_rotate_change;
+    uint32_t auto_rotate;
     bool state_change;
     // State to return to.
     bool old_enabled, old_vrr, old_in_layout;
@@ -756,6 +780,19 @@ static bool plan_change(struct output_management *om, struct om_change *change, 
     if (plan->transform < WL_OUTPUT_TRANSFORM_NORMAL || plan->transform > WL_OUTPUT_TRANSFORM_FLIPPED_270) {
         fail_reason(reason, reason_size, "Transform %d of %s is not valid", plan->transform, wlr->name);
         return false;
+    }
+    if (change->has_auto_rotate) {
+        if (change->auto_rotate > AUTO_ROTATE_POLICY_ALWAYS) {
+            fail_reason(reason, reason_size, "Automatic rotation policy %u of %s is not valid", change->auto_rotate,
+                wlr->name);
+            return false;
+        }
+        if (!host_can_auto_rotate(output)) {
+            fail_reason(reason, reason_size, "%s cannot rotate automatically", wlr->name);
+            return false;
+        }
+        plan->auto_rotate = change->auto_rotate;
+        plan->auto_rotate_change = change->auto_rotate != host_auto_rotate(output);
     }
     plan->vrr_policy = change->has_vrr ? change->vrr_policy : output->vrr_policy;
     if (plan->vrr_policy > KDE_OUTPUT_DEVICE_V2_VRR_POLICY_AUTOMATIC) {
@@ -942,12 +979,17 @@ static bool apply_plans(struct output_management *om, struct plan *plans, size_t
         // A change of the variable refresh policy alone is still a change the user made and must be remembered.
         const bool vrr_changed = plan->output->vrr_policy != plan->vrr_policy;
         plan->output->vrr_policy = plan->vrr_policy;
+        // So is a change of the automatic rotation policy; the host keeps it and rotates.
+        const bool rotate_changed = plan->auto_rotate_change && om->host.set_auto_rotate;
+        if (rotate_changed) {
+            om->host.set_auto_rotate(om->host.data, plan->output->wlr, plan->auto_rotate);
+        }
         if (plan->position_change) {
             plan->output->x = plan->x;
             plan->output->y = plan->y;
             plan->output->placed = true;
         }
-        if (plan->committed || plan->layout_done || plan->priority_done || vrr_changed) {
+        if (plan->committed || plan->layout_done || plan->priority_done || vrr_changed || rotate_changed) {
             if (om->host.applied) {
                 om->host.applied(om->host.data, plan->output->wlr);
             }
@@ -1195,7 +1237,15 @@ static void config_set_primary_output(struct wl_client *client, struct wl_resour
 UNSUPPORTED_UINT(config_set_high_dynamic_range, "High dynamic range")
 UNSUPPORTED_UINT(config_set_sdr_brightness, "SDR brightness")
 UNSUPPORTED_UINT(config_set_wide_color_gamut, "Wide color gamut")
-UNSUPPORTED_UINT(config_set_auto_rotate_policy, "Automatic rotation")
+static void config_set_auto_rotate_policy(struct wl_client *client, struct wl_resource *resource,
+        struct wl_resource *device, uint32_t policy) {
+    (void)client;
+    struct om_change *change = config_change(wl_resource_get_user_data(resource), device);
+    if (change) {
+        change->has_auto_rotate = true;
+        change->auto_rotate = policy;
+    }
+}
 UNSUPPORTED_UINT(config_set_sdr_gamut_wideness, "SDR gamut wideness")
 UNSUPPORTED_UINT(config_set_color_profile_source, "Color profile selection")
 UNSUPPORTED_UINT(config_set_brightness, "Brightness")

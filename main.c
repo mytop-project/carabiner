@@ -309,6 +309,12 @@ struct server {
     bool nightlight_inhibited;
     bool sensor_valid;
     int sensor_transform;
+    // Automatic rotation per output, as KScreen sets it; ~/.config/mytop/auto-rotate.
+    struct {
+        char name[64];
+        uint32_t policy;
+    } auto_rotate_policies[8];
+    size_t auto_rotate_policy_count;
     struct wl_global *data_control_global, *ext_data_control_global;
     struct virtual_keyboard *virtual_keyboard;
     struct wlr_text_input_manager_v3 *text_input_manager;
@@ -8386,6 +8392,25 @@ static bool output_management_is_internal(void *data, struct wlr_output *handle)
     return output_is_internal_panel(handle);
 }
 
+static uint32_t output_auto_rotate_policy(const struct server *server, const struct wlr_output *handle);
+static void set_output_auto_rotate_policy(struct server *server, const struct wlr_output *handle, uint32_t policy);
+static void apply_auto_rotation(struct server *server);
+
+static bool output_management_can_auto_rotate(void *data, struct wlr_output *handle) {
+    const struct server *server = data;
+    return output_is_internal_panel(handle) && auto_rotate_has_accelerometer(server->auto_rotate);
+}
+
+static uint32_t output_management_get_auto_rotate(void *data, struct wlr_output *handle) {
+    return output_auto_rotate_policy(data, handle);
+}
+
+static void output_management_set_auto_rotate(void *data, struct wlr_output *handle, uint32_t policy) {
+    struct server *server = data;
+    set_output_auto_rotate_policy(server, handle, policy);
+    apply_auto_rotation(server);
+}
+
 static void facade_nightlight_schedule(void *data, const struct nightlight_schedule *schedule) {
     struct server *server = data;
     server->nightlight_schedule = *schedule;
@@ -8490,10 +8515,13 @@ static void form_factor_override_changed(void *data, uint32_t mode) {
     }
 }
 
-// Tablet mode turns the accelerometer on: the built-in panel then follows the
-// device orientation, as in KWin. Outside tablet mode, or with the rotation
-// locked (~/.config/mytop/rotation-lock holds "on"), it keeps its configured
-// rotation. Only the internal panel rotates.
+// Automatic rotation follows KWin: each output has a policy (never, in tablet
+// mode, always), set from the stock Display Configuration page through
+// kde_output_management_v2. The built-in panel defaults to "in tablet mode",
+// other outputs to "never". Only the built-in panel ever rotates. The
+// accelerometer is claimed only while some panel wants it. A quick lock
+// (~/.config/mytop/rotation-lock holds "on", used by Lilac's quick settings)
+// stops all automatic rotation.
 static bool rotation_locked(void) {
     FILE *file = mytop_config_open("rotation-lock");
     if (!file) {
@@ -8507,16 +8535,81 @@ static bool rotation_locked(void) {
     return !strcmp(word, "on");
 }
 
+static void load_auto_rotate_policies(struct server *server) {
+    server->auto_rotate_policy_count = 0;
+    FILE *file = mytop_config_open("auto-rotate");
+    if (!file) {
+        return;
+    }
+    char name[64];
+    unsigned policy;
+    while (server->auto_rotate_policy_count < sizeof(server->auto_rotate_policies) / sizeof(server->auto_rotate_policies[0])
+            && fscanf(file, "%63s %u", name, &policy) == 2) {
+        if (policy > AUTO_ROTATE_POLICY_ALWAYS) {
+            continue;
+        }
+        snprintf(server->auto_rotate_policies[server->auto_rotate_policy_count].name,
+            sizeof(server->auto_rotate_policies[0].name), "%s", name);
+        server->auto_rotate_policies[server->auto_rotate_policy_count++].policy = policy;
+    }
+    fclose(file);
+}
+
+static uint32_t output_auto_rotate_policy(const struct server *server, const struct wlr_output *handle) {
+    for (size_t i = 0; i < server->auto_rotate_policy_count; i++) {
+        if (!strcmp(server->auto_rotate_policies[i].name, handle->name)) {
+            return server->auto_rotate_policies[i].policy;
+        }
+    }
+    return output_is_internal_panel(handle) ? AUTO_ROTATE_POLICY_IN_TABLET_MODE : AUTO_ROTATE_POLICY_NEVER;
+}
+
+static void set_output_auto_rotate_policy(struct server *server, const struct wlr_output *handle, uint32_t policy) {
+    size_t i = 0;
+    while (i < server->auto_rotate_policy_count && strcmp(server->auto_rotate_policies[i].name, handle->name)) {
+        i++;
+    }
+    if (i == server->auto_rotate_policy_count) {
+        if (i == sizeof(server->auto_rotate_policies) / sizeof(server->auto_rotate_policies[0])) {
+            i--; // full: the last entry makes room
+        } else {
+            server->auto_rotate_policy_count++;
+        }
+        snprintf(server->auto_rotate_policies[i].name, sizeof(server->auto_rotate_policies[i].name), "%s",
+            handle->name);
+    }
+    server->auto_rotate_policies[i].policy = policy;
+    char text[sizeof(server->auto_rotate_policies) / sizeof(server->auto_rotate_policies[0]) * 80] = "";
+    size_t used = 0;
+    for (size_t j = 0; j < server->auto_rotate_policy_count; j++) {
+        used += (size_t)snprintf(text + used, sizeof(text) - used, "%s %u\n",
+            server->auto_rotate_policies[j].name, server->auto_rotate_policies[j].policy);
+    }
+    if (!mytop_config_write("auto-rotate", text)) {
+        wlr_log(WLR_ERROR, "Could not save the automatic rotation setting");
+    }
+}
+
 static void apply_auto_rotation(struct server *server) {
-    const bool wanted = server->auto_rotate && server->form_factor && form_factor_engaged(server->form_factor)
-        && !rotation_locked();
-    auto_rotate_set_wanted(server->auto_rotate, wanted);
+    const bool tablet_mode = server->form_factor && form_factor_engaged(server->form_factor);
+    const bool locked = rotation_locked();
+    bool any_wanted = false;
     struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output_is_internal_panel(output->handle) && output->handle->enabled && !locked
+                && auto_rotate_policy_wants(output_auto_rotate_policy(server, output->handle), tablet_mode)) {
+            any_wanted = true;
+        }
+    }
+    any_wanted = any_wanted && server->auto_rotate;
+    auto_rotate_set_wanted(server->auto_rotate, any_wanted);
     wl_list_for_each(output, &server->outputs, link) {
         struct wlr_output *handle = output->handle;
         if (!output_is_internal_panel(handle) || !handle->enabled) {
             continue;
         }
+        const bool wanted = any_wanted
+            && auto_rotate_policy_wants(output_auto_rotate_policy(server, handle), tablet_mode);
         const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
         enum wl_output_transform wanted_transform = settings && settings->has_transform
             ? settings->transform : WL_OUTPUT_TRANSFORM_NORMAL;
@@ -8724,6 +8817,9 @@ int main(int argc, char *argv[]) {
             .detach = output_management_detach,
             .applied = output_management_applied,
             .is_internal = output_management_is_internal,
+            .can_auto_rotate = output_management_can_auto_rotate,
+            .get_auto_rotate = output_management_get_auto_rotate,
+            .set_auto_rotate = output_management_set_auto_rotate,
         };
         server.output_management = output_management_create(server.display, server.layout, &management_host);
         if (!server.output_management) {
@@ -8845,6 +8941,7 @@ int main(int argc, char *argv[]) {
         }
         form_factor_load_override(server.form_factor, saved_tablet_mode_override());
         const struct auto_rotate_callbacks rotate_callbacks = {.data = &server, .changed = sensor_orientation_changed};
+        load_auto_rotate_policies(&server);
         server.auto_rotate = auto_rotate_create(wl_display_get_event_loop(server.display), &rotate_callbacks);
         // Optional, like the shortcut service: no bus or a taken name means no facade.
         const struct kwin_facade_callbacks facade_callbacks = {

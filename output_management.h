@@ -39,6 +39,12 @@ struct output_management_host {
     void (*applied)(void *data, struct wlr_output *output);
     // True for the computer's own panel. Optional.
     bool (*is_internal)(void *data, struct wlr_output *output);
+    // Automatic rotation (kde_output_device_v2 auto_rotate_policy: 0 never,
+    // 1 in tablet mode, 2 always). Optional; without can_auto_rotate the
+    // capability is not offered and a policy change is refused.
+    bool (*can_auto_rotate)(void *data, struct wlr_output *output);
+    uint32_t (*get_auto_rotate)(void *data, struct wlr_output *output);
+    void (*set_auto_rotate)(void *data, struct wlr_output *output, uint32_t policy);
 };
 
 struct output_management;

@@ -108,6 +108,9 @@ struct fixture {
     size_t output_count;
     int applied_count;
     int next_x;
+    struct wlr_output *rotatable;      // the one output that offers automatic rotation
+    uint32_t auto_rotate;
+    int auto_rotate_sets;
 };
 
 static struct fixture fixture;
@@ -162,6 +165,24 @@ static bool host_attach(void *data, struct wlr_output *output, int x, int y) {
 static void host_detach(void *data, struct wlr_output *output) {
     struct fixture *f = data;
     wlr_output_layout_remove(f->layout, output);
+}
+
+static bool host_can_auto_rotate(void *data, struct wlr_output *output) {
+    struct fixture *f = data;
+    return output == f->rotatable;
+}
+
+static uint32_t host_get_auto_rotate(void *data, struct wlr_output *output) {
+    struct fixture *f = data;
+    return output == f->rotatable ? f->auto_rotate : 0;
+}
+
+static void host_set_auto_rotate(void *data, struct wlr_output *output, uint32_t policy) {
+    struct fixture *f = data;
+    if (output == f->rotatable) {
+        f->auto_rotate = policy;
+        f->auto_rotate_sets++;
+    }
 }
 
 static void host_applied(void *data, struct wlr_output *output) {
@@ -260,7 +281,7 @@ struct test_device {
     int32_t x, y, transform;
     double scale;
     int32_t enabled;
-    uint32_t priority, vrr_policy, capabilities;
+    uint32_t priority, vrr_policy, capabilities, auto_rotate;
     struct test_mode modes[MAX_MODES];
     size_t mode_count;
     struct test_mode *current;
@@ -331,6 +352,8 @@ static int device_dispatch(const void *implementation, void *proxy, uint32_t opc
         device->priority = args[0].u;
     } else if (!strcmp(message->name, "vrr_policy")) {
         device->vrr_policy = args[0].u;
+    } else if (!strcmp(message->name, "auto_rotate_policy")) {
+        device->auto_rotate = args[0].u;
     } else if (!strcmp(message->name, "capabilities")) {
         device->capabilities = args[0].u;
     } else if (!strcmp(message->name, "done")) {
@@ -632,6 +655,48 @@ static void test_mode_and_vrr(struct test_client *client) {
     kde_output_configuration_v2_destroy(config.proxy);
 }
 
+// The built-in panel offers automatic rotation (KScreen's "Automatic rotation"),
+// other outputs refuse it, and a policy change alone is applied and reported.
+static void test_auto_rotate(struct test_client *client) {
+    struct test_device *panel = find_device(client, "FAKE-1");
+    struct test_device *other = &client->device[0];
+    REQUIRE(panel != NULL);
+    CHECK(panel->capabilities & KDE_OUTPUT_DEVICE_V2_CAPABILITY_AUTO_ROTATE);
+    CHECK(!(other->capabilities & KDE_OUTPUT_DEVICE_V2_CAPABILITY_AUTO_ROTATE));
+    CHECK(panel->auto_rotate == 1);
+
+    const int applied_before = fixture.applied_count;
+    struct test_config config;
+    config_begin(client, &config);
+    kde_output_configuration_v2_set_auto_rotate_policy(config.proxy, panel->proxy, 2);
+    CHECK(config_finish(&config) == 1);
+    kde_output_configuration_v2_destroy(config.proxy);
+    pump();
+    CHECK(fixture.auto_rotate == 2 && fixture.auto_rotate_sets == 1);
+    CHECK(fixture.applied_count > applied_before);
+    CHECK(panel->auto_rotate == 2);
+
+    // Not valid, and not offered by this output: both refused, nothing changes.
+    config_begin(client, &config);
+    kde_output_configuration_v2_set_auto_rotate_policy(config.proxy, panel->proxy, 3);
+    CHECK(config_finish(&config) == 2);
+    kde_output_configuration_v2_destroy(config.proxy);
+    config_begin(client, &config);
+    kde_output_configuration_v2_set_auto_rotate_policy(config.proxy, other->proxy, 2);
+    CHECK(config_finish(&config) == 2);
+    CHECK(strstr(config.reason, "rotate") != NULL);
+    kde_output_configuration_v2_destroy(config.proxy);
+    CHECK(fixture.auto_rotate == 2 && fixture.auto_rotate_sets == 1);
+
+    // Back to the default, so later tests see the starting state.
+    config_begin(client, &config);
+    kde_output_configuration_v2_set_auto_rotate_policy(config.proxy, panel->proxy, 1);
+    CHECK(config_finish(&config) == 1);
+    kde_output_configuration_v2_destroy(config.proxy);
+    pump();
+    CHECK(panel->auto_rotate == 1);
+}
+
 static void test_unsupported(struct test_client *client) {
     struct test_device *device = &client->device[0];
     struct test_config config;
@@ -927,6 +992,9 @@ int main(void) {
         .attach = host_attach,
         .detach = host_detach,
         .applied = host_applied,
+        .can_auto_rotate = host_can_auto_rotate,
+        .get_auto_rotate = host_get_auto_rotate,
+        .set_auto_rotate = host_set_auto_rotate,
     };
     fixture.management = output_management_create(fixture.display, fixture.layout, &host);
     REQUIRE(fixture.management != NULL);
@@ -937,7 +1005,8 @@ int main(void) {
     add_headless_output(&fixture, 1920, 1080);
     add_headless_output(&fixture, 2560, 1440);
     add_headless_output(&fixture, 1920, 1080);
-    add_fake_output(&fixture, "FAKE-1");
+    fixture.auto_rotate = 1;
+    fixture.rotatable = add_fake_output(&fixture, "FAKE-1");
     CHECK(fixture.output_count == 4);
 
     struct test_client *writer = connect_client(&fixture, &fixture.write_client);
@@ -950,6 +1019,7 @@ int main(void) {
     test_read_tier_cannot_apply(reader, writer);
     test_atomic_apply(writer);
     test_mode_and_vrr(writer);
+    test_auto_rotate(writer);
     test_unsupported(writer);
     test_disable_and_enable(writer);
     test_last_output_stays(writer);

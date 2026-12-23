@@ -24,6 +24,10 @@ bool auto_rotate_parse(const char *orientation, int *transform) {
     return true;
 }
 
+bool auto_rotate_policy_wants(unsigned policy, bool tablet_mode) {
+    return policy == AUTO_ROTATE_POLICY_ALWAYS || (policy == AUTO_ROTATE_POLICY_IN_TABLET_MODE && tablet_mode);
+}
+
 #if defined(MYTOP_HAVE_LOGIND)
 
 #include <systemd/sd-bus.h>

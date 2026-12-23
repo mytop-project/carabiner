@@ -26,5 +26,12 @@ int main(void) {
     CHECK(!auto_rotate_parse("face-up", &transform));
     CHECK(!auto_rotate_parse("", &transform));
     CHECK(!auto_rotate_parse(NULL, &transform));
+    // KWin's per-output policy.
+    CHECK(!auto_rotate_policy_wants(AUTO_ROTATE_POLICY_NEVER, true));
+    CHECK(!auto_rotate_policy_wants(AUTO_ROTATE_POLICY_NEVER, false));
+    CHECK(auto_rotate_policy_wants(AUTO_ROTATE_POLICY_IN_TABLET_MODE, true));
+    CHECK(!auto_rotate_policy_wants(AUTO_ROTATE_POLICY_IN_TABLET_MODE, false));
+    CHECK(auto_rotate_policy_wants(AUTO_ROTATE_POLICY_ALWAYS, false));
+    CHECK(!auto_rotate_policy_wants(3, true));
     return failures ? 1 : 0;
 }
