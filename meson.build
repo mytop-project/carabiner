@@ -268,7 +268,7 @@ launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rai
 
 executable(
   'mytop-compositor',
-  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
@@ -333,12 +333,20 @@ endif
 test_c_args = ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L']
 window_switcher_test = executable(
   'test-window-switcher',
-  ['tests/test_window_switcher.c', 'window_switcher.c'],
-  dependencies: [wayland_server, wlroots, libdrm, pangocairo],
+  ['tests/test_window_switcher.c', 'window_switcher.c', 'window_thumbnails.c', 'kconfig_file.c'],
+  dependencies: [wayland_server, wlroots, libdrm, pangocairo, libm],
   c_args: test_c_args,
   include_directories: include_directories('.'),
 )
 test('window-switcher-model-and-rendering', window_switcher_test, timeout: 30)
+window_thumbnails_test = executable(
+  'test-window-thumbnails',
+  ['tests/test_window_thumbnails.c', 'window_thumbnails.c'],
+  dependencies: [wayland_server, wlroots, libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('window-thumbnails-geometry', window_thumbnails_test, timeout: 30)
 plasma_shell_test = executable(
   'test-plasma-shell',
   ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_code],

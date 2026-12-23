@@ -262,6 +262,15 @@ struct server {
     struct wlr_box switcher_touch_box;
     struct wlr_output *switcher_touch_output;
     unsigned switcher_epoch;
+    // KDE's Alt+Tab (tracker #1017 piece C): the Thumbnail Grid view, kwinrc [TabBox] as read when it opened,
+    // the modifier whose release picks the window, the popup delay and the Highlight Windows state.
+    struct switcher_view *switcher_view;
+    struct switcher_config switcher_config;
+    uint32_t switcher_modifier;
+    bool switcher_shown;
+    struct wl_event_source *switcher_delay;
+    struct window *switcher_lit;
+    bool switcher_lit_forced;
     struct window *front_fullscreen;
     struct window *grabbed_window;
     double move_offset_x, move_offset_y;
@@ -438,6 +447,7 @@ struct device {
     struct wlr_input_device *handle;
     struct wl_list link;
     uint32_t swallowed_shortcuts;
+    uint32_t switching_swallowed; // piece C's keys (switching_shortcut) whose release is the compositor's
     bool touch_output_unavailable;
     bool switcher_touch_active, switcher_touch_picking, switcher_touch_invalid, switcher_touch_moved;
     int32_t switcher_touch_id;
@@ -861,11 +871,44 @@ static void clear_pointer_constraint(struct server *server) {
     wlr_pointer_constraint_v1_send_deactivated(constraint);
 }
 
+static void set_buffer_opacity(struct wlr_scene_buffer *buffer, int sx, int sy, void *data) {
+    (void)sx;
+    (void)sy;
+    wlr_scene_buffer_set_opacity(buffer, *(const float *)data);
+}
+
+// Highlight Windows (KWin's highlightwindow effect, ghost opacity 0): while the switcher is up only the
+// selected window shows, even when it is minimized. NULL puts every window back.
+static void highlight_switcher_window(struct server *server, struct window *selected) {
+    if (server->switcher_lit_forced && server->switcher_lit && server->switcher_lit != selected) {
+        wlr_scene_node_set_enabled(&server->switcher_lit->tree->node, false);
+    }
+    if (server->switcher_lit != selected) server->switcher_lit_forced = false;
+    server->switcher_lit = selected;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        const float opacity = !selected || window == selected ? 1.0f : 0.0f;
+        wlr_scene_node_for_each_buffer(&window->tree->node, set_buffer_opacity, (void *)&opacity);
+    }
+    if (selected && !selected->tree->node.enabled) {
+        wlr_scene_node_set_enabled(&selected->tree->node, true);
+        server->switcher_lit_forced = true;
+    }
+}
+
 static void cancel_switcher(struct server *server) {
     server->switcher_epoch++;
+    if (server->switcher_lit) highlight_switcher_window(server, NULL);
     server->switcher_touch_output = NULL;
     server->switcher_device = NULL;
     server->switcher_count = 0;
+    server->switcher_shown = false;
+    server->switcher_modifier = 0;
+    if (server->switcher_delay) wl_event_source_timer_update(server->switcher_delay, 0);
+    if (server->switcher_view) {
+        switcher_view_destroy(server->switcher_view);
+        server->switcher_view = NULL;
+    }
     if (server->switcher_surface) {
         wlr_scene_node_destroy(&server->switcher_surface->node);
         server->switcher_surface = NULL;
@@ -5342,12 +5385,44 @@ static bool switcher_pass_pointer(struct wlr_scene_buffer *buffer, double *x, do
     return false;
 }
 
+static struct wlr_box switcher_window_geometry(void *data) {
+    struct window *window = data;
+    return window->ops->get_geometry(window);
+}
+
+// The Thumbnail Grid (KDE's default switcher). False when it can't be drawn here; the list is the fallback.
+static bool show_switcher_grid(struct server *server, struct wlr_output *output, struct wlr_box box) {
+    if (server->switcher_touch_output || server->switcher_config.layout != SWITCHER_LAYOUT_GRID) return false;
+    struct switcher_view_window windows[SWITCHER_MAX_WINDOWS];
+    for (size_t i = 0; i < server->switcher_count; i++) {
+        struct window *w = server->switcher_windows[i];
+        struct window_identity identity = w->ops->get_identity(w);
+        windows[i] = (struct switcher_view_window){.surface = w->surface, .geometry = switcher_window_geometry,
+            .data = w, .title = identity.title, .app_id = identity.app_id, .minimized = w->minimized};
+    }
+    if (!server->switcher_view) server->switcher_view = switcher_view_create(server->layers[WINDOW_SWITCHER]);
+    const double scale = output->scale > 3 ? 3 : output->scale < 1 ? 1 : output->scale;
+    if (server->switcher_view && switcher_view_show(server->switcher_view, windows, server->switcher_count,
+            server->switcher_selected, box.x, box.y, box.width, box.height, scale)) {
+        return true;
+    }
+    switcher_view_destroy(server->switcher_view);
+    server->switcher_view = NULL;
+    return false;
+}
+
 static bool show_switcher(struct server *server) {
     struct wlr_output *output = server->switcher_touch_output;
     if (!output) output = launcher_output(server);
     if (!output || !output->enabled) return false;
     struct wlr_box box;
     wlr_output_layout_get_box(server->layout, output, &box);
+    server->switcher_shown = true;
+    if (server->switcher_config.highlight && !server->switcher_touch_output
+            && server->switcher_selected < server->switcher_count) {
+        highlight_switcher_window(server, server->switcher_windows[server->switcher_selected]);
+    }
+    if (show_switcher_grid(server, output, box)) return true;
     if (box.width < 212 || box.height < 133) return false;
     const int width = box.width > 592 ? 560 : box.width - 32;
     size_t rows = (box.height - 97) / 36;
@@ -5384,19 +5459,47 @@ static bool show_switcher(struct server *server) {
     return true;
 }
 
-static bool step_switcher_on_output(struct device *device, bool backward, struct wlr_output *touch_output) {
+static int switcher_delay_done(void *data) {
+    struct server *server = data;
+    if (server->switcher_device && !server->switcher_shown && !show_switcher(server)) cancel_switcher(server);
+    return 0;
+}
+
+// Opens or steps the switcher. `modifier` is the held key whose release picks the window (0 for touch);
+// `current_app` lists only the focused application's windows (Walk Through Windows of Current Application).
+static bool step_switcher_on_output_for(struct device *device, bool backward, struct wlr_output *touch_output,
+        uint32_t modifier, bool current_app) {
     struct server *server = device->server;
     if (server->switcher_device != device) {
         cancel_switcher(server);
+        switcher_config_defaults(&server->switcher_config);
+        switcher_config_load(&server->switcher_config, "TabBox");
         struct window *focused = keyboard_focused_window(server);
-        size_t anchor = SWITCHER_MAX_WINDOWS;
+        const char *focused_app = focused ? focused->ops->get_identity(focused).app_id : NULL;
+        struct window *candidates_windows[SWITCHER_MAX_WINDOWS];
+        struct switcher_candidate candidates[SWITCHER_MAX_WINDOWS];
+        size_t count = 0;
+        unsigned stacking = 0;
         struct window *window;
         wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-            if (window->workspace != server->workspace || !window->surface || !window->surface->mapped
+            if (!window->surface || !window->surface->mapped
                     || plasma_shell_is_applet_popup(server->plasma_shell, window->surface)) continue;
-            if (window == focused) anchor = server->switcher_count;
-            server->switcher_windows[server->switcher_count++] = window;
-            if (server->switcher_count == SWITCHER_MAX_WINDOWS) break;
+            candidates_windows[count] = window;
+            candidates[count] = (struct switcher_candidate){.app_id = window->ops->get_identity(window).app_id,
+                .minimized = window->minimized, .current_desktop = window->workspace == server->workspace,
+                .stacking = stacking++};
+            if (++count == SWITCHER_MAX_WINDOWS) break;
+        }
+        size_t chosen[SWITCHER_MAX_WINDOWS];
+        // Touch keeps the plain list of this desktop's windows.
+        struct switcher_config touch_config;
+        switcher_config_defaults(&touch_config);
+        const size_t picked = switcher_choose(candidates, count,
+            touch_output ? &touch_config : &server->switcher_config, current_app, focused_app, chosen);
+        size_t anchor = SWITCHER_MAX_WINDOWS;
+        for (size_t i = 0; i < picked; i++) {
+            if (candidates_windows[chosen[i]] == focused) anchor = server->switcher_count;
+            server->switcher_windows[server->switcher_count++] = candidates_windows[chosen[i]];
         }
         if (server->switcher_count < 2) {
             cancel_switcher(server);
@@ -5405,26 +5508,95 @@ static bool step_switcher_on_output(struct device *device, bool backward, struct
         server->switcher_device = device;
         server->switcher_touch_output = touch_output;
         server->switcher_selected = anchor;
+        server->switcher_modifier = touch_output ? 0 : modifier;
+        server->switcher_selected = switcher_step(server->switcher_count, server->switcher_selected, backward);
+        if (touch_output) {
+            if (!show_switcher(server)) {
+                cancel_switcher(server);
+                return false;
+            }
+            return true;
+        }
+        // KDE shows the popup after [TabBox] DelayTime, so a quick Alt+Tab only switches.
+        if (!server->switcher_config.show_popup) return true;
+        if (server->switcher_config.delay_ms > 0) {
+            if (!server->switcher_delay) {
+                server->switcher_delay = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+                    switcher_delay_done, server);
+            }
+            if (server->switcher_delay) {
+                wl_event_source_timer_update(server->switcher_delay, server->switcher_config.delay_ms);
+                return true;
+            }
+        }
+        if (!show_switcher(server)) {
+            cancel_switcher(server);
+            return false;
+        }
+        return true;
     }
     server->switcher_selected = switcher_step(server->switcher_count, server->switcher_selected, backward);
-    if (!show_switcher(server)) {
+    if (server->switcher_shown && !show_switcher(server)) {
         cancel_switcher(server);
         return false;
     }
     return true;
 }
 
-static bool step_switcher(struct device *device, bool backward) {
-    return step_switcher_on_output(device, backward, NULL);
+static bool step_switcher_on_output(struct device *device, bool backward, struct wlr_output *touch_output) {
+    return step_switcher_on_output_for(device, backward, touch_output, WLR_MODIFIER_ALT, false);
 }
 
 static void commit_switcher(struct server *server) {
+    if (server->switcher_selected >= server->switcher_count) {
+        cancel_switcher(server);
+        return;
+    }
     struct window *window = server->switcher_windows[server->switcher_selected];
     cancel_switcher(server);
     if (server->locked || server->sleep_veil || exclusive_layer(server)
-            || !window->surface || !window->surface->mapped || window->workspace != server->workspace) return;
+            || !window->surface || !window->surface->mapped) return;
+    // [TabBox] DesktopMode=0 lists other desktops' windows; picking one goes to its desktop, as KWin does.
+    if (window->workspace != server->workspace) select_workspace(server, window->workspace, false);
+    if (window->workspace != server->workspace) return;
     restore_window(window);
     focus_window(server, window);
+}
+
+// KWin's switching shortcuts that the shortcut table above doesn't hold (tracker #1017 piece C).
+enum {
+    SWITCHING_KEY_GRAVE = 1u << 0,
+};
+
+static uint32_t switching_key_bit(uint32_t keycode) {
+    switch (keycode) {
+    case KEY_GRAVE: return SWITCHING_KEY_GRAVE;
+    default: return 0;
+    }
+}
+
+// Walk Through Windows of Current Application: Alt+` and Meta+`, with Shift (Alt+~) in reverse.
+static bool switching_shortcut(struct device *device, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    const uint32_t bit = switching_key_bit(event->keycode);
+    if (!bit) return false;
+    if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        if (!(device->switching_swallowed & bit)) return false;
+        device->switching_swallowed &= ~bit;
+        return true;
+    }
+    struct server *server = device->server;
+    const uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard)
+        & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL);
+    const uint32_t base = modifiers & ~WLR_MODIFIER_SHIFT;
+    const bool can_navigate = !server->focused_layer || panel_owns_on_demand_focus(server);
+    if (server->locked || server->sleep_veil || server->grabbed_window || !can_navigate) return false;
+    if (bit == SWITCHING_KEY_GRAVE && (base == WLR_MODIFIER_ALT || base == WLR_MODIFIER_LOGO)) {
+        step_switcher_on_output_for(device, modifiers & WLR_MODIFIER_SHIFT, NULL, base, true);
+        device->switching_swallowed |= bit;
+        return true;
+    }
+    return false;
 }
 
 static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboard,
@@ -5512,8 +5684,9 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const bool switch_key = shortcut == SWITCH_KEY
         && (switch_modifier == WLR_MODIFIER_LOGO || switch_modifier == WLR_MODIFIER_ALT);
     const bool switch_backward = switch_key && (modifiers & WLR_MODIFIER_SHIFT);
-    if (switch_key && switch_modifier == WLR_MODIFIER_ALT && !server->locked && !server->sleep_veil
-            && !server->grabbed_window && can_navigate && step_switcher(device, switch_backward)) {
+    // Walk Through Windows: Alt+Tab and Meta+Tab, Shift for reverse (KWin's TabBox::initShortcuts).
+    if (switch_key && !server->locked && !server->sleep_veil && !server->grabbed_window && can_navigate
+            && step_switcher_on_output_for(device, switch_backward, NULL, switch_modifier, false)) {
         device->swallowed_shortcuts |= shortcut;
         return true;
     }
@@ -5753,6 +5926,7 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     if (prompt_key(server, keyboard, event)) return;
     if (server->switcher_device && (server->switcher_device != device
             || (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_TAB
+            && event->keycode != KEY_GRAVE && event->keycode != KEY_LEFTMETA && event->keycode != KEY_RIGHTMETA
             && event->keycode != KEY_LEFTSHIFT && event->keycode != KEY_RIGHTSHIFT
             && event->keycode != KEY_LEFTALT && event->keycode != KEY_RIGHTALT))) {
         const bool cancel_key = event->keycode == KEY_ESC && event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
@@ -5763,7 +5937,8 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
         }
     }
     const bool launch = super_launcher_released(device, event);
-    if (keyboard_shortcut(device, keyboard, event) || global_shortcut_key(device, keyboard, event)) {
+    if (switching_shortcut(device, keyboard, event) || keyboard_shortcut(device, keyboard, event)
+            || global_shortcut_key(device, keyboard, event)) {
         return;
     }
     wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
@@ -5776,8 +5951,9 @@ static void keyboard_modifiers(struct wl_listener *listener, void *data) {
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     wlr_seat_keyboard_notify_modifiers(device->server->seat, &keyboard->modifiers);
-    if (device->server->switcher_device == device
-            && !(wlr_keyboard_get_modifiers(keyboard) & WLR_MODIFIER_ALT)) {
+    // Releasing the key that opened the switcher (Alt or Meta) picks the selected window.
+    const uint32_t held = device->server->switcher_modifier ? device->server->switcher_modifier : WLR_MODIFIER_ALT;
+    if (device->server->switcher_device == device && !(wlr_keyboard_get_modifiers(keyboard) & held)) {
         commit_switcher(device->server);
     }
 }
@@ -9159,6 +9335,10 @@ cleanup:
     }
     if (server.activation_timer) {
         wl_event_source_remove(server.activation_timer);
+    }
+    if (server.switcher_delay) {
+        wl_event_source_remove(server.switcher_delay);
+        server.switcher_delay = NULL;
     }
     if (server.activation_pid) {
         kill(server.activation_pid, SIGKILL);
