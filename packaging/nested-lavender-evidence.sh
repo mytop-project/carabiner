@@ -12,6 +12,9 @@ finish() {
     set +e
     if (( status )); then row "$stage" fail "see user.log"; fi
     ps -u "$UID" -o pid,ppid,stat,comm > processes.txt
+    echo "== processes and threads by name (top 15)"
+    ps -L -u "$UID" -o comm= | sort | uniq -c | sort -rn | head -n 15
+    echo "== user process limit: $(ulimit -u)"
     for tool in diagnose power-check; do
         timeout 90 env -i "${nested[@]}" "/usr/share/mytop-session/mytop-lavender-$tool" > "$tool.txt" 2>&1
         row "$tool" info "exit $? (see $tool.txt)"
