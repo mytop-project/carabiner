@@ -205,7 +205,46 @@ static void test_key_mapping(void) {
     CHECK(kglobalaccel_qt_combined(0xfd00, 0) == 0);
 }
 
+static int internal_runs;
+static void internal_action(void *data) {
+    (*(int *)data)++;
+}
+
+// Actions the compositor answers itself, like KWin's "KDE Keyboard Layout Switcher" component (tracker #1017 A).
+static void test_internal_actions(void) {
+    int pair[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+    sd_id128_t id;
+    REQUIRE(sd_id128_randomize(&id) >= 0);
+    sd_bus *server_side = NULL, *client_side = NULL;
+    REQUIRE(sd_bus_new(&server_side) >= 0 && sd_bus_set_fd(server_side, pair[0], pair[0]) >= 0);
+    REQUIRE(sd_bus_set_server(server_side, 1, id) >= 0);
+    REQUIRE(sd_bus_new(&client_side) >= 0 && sd_bus_set_fd(client_side, pair[1], pair[1]) >= 0);
+    REQUIRE(sd_bus_start(server_side) >= 0 && sd_bus_start(client_side) >= 0);
+    struct wl_event_loop *own_loop = wl_event_loop_create();
+    REQUIRE(own_loop);
+    struct kglobalaccel_host *host = kglobalaccel_host_create_on_bus(own_loop, server_side, NULL);
+    REQUIRE(host);
+    const int meta_alt_k = KGLOBALACCEL_QT_META | KGLOBALACCEL_QT_ALT | 'K';
+    CHECK(!kglobalaccel_host_add_internal(host, "KDE Keyboard Layout Switcher", "Keyboard Layout Switcher",
+        "Switch to Next Keyboard Layout", "Switch to Next Keyboard Layout", &meta_alt_k, 1, NULL, NULL));
+    CHECK(kglobalaccel_host_add_internal(host, "KDE Keyboard Layout Switcher", "Keyboard Layout Switcher",
+        "Switch to Next Keyboard Layout", "Switch to Next Keyboard Layout", &meta_alt_k, 1, internal_action,
+        &internal_runs));
+    CHECK(kglobalaccel_host_active(host));
+    CHECK(kglobalaccel_host_key(host, 10, 37, 'k', KGLOBALACCEL_MOD_LOGO | KGLOBALACCEL_MOD_ALT, true));
+    CHECK(internal_runs == 1);
+    CHECK(kglobalaccel_host_key(host, 20, 37, 'k', 0, false)); // its release is swallowed too
+    CHECK(!kglobalaccel_host_key(host, 30, 37, 'k', KGLOBALACCEL_MOD_LOGO, true));
+    CHECK(internal_runs == 1);
+    kglobalaccel_host_destroy(host);
+    sd_bus_flush_close_unref(server_side);
+    sd_bus_flush_close_unref(client_side);
+    wl_event_loop_destroy(own_loop);
+}
+
 int main(void) {
+    test_internal_actions();
     test_key_mapping();
 
     int pair[2];

@@ -94,6 +94,9 @@ struct action {
     int *defaults;
     size_t default_count;
     bool inactive;
+    // An action the compositor answers itself (as KWin does for its own components): run instead of a signal.
+    kglobalaccel_internal_fn internal;
+    void *internal_data;
 };
 
 struct component {
@@ -106,6 +109,7 @@ struct component {
 struct pressed {
     uint32_t keycode;
     char *component, *action, *path;
+    bool internal; // no globalShortcutReleased for it
 };
 
 struct kglobalaccel_host {
@@ -1068,7 +1072,9 @@ bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, u
         for (size_t i = 0; i < MAX_PRESSED; i++) {
             struct pressed *entry = &host->pressed[i];
             if (entry->component && entry->keycode == keycode) {
-                emit(host, entry->path, "globalShortcutReleased", entry->component, entry->action, time_msec);
+                if (!entry->internal) {
+                    emit(host, entry->path, "globalShortcutReleased", entry->component, entry->action, time_msec);
+                }
                 clear_pressed(entry);
                 return true;
             }
@@ -1099,9 +1105,14 @@ bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, u
                     slot->component = strdup(component->unique);
                     slot->action = strdup(action->unique);
                     slot->path = strdup(component->path);
+                    slot->internal = action->internal != NULL;
                     if (!slot->component || !slot->action || !slot->path) clear_pressed(slot);
                 }
-                emit(host, component->path, "globalShortcutPressed", component->unique, action->unique, time_msec);
+                if (action->internal) {
+                    action->internal(action->internal_data);
+                } else {
+                    emit(host, component->path, "globalShortcutPressed", component->unique, action->unique, time_msec);
+                }
                 return true;
             }
         }
@@ -1110,7 +1121,51 @@ bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, u
     return false;
 }
 
+bool kglobalaccel_host_add_internal(struct kglobalaccel_host *host, const char *component_unique,
+        const char *component_friendly, const char *action_unique, const char *action_friendly,
+        const int *default_keys, size_t default_count, kglobalaccel_internal_fn fn, void *data) {
+    if (!host || !fn || default_count > MAX_KEYS) return false;
+    struct component *component = ensure_component(host, component_unique, component_friendly);
+    struct action *action = component ? ensure_action(host, component, action_unique, action_friendly) : NULL;
+    if (!action) return false;
+    action->internal = fn;
+    action->internal_data = data;
+    int *defaults = default_count ? malloc(default_count * sizeof(*defaults)) : NULL;
+    int *keys = default_count ? malloc(default_count * sizeof(*keys)) : NULL;
+    if (default_count && (!defaults || !keys)) {
+        free(defaults);
+        free(keys);
+        return false;
+    }
+    if (default_count) {
+        memcpy(defaults, default_keys, default_count * sizeof(*defaults));
+        memcpy(keys, default_keys, default_count * sizeof(*keys));
+    }
+    free(action->defaults);
+    action->defaults = defaults;
+    action->default_count = default_count;
+    // KGlobalAccel::setGlobalShortcut: the defaults are the keys unless something else already holds them.
+    if (!action->key_count && default_count) apply_keys(host, action, keys, default_count, 0);
+    free(keys);
+    return true;
+}
+
 #else // !MYTOP_HAVE_LOGIND
+
+bool kglobalaccel_host_add_internal(struct kglobalaccel_host *host, const char *component_unique,
+        const char *component_friendly, const char *action_unique, const char *action_friendly,
+        const int *default_keys, size_t default_count, kglobalaccel_internal_fn fn, void *data) {
+    (void)host;
+    (void)component_unique;
+    (void)component_friendly;
+    (void)action_unique;
+    (void)action_friendly;
+    (void)default_keys;
+    (void)default_count;
+    (void)fn;
+    (void)data;
+    return false;
+}
 
 void kglobalaccel_host_set_trace(struct kglobalaccel_host *host, bool trace) {
     (void)host;

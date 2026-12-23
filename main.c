@@ -108,6 +108,8 @@
 #include "tiling.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
+#include "keyboard_layouts.h"
+#include "kde_keyboard_dbus.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
 #include "mytop-form-factor-v1-server-protocol.h"
 #include "mytop-global-shortcuts-v1-server-protocol.h"
@@ -312,6 +314,9 @@ struct server {
     struct kwin_facade *kwin_facade;
     struct kwin_input_devices *input_devices;
     struct screensaver_host *screensaver;
+    struct keyboard_layouts *keyboard_layouts; // kxkbrc layouts, one keymap and layout for every keyboard (#1017 K2)
+    struct kde_keyboard_dbus *kde_keyboard;     // org.kde.keyboard and System Settings' save notices
+    bool syncing_keyboards;
     struct lock_logind *lock_logind;
     bool screensaver_inhibited;
     uint64_t last_activity_ms;
@@ -4581,6 +4586,7 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
     cancel_switcher_for_window(window);
+    keyboard_layouts_window_gone(window->server->keyboard_layouts, window);
     struct window_share *share = share_for_window(window->server, window);
     if (share) {
         stop_capture(share);
@@ -5046,6 +5052,7 @@ static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
     cancel_switcher_for_window(window);
+    keyboard_layouts_window_gone(window->server->keyboard_layouts, window);
     xwayland_detach(window);
     window->xsurface->data = NULL;
     wl_list_remove(&window->associate.link);
@@ -5498,6 +5505,10 @@ static void keyboard_focus_changed(struct wl_listener *listener, void *data) {
         text_input_focus(server, entry, event->new_surface);
     }
     update_text_input_support(server);
+    // SwitchMode Window, WinClass and Desktop follow the active window (KWin's windowActivated).
+    struct window *focused = keyboard_focused_window(server);
+    keyboard_layouts_focus(server->keyboard_layouts, focused,
+        focused ? focused->ops->get_identity(focused).app_id : NULL, (int)server->workspace);
 }
 
 static void new_text_input(struct wl_listener *listener, void *data) {
@@ -6121,10 +6132,87 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     if (launch) start_child(device->server, device->server->launcher, LAUNCHER_CHILD);
 }
 
+// KWin has one keyboard state for the seat: every keyboard carries the current layout and the lock keys.
+static void sync_keyboards(struct server *server, struct wlr_keyboard *source) {
+    const uint32_t locked = keyboard_layouts_locked(server->keyboard_layouts);
+    const uint32_t group = keyboard_layouts_current(server->keyboard_layouts);
+    server->syncing_keyboards = true;
+    struct device *device;
+    wl_list_for_each(device, &server->devices, link) {
+        if (device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+        struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+        if (keyboard == source || (keyboard->modifiers.locked == locked && keyboard->modifiers.group == group)) {
+            continue;
+        }
+        wlr_keyboard_notify_modifiers(keyboard, keyboard->modifiers.depressed, keyboard->modifiers.latched,
+            locked, group);
+    }
+    server->syncing_keyboards = false;
+    struct wlr_keyboard *seat_keyboard = wlr_seat_get_keyboard(server->seat);
+    if (seat_keyboard) wlr_seat_keyboard_notify_modifiers(server->seat, &seat_keyboard->modifiers);
+}
+
+static void keyboard_layout_changed(void *data, uint32_t index, bool announce) {
+    struct server *server = data;
+    sync_keyboards(server, NULL);
+    kde_keyboard_dbus_layout_changed(server->kde_keyboard, index, announce);
+}
+
+// System Settings saved kxkbrc or kcminputrc: a new keymap, layout list or repeat rate, as KWin's reconfigure.
+static void keyboard_config_changed(void *data, const char *file) {
+    struct server *server = data;
+    if (strcmp(file, "kxkbrc") && strcmp(file, "kcminputrc")) return;
+    const unsigned changed = keyboard_layouts_reload(server->keyboard_layouts);
+    struct xkb_keymap *keymap = keyboard_layouts_keymap(server->keyboard_layouts);
+    const struct keyboard_settings *settings = keyboard_layouts_settings(server->keyboard_layouts);
+    if ((changed & (KEYBOARD_RELOAD_KEYMAP | KEYBOARD_RELOAD_REPEAT)) && keymap && settings) {
+        server->syncing_keyboards = true;
+        struct device *device;
+        wl_list_for_each(device, &server->devices, link) {
+            if (device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+            struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+            if (changed & KEYBOARD_RELOAD_KEYMAP) wlr_keyboard_set_keymap(keyboard, keymap);
+            wlr_keyboard_set_repeat_info(keyboard, settings->repeat_rate, settings->repeat_delay);
+        }
+        server->syncing_keyboards = false;
+        sync_keyboards(server, NULL);
+    }
+    if (changed & KEYBOARD_RELOAD_LIST) kde_keyboard_dbus_layout_list_changed(server->kde_keyboard);
+}
+
+static void next_layout_shortcut(void *data) {
+    keyboard_layouts_switch_next(((struct server *)data)->keyboard_layouts);
+}
+
+static void last_used_layout_shortcut(void *data) {
+    keyboard_layouts_switch_last_used(((struct server *)data)->keyboard_layouts);
+}
+
+// KeyboardLayout::init: KWin's own component, listed in System Settings > Shortcuts.
+static void register_layout_shortcuts(struct server *server) {
+    static const char component[] = "KDE Keyboard Layout Switcher";
+    static const char friendly[] = "Keyboard Layout Switcher";
+    const int next[] = {KGLOBALACCEL_QT_META | KGLOBALACCEL_QT_ALT | 'K'};
+    const int last_used[] = {KGLOBALACCEL_QT_META | KGLOBALACCEL_QT_ALT | 'L'};
+    if (!kglobalaccel_host_add_internal(server->kglobalaccel, component, friendly, "Switch to Next Keyboard Layout",
+            "Switch to Next Keyboard Layout", next, 1, next_layout_shortcut, server)
+            || !kglobalaccel_host_add_internal(server->kglobalaccel, component, friendly,
+                "Switch to Last-Used Keyboard Layout", "Switch to Last-Used Keyboard Layout", last_used, 1,
+                last_used_layout_shortcut, server)) {
+        wlr_log(WLR_INFO, "Keyboard layout shortcuts unavailable without the shortcut service");
+    }
+}
+
 static void keyboard_modifiers(struct wl_listener *listener, void *data) {
     (void)data;
     struct device *device = wl_container_of(listener, device, modifiers);
+    if (device->server->syncing_keyboards) return;
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+    // A group toggle option or a lock key on this keyboard counts for all of them.
+    if (keyboard_layouts_keyboard_state(device->server->keyboard_layouts, keyboard->modifiers.locked,
+            keyboard->modifiers.group)) {
+        sync_keyboards(device->server, keyboard);
+    }
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     wlr_seat_keyboard_notify_modifiers(device->server->seat, &keyboard->modifiers);
     // Releasing the key that opened the switcher (Alt or Meta) picks the selected window.
@@ -6302,8 +6390,10 @@ static void new_input(struct wl_listener *listener, void *data) {
         attach_touch_device(device);
     } else {
         struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(handle);
-        struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-        struct xkb_keymap *keymap = context
+        // The seat's keymap from kxkbrc (keyboard_layouts.c); the code below is the fallback without it.
+        struct xkb_keymap *seat_keymap = keyboard_layouts_keymap(server->keyboard_layouts);
+        struct xkb_context *context = seat_keymap ? NULL : xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        struct xkb_keymap *keymap = seat_keymap ? xkb_keymap_ref(seat_keymap) : context
             ? xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
         if (context && !keymap) {
             const struct xkb_rule_names fallback = {
@@ -6322,7 +6412,14 @@ static void new_input(struct wl_listener *listener, void *data) {
             free(device);
             return;
         }
-        wlr_keyboard_set_repeat_info(keyboard, server->keyboard_repeat_rate, server->keyboard_repeat_delay);
+        const struct keyboard_settings *keyboard_settings = keyboard_layouts_settings(server->keyboard_layouts);
+        if (keyboard_settings) {
+            wlr_keyboard_set_repeat_info(keyboard, keyboard_settings->repeat_rate, keyboard_settings->repeat_delay);
+            wlr_keyboard_notify_modifiers(keyboard, 0, 0, keyboard_layouts_locked(server->keyboard_layouts),
+                keyboard_layouts_current(server->keyboard_layouts));
+        } else {
+            wlr_keyboard_set_repeat_info(keyboard, server->keyboard_repeat_rate, server->keyboard_repeat_delay);
+        }
         listen_wayland(&keyboard->events.key, &device->key, keyboard_key);
         listen_wayland(&keyboard->events.modifiers, &device->modifiers, keyboard_modifiers);
     }
@@ -9342,6 +9439,10 @@ int main(int argc, char *argv[]) {
     server.input_devices = kwin_input_devices_create(&input_devices_callbacks, &server.input_config, NULL);
     server.keyboard_repeat_rate = integer_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 0, 100);
     server.keyboard_repeat_delay = integer_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 0, 5000);
+    const struct keyboard_layouts_events keyboard_layout_events = {.data = &server,
+        .layout_changed = keyboard_layout_changed};
+    server.keyboard_layouts = keyboard_layouts_create(&keyboard_layout_events, server.keyboard_repeat_rate,
+        server.keyboard_repeat_delay);
     int status = EXIT_FAILURE;
     struct sleep_logind *sleep = NULL;
     bool listening = false;
@@ -9536,6 +9637,7 @@ int main(int argc, char *argv[]) {
         }
         server.kglobalaccel = kglobalaccel_host_create(wl_display_get_event_loop(server.display), &accel_callbacks);
         kglobalaccel_host_set_trace(server.kglobalaccel, key_trace_enabled());
+        register_layout_shortcuts(&server);
         struct wlr_data_control_manager_v1 *data_control = wlr_data_control_manager_v1_create(server.display);
         struct wlr_ext_data_control_manager_v1 *ext_data_control =
             wlr_ext_data_control_manager_v1_create(server.display, 1);
@@ -9624,6 +9726,11 @@ int main(int argc, char *argv[]) {
         };
         server.screensaver = screensaver_host_create(wl_display_get_event_loop(server.display),
             &screensaver_callbacks);
+        // Optional too: org.kde.keyboard for the layout widget, and rereading kxkbrc when Settings saves it.
+        const struct kde_keyboard_dbus_callbacks kde_keyboard_callbacks = {.data = &server,
+            .config_changed = keyboard_config_changed};
+        server.kde_keyboard = kde_keyboard_dbus_create(wl_display_get_event_loop(server.display),
+            server.keyboard_layouts, &kde_keyboard_callbacks);
     }
     for (size_t i = 0; i < server.share_count; i++) {
         struct window_share *share = &server.shares[i];
@@ -9946,6 +10053,8 @@ cleanup:
     server.kwin_facade = NULL;
     screensaver_host_destroy(server.screensaver);
     server.screensaver = NULL;
+    kde_keyboard_dbus_destroy(server.kde_keyboard);
+    server.kde_keyboard = NULL;
     // Input devices are destroyed later and still call into the form factor.
     auto_rotate_destroy(server.auto_rotate);
     server.auto_rotate = NULL;
@@ -10000,5 +10109,6 @@ cleanup:
     }
     wl_display_destroy(server.display);
     kwin_input_devices_destroy(server.input_devices);
+    keyboard_layouts_destroy(server.keyboard_layouts);
     return status;
 }

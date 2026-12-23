@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <wayland-server-core.h>
 
@@ -21,6 +22,12 @@ struct caller_identity;
 #define KGLOBALACCEL_MOD_CTRL 2u
 #define KGLOBALACCEL_MOD_ALT 4u
 #define KGLOBALACCEL_MOD_LOGO 8u
+
+// Qt's modifier bits in a combined key code.
+#define KGLOBALACCEL_QT_SHIFT 0x02000000
+#define KGLOBALACCEL_QT_CTRL 0x04000000
+#define KGLOBALACCEL_QT_ALT 0x08000000
+#define KGLOBALACCEL_QT_META 0x10000000
 
 // Calls that need the compositor's say-so (tracker issue 1004, step 2).
 enum kglobalaccel_guarded {
@@ -68,6 +75,16 @@ void kglobalaccel_host_set_trace(struct kglobalaccel_host *host, bool trace);
 
 // True when at least one action holds a key, so the caller can skip key work.
 bool kglobalaccel_host_active(const struct kglobalaccel_host *host);
+
+typedef void (*kglobalaccel_internal_fn)(void *data);
+
+// An action the compositor answers itself, as KWin owns components such as "KDE Keyboard Layout Switcher":
+// listed to System Settings like any other and rebindable there, but a press runs `fn` instead of a signal.
+// `default_keys` are Qt combined keys (KGLOBALACCEL_QT_* bits plus a Qt key); they become the keys unless
+// the action already has some or another action holds them. False when the host is full or absent.
+bool kglobalaccel_host_add_internal(struct kglobalaccel_host *host, const char *component_unique,
+    const char *component_friendly, const char *action_unique, const char *action_friendly,
+    const int *default_keys, size_t default_count, kglobalaccel_internal_fn fn, void *data);
 
 // Call after the compositor's own accelerators declined the key. Returns true
 // when the key belongs to a registered shortcut and must not reach any client.
