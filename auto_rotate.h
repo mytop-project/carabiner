@@ -13,6 +13,15 @@
 // `transform` receives a wl_output_transform value as an int.
 bool auto_rotate_parse(const char *orientation, int *transform);
 
+// When a display rotates by itself, as KWin's per-output policy says
+// (kde_output_device_v2 auto_rotate_policy values).
+enum {
+    AUTO_ROTATE_POLICY_NEVER = 0,
+    AUTO_ROTATE_POLICY_IN_TABLET_MODE = 1,
+    AUTO_ROTATE_POLICY_ALWAYS = 2,
+};
+bool auto_rotate_policy_wants(unsigned policy, bool tablet_mode);
+
 struct auto_rotate_callbacks {
     void *data;
     // The sensor reading changed; `valid` is false when there is no usable reading.

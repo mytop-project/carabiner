@@ -63,6 +63,9 @@ struct kwin_facade_callbacks {
     void (*caller_rules_foreach)(void *data, void (*fn)(void *fn_data, const char *exe, const char *call),
         void *fn_data);
     bool (*caller_rules_revoke)(void *data, const char *exe, const char *call);
+    // The facade's sd_bus (sd_bus *) when it is ready, so other KWin objects can be published on it
+    // (kwin_input_devices.h), and NULL just before it closes. Optional.
+    void (*bus_attached)(void *data, void *sd_bus_handle);
 };
 
 struct kwin_facade;

@@ -869,6 +869,7 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
         kwin_facade_destroy(facade);
         return NULL;
     }
+    if (facade->callbacks.bus_attached) facade->callbacks.bus_attached(facade->callbacks.data, facade->bus);
     bus_ready(-1, 0, facade);
     subscribe_night_time(facade);
     return facade;
@@ -910,6 +911,7 @@ bool kwin_facade_name_has_owner(struct kwin_facade *facade, const char *name) {
 
 void kwin_facade_destroy(struct kwin_facade *facade) {
     if (!facade) return;
+    if (facade->bus && facade->callbacks.bus_attached) facade->callbacks.bus_attached(facade->callbacks.data, NULL);
     if (facade->source) wl_event_source_remove(facade->source);
     sd_bus_slot_unref(facade->kwin_slot);
     sd_bus_slot_unref(facade->tablet_slot);
