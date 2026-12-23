@@ -316,6 +316,7 @@ executable(
    'screenshot_policy.c', 'kwin_screenshot.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c',
    'input_method_launch.c',
    'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
+   'kwin_virtual_keyboard_dbus.c',
    'effects.c', 'effects_scene.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
@@ -733,6 +734,14 @@ if systemd.found()
     include_directories: include_directories('.'),
   )
   test('kwin-dbus-objects', kwin_dbus_objects_test, timeout: 60)
+  kwin_virtual_keyboard_test = executable(
+    'test-kwin-virtual-keyboard-dbus',
+    ['tests/test_kwin_virtual_keyboard_dbus.c', 'kwin_virtual_keyboard_dbus.c'],
+    dependencies: [systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-virtual-keyboard-dbus', kwin_virtual_keyboard_test, timeout: 60)
 endif
 
 screen_edges_test = executable(

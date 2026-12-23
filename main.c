@@ -113,6 +113,7 @@
 #include "input_method_launch.h"
 #include "input_method_v1.h"
 #include "input_panel.h"
+#include "kwin_virtual_keyboard_dbus.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
@@ -391,6 +392,8 @@ struct server {
     struct wlr_scene_tree *input_panel_node;
     bool input_panel_wanted;                  // KWin's show rule said yes for the current text field
     bool input_panel_forced;                  // forceActivate (the tray button) asked for it
+    bool input_panel_visible;
+    struct kwin_virtual_keyboard_dbus *kwin_virtual_keyboard;   // org.kde.KWin /VirtualKeyboard
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
@@ -5807,6 +5810,7 @@ static void update_text_input_support(struct server *server) {
     }
     virtual_keyboard_set_client_supports_text_input(server->virtual_keyboard, supported);
     sync_input_method(server);
+    kwin_virtual_keyboard_dbus_changed(server->kwin_virtual_keyboard);
 }
 
 static void text_input_changed(struct wl_listener *listener, void *data) {
@@ -8780,6 +8784,7 @@ static void start_input_method(struct server *server) {
     child->input_method = true;
     server->input_method_pid = child->pid;
     wl_list_insert(&server->children, &child->link);
+    kwin_virtual_keyboard_dbus_changed(server->kwin_virtual_keyboard);
     wlr_log(WLR_INFO, "Started the on-screen keyboard %s", command.program);
 }
 
@@ -8877,10 +8882,9 @@ static void input_method_context_closed(void *data) {
     update_input_panel(server);
 }
 
-// KWin's rule (inputmethod.cpp shouldShowOnActive): kwinrc [Wayland]
-// VirtualKeyboardMode; by default the keyboard shows when the text field was
-// reached by touch or pen, never after keyboard or mouse input.
-static bool input_panel_should_show(struct server *server) {
+// kwinrc [Wayland] VirtualKeyboardMode (KWin's VirtualKeyboardVisibility), with
+// the older VirtualKeyboardEnabled key as KWin reads it.
+static int input_panel_mode_setting(void) {
     char path[PATH_MAX], value[16];
     int mode = INPUT_PANEL_SHOW_NON_MOUSE;
     if (kconfig_config_path("kwinrc", path, sizeof(path))) {
@@ -8890,7 +8894,14 @@ static bool input_panel_should_show(struct server *server) {
             mode = strcmp(value, "false") == 0 ? INPUT_PANEL_SHOW_NEVER : INPUT_PANEL_SHOW_NON_MOUSE;
         }
     }
-    switch (mode) {
+    return mode >= INPUT_PANEL_SHOW_NEVER && mode <= INPUT_PANEL_SHOW_ANY ? mode : INPUT_PANEL_SHOW_NON_MOUSE;
+}
+
+// KWin's rule (inputmethod.cpp shouldShowOnActive): by default the keyboard
+// shows when the text field was reached by touch or pen, never after keyboard
+// or mouse input.
+static bool input_panel_should_show(struct server *server) {
+    switch (input_panel_mode_setting()) {
     case INPUT_PANEL_SHOW_NEVER: return false;
     case INPUT_PANEL_SHOW_ANY: return true;
     default: return server->last_input_touch;
@@ -8903,6 +8914,8 @@ static bool input_panel_should_show(struct server *server) {
 // the focused window.
 static void update_input_panel(struct server *server) {
     if (!server->input_panel_node) {
+        server->input_panel_visible = false;
+        kwin_virtual_keyboard_dbus_changed(server->kwin_virtual_keyboard);
         return;
     }
     struct wlr_surface *surface = server->input_panel_surface;
@@ -8911,6 +8924,8 @@ static void update_input_panel(struct server *server) {
         && server->input_method_target && server->input_panel_wanted
         && !server->locked && !server->sleep_veil;
     wlr_scene_node_set_enabled(&server->input_panel_node->node, visible);
+    server->input_panel_visible = visible;
+    kwin_virtual_keyboard_dbus_changed(server->kwin_virtual_keyboard);
     if (!visible) {
         return;
     }
@@ -8935,6 +8950,48 @@ static void update_input_panel(struct server *server) {
     const int x = width < area.width ? area.x + (area.width - width) / 2 : full.x + (full.width - width) / 2;
     const int y = area.y + area.height - height;
     wlr_scene_node_set_position(&server->input_panel_node->node, x - extents.x1, y - extents.y1);
+}
+
+// org.kde.KWin /VirtualKeyboard: the tray button, the portal and the settings page.
+static void virtual_keyboard_dbus_state(void *data, struct kwin_virtual_keyboard_state *state) {
+    struct server *server = data;
+    state->available = server->input_method_pid > 0;
+    state->active = input_method_v1_active(server->input_method);
+    state->visible = server->input_panel_visible;
+    state->client_supports_text_input = focused_text_input(server) != NULL;
+    state->mode = input_panel_mode_setting();
+    state->will_show_on_active = state->available && input_panel_should_show(server);
+}
+
+static void virtual_keyboard_dbus_set_mode(void *data, int mode) {
+    struct server *server = data;
+    char path[PATH_MAX], value[8];
+    snprintf(value, sizeof(value), "%d", mode);
+    if (!kconfig_config_path("kwinrc", path, sizeof(path))
+            || !kconfig_file_set_value(path, "Wayland", "VirtualKeyboardMode", value)) {
+        wlr_log(WLR_ERROR, "Could not save the on-screen keyboard mode");
+    }
+    if (mode == INPUT_PANEL_SHOW_NEVER) {
+        server->input_panel_wanted = server->input_panel_forced = false;
+        update_input_panel(server);
+    }
+}
+
+static void virtual_keyboard_dbus_set_active(void *data, bool active) {
+    struct server *server = data;
+    if (!active) {
+        server->input_panel_wanted = server->input_panel_forced = false;
+        update_input_panel(server);
+    }
+}
+
+static void virtual_keyboard_dbus_force_activate(void *data) {
+    struct server *server = data;
+    server->input_panel_forced = true;
+    if (server->input_method_target) {
+        server->input_panel_wanted = true;
+    }
+    update_input_panel(server);
 }
 
 static void input_panel_mode_set(void *data, struct wlr_surface *surface, enum input_panel_mode mode) {
@@ -9667,6 +9724,18 @@ static const char *renderer_name(struct wlr_renderer *renderer) {
 
 static void facade_bus_attached(void *data, void *bus) {
     struct server *server = data;
+    kwin_virtual_keyboard_dbus_destroy(server->kwin_virtual_keyboard);
+    server->kwin_virtual_keyboard = NULL;
+    if (bus) {
+        const struct kwin_virtual_keyboard_callbacks keyboard_callbacks = {
+            .data = server,
+            .state = virtual_keyboard_dbus_state,
+            .set_mode = virtual_keyboard_dbus_set_mode,
+            .set_active = virtual_keyboard_dbus_set_active,
+            .force_activate = virtual_keyboard_dbus_force_activate,
+        };
+        server->kwin_virtual_keyboard = kwin_virtual_keyboard_dbus_create(bus, &keyboard_callbacks);
+    }
     kwin_input_devices_attach_bus(server->input_devices, bus);
     // Piece H's objects live exactly as long as the facade's bus.
     kwin_effects_dbus_destroy(server->kwin_effects);
