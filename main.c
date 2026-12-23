@@ -101,6 +101,7 @@
 #include "form_factor.h"
 #include "input_transform.h"
 #include "kconfig_file.h"
+#include "effects_scene.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -228,6 +229,7 @@ struct server {
     struct wlr_output_layout *layout;
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_scene_tree *layers[SCENE_LAYER_COUNT];
+    struct effects_scene *effects;   // window and desktop animations (piece F)
     struct wlr_cursor *cursor;
     struct wlr_relative_pointer_manager_v1 *relative_pointer;
     struct wlr_pointer_constraints_v1 *pointer_constraints;
@@ -1569,6 +1571,11 @@ static struct wl_client *private_shell_client(void *data) {
     return server->private_desktop_session ? server->panel_client : NULL;
 }
 
+static bool effects_locked(void *data) {
+    const struct server *server = data;
+    return server->locked;
+}
+
 static bool global_shortcuts_locked(void *data) {
     const struct server *server = data;
     return server->locked;
@@ -1706,6 +1713,10 @@ static void raise_fullscreen(struct server *server, struct window *window) {
 
 static void set_window_activated(struct window *window, bool activated) {
     window->ops->set_activated(window, activated);
+    if (window->surface && window->surface->mapped) {
+        effects_scene_window_activated(window->server->effects, window->tree, window_layout_box(window),
+            activated, true);
+    }
     if (window->task) {
         wlr_foreign_toplevel_handle_v1_set_activated(window->task, activated);
     }
@@ -2013,6 +2024,7 @@ static void minimize_window(struct window *window) {
     }
     wl_list_remove(&window->mapped_link);
     wl_list_insert(&server->mapped_windows, &window->mapped_link);
+    effects_scene_window_minimizing(server->effects, window->tree, window_layout_box(window), NULL);
     wlr_scene_node_set_enabled(&window->tree->node, false);
     set_window_activated(window, false);
     update_window_suspension(window);
@@ -2035,6 +2047,9 @@ static void restore_window(struct window *window) {
             window->ops->set_minimized(window, false);
         }
         wlr_scene_node_set_enabled(&window->tree->node, true);
+        if (window_visible(window)) {
+            effects_scene_window_restored(window->server->effects, window->tree, window_layout_box(window), NULL);
+        }
         update_window_suspension(window);
     }
 }
@@ -2083,6 +2098,11 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
             current->workspace = workspace;
         }
     }
+    struct wlr_box slide_layout;
+    wlr_output_layout_get_box(server->layout, NULL, &slide_layout);
+    struct wlr_scene_tree *const slide_layers[] = {server->layers[WINDOWS], server->layers[FULLSCREEN]};
+    effects_scene_desktop_switching(server->effects, slide_layers, 2, workspace > server->workspace ? 1 : -1,
+        slide_layout);
     server->workspace = workspace;
     if (server->showing_desktop) {
         // Show desktop belongs to the workspace it was asked on.
@@ -4006,6 +4026,9 @@ static void maximize_window(struct window *window, bool maximize) {
         return;
     }
     if (maximize != window->maximized) {
+        if (window_visible(window) && window->surface && window->surface->mapped) {
+            effects_scene_window_geometry_changing(window->server->effects, window->tree, window_layout_box(window));
+        }
         window->resize_anchor_edges = WLR_EDGE_NONE;
         window->maximized = maximize;
         if (maximize) {
@@ -4031,6 +4054,9 @@ static void maximize_window(struct window *window, bool maximize) {
 static void tile_window_on(struct window *window, int side, struct output *target) {
     if (window->fullscreen) {
         return;
+    }
+    if (window->tiled != side && window_visible(window) && window->surface && window->surface->mapped) {
+        effects_scene_window_geometry_changing(window->server->effects, window->tree, window_layout_box(window));
     }
     if (side == 0) {
         if (window->tiled) {
@@ -4233,6 +4259,13 @@ static void request_resize(struct wl_listener *listener, void *data) {
     }
 }
 
+// KWin's open/close animation skips the shell's own popups (they slide in instead).
+static bool window_animation_exempt(struct window *window) {
+    int x, y;
+    return window->server->locked || (window->handle && window->server->plasma_shell
+        && plasma_shell_applet_position(window->server->plasma_shell, window->surface, &x, &y));
+}
+
 static void map_window(struct window *window, struct window *parent_window,
         bool initially_maximized, bool initially_fullscreen) {
     struct wlr_box box;
@@ -4269,6 +4302,9 @@ static void map_window(struct window *window, struct window *parent_window,
     }
     if (window_visible(window)) {
         focus_window(server, window);
+        if (!window_animation_exempt(window)) {
+            effects_scene_window_opened(server->effects, window->tree, window_layout_box(window));
+        }
     } else {
         wl_list_insert(&server->mapped_windows, &window->mapped_link);
     }
@@ -4340,6 +4376,9 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
 
 static void unmap_window(struct window *window) {
     struct server *server = window->server;
+    if (window_visible(window) && !window_animation_exempt(window)) {
+        effects_scene_window_closing(server->effects, window->tree, window_layout_box(window));
+    }
     cancel_switcher_for_window(window);
     struct window_share *share = share_for_window(server, window);
     if (share) {
@@ -4405,6 +4444,9 @@ static void window_commit(struct wl_listener *listener, void *data) {
         check_capture_output(window->server);
     }
     sync_taskbar_output(window);
+    if (window->surface->mapped) {
+        effects_scene_window_committed(window->server->effects, window->tree, window_layout_box(window));
+    }
 }
 
 static void window_destroy(struct wl_listener *listener, void *data) {
@@ -8426,6 +8468,7 @@ static void facade_reconfigure(void *data) {
     }
     nightlight_reload(server);
     nightlight_apply(server, false);
+    effects_scene_reload(server->effects);
 }
 
 // Show desktop (the panel's Show Desktop button): every window on this
@@ -8761,6 +8804,10 @@ int main(int argc, char *argv[]) {
         }
     }
     wlr_scene_node_set_enabled(&server.layers[LOCK]->node, false);
+    {
+        const struct effects_scene_host effects_host = {.data = &server, .locked = effects_locked};
+        server.effects = effects_scene_create(wl_display_get_event_loop(server.display), &effects_host);
+    }
     server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
     server.cursor = wlr_cursor_create();
     const char *cursor_theme = getenv("XCURSOR_THEME");
@@ -9332,6 +9379,8 @@ cleanup:
     if (server.cursor_theme) {
         wlr_xcursor_manager_destroy(server.cursor_theme);
     }
+    effects_scene_destroy(server.effects);
+    server.effects = NULL;
     if (server.scene) {
         wlr_scene_node_destroy(&server.scene->tree.node);
     }

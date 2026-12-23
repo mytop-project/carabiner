@@ -273,6 +273,7 @@ executable(
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
+   'effects.c', 'effects_scene.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
@@ -547,3 +548,13 @@ activation_feedback_test = executable(
   include_directories: include_directories('.'),
 )
 test('activation-feedback', activation_feedback_test, timeout: 30)
+
+# Desktop effects (piece F of tracker #1017): KDE's settings, curves, spring and geometry.
+effects_test = executable(
+  'test-effects',
+  ['tests/test_effects.c', 'effects.c', 'kconfig_file.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('effects', effects_test, timeout: 30)
