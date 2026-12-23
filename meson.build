@@ -313,7 +313,7 @@ launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rai
 decoration_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-decoration'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
-window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c')
+window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c', 'kwin_window_info.c')
 
 executable(
   'mytop-compositor',
@@ -331,6 +331,7 @@ executable(
    'input_method_launch.c',
    'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
    'kwin_virtual_keyboard_dbus.c',
+   'touch_edges.c',
    'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
@@ -734,6 +735,14 @@ input_panel_test = executable(
 )
 test('input-panel', input_panel_test, timeout: 30)
 
+touch_edges_test = executable(
+  'test-touch-edges',
+  ['tests/test_touch_edges.c', 'touch_edges.c', 'screen_edges.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('touch-edges', touch_edges_test, timeout: 30)
+
 if systemd.found()
   screensaver_host_test = executable(
     'test-screensaver-host',
@@ -878,3 +887,14 @@ window_menu_test = executable(
   include_directories: include_directories('.'),
 )
 test('window-menu', window_menu_test, timeout: 30)
+
+if systemd.found()
+  kwin_window_info_test = executable(
+    'test-kwin-window-info',
+    ['tests/test_kwin_window_info.c', 'kwin_window_info.c'],
+    dependencies: [systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-window-info', kwin_window_info_test, timeout: 60)
+endif

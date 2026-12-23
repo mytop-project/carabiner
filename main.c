@@ -120,12 +120,14 @@
 #include "input_method_v1.h"
 #include "input_panel.h"
 #include "kwin_virtual_keyboard_dbus.h"
+#include "touch_edges.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
 #include "screen_edges.h"
 #include "window_rules.h"
 #include "window_menu.h"
+#include "kwin_window_info.h"
 #include "effects_scene.h"
 #include "a11y_effects.h"
 #include "a11y_render.h"
@@ -405,6 +407,10 @@ struct server {
     struct window *window_menu_window;
     struct wlr_scene_buffer *window_menu_surfaces[WINDOW_MENU_PANEL_COUNT];
     uint32_t window_menu_key, window_menu_button;
+    // org.kde.KWin getWindowInfo/queryWindowInfo for the Window Rules page (kwin_window_info.h); `picking_window`
+    // while the person picks a window for it.
+    struct kwin_window_info *kwin_window_info;
+    bool picking_window;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -444,6 +450,7 @@ struct server {
     bool input_panel_forced;                  // forceActivate (the tray button) asked for it
     bool input_panel_visible;
     struct kwin_virtual_keyboard_dbus *kwin_virtual_keyboard;   // org.kde.KWin /VirtualKeyboard
+    struct touch_edges touch_edges;           // KDE's touchscreen edge swipes (tracker #1018, 3.5)
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
@@ -670,6 +677,8 @@ struct window {
     bool keep_above, keep_below;
     // Set by window rules: kept off the task manager, or not closed by the window manager's own close actions.
     bool skip_taskbar, not_closeable;
+    // KWin's internal id for the window, as the Window Rules page names it ("{...}"), made when it first maps.
+    char uuid[40];
     bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
@@ -771,6 +780,8 @@ static void apply_auto_rotation(struct server *server);
 static void update_form_factor_inputs(struct server *server);
 static void start_input_method(struct server *server);
 static void update_input_panel(struct server *server);
+static void run_screen_edge_action(struct server *server, enum screen_edge_action action);
+static char *read_config_text(const char *name);
 static bool input_panel_should_show(struct server *server);
 static bool input_method_exited(struct server *server, pid_t pid, bool crashed);
 static void nightlight_apply(struct server *server, bool force);
@@ -1034,6 +1045,7 @@ static bool prompt_key(struct server *server, struct wlr_keyboard *keyboard, con
 static bool window_menu_handle_key(struct server *server, struct wlr_keyboard *keyboard,
     const struct wlr_keyboard_key_event *event);
 static void window_menu_hide(struct server *server);
+static void finish_window_pick(struct server *server, bool pick);
 static void prompt_press(struct server *server, double lx, double ly);
 static int prompt_timer_tick(void *data);
 
@@ -4962,6 +4974,22 @@ static bool session_capture(void *data, void *toplevel, struct session_window_st
     return false;
 }
 
+// A random id in KWin's format (QUuid::toString: braces, lower-case hex), for getWindowInfo.
+static void make_window_uuid(struct window *window) {
+    unsigned char bytes[16] = {0};
+    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (read(fd, bytes, sizeof(bytes)) != (ssize_t)sizeof(bytes)) memset(bytes, 0, sizeof(bytes));
+        close(fd);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant
+    snprintf(window->uuid, sizeof(window->uuid),
+        "{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+}
+
 // Window rules (piece E of tracker #1017): what kwinrulesrc decides for this window, applied when it first maps
 // (`initial`) and again when the rules are reloaded, where only Force, ApplyNow and ForceTemporarily act.
 // Desktops wait for piece D's desktop ids, no-titlebar for piece I's decorations, opacity for piece F.
@@ -5077,6 +5105,7 @@ static void map_window(struct window *window, struct window *parent_window,
         wl_list_insert(&server->mapped_windows, &window->mapped_link);
     }
     update_window_suspension(window);
+    if (!window->uuid[0]) make_window_uuid(window);
     apply_window_rules(window, true);
 }
 
@@ -5172,6 +5201,7 @@ static void unmap_window(struct window *window) {
     window->tile_mode = TILE_NONE;
     window->keep_above = window->keep_below = false;
     window->skip_taskbar = window->not_closeable = false;
+    window->uuid[0] = '\0';
     bool active = next_workspace_window(server, &server->mapped_windows) == window;
     drop_taskbar_window(window);
     wl_list_remove(&window->mapped_link);
@@ -7915,12 +7945,11 @@ static void focus_input_target(struct server *server, struct focus_target *targe
     }
 }
 
-/* Like KWin's touch-edge TabBox activation, this is compositor policy.
- * Reserve the middle of the left edge only in tablet posture. A reserved
- * contact never reaches a client, including on cancellation or a missed swipe. */
+/* Taps and swipes inside a window chooser opened by touch (a touch edge bound
+ * to the window switcher opens it, touch_edges.c). A contact the chooser takes
+ * never reaches a client, including on cancellation. */
 static bool switcher_touch_allowed(struct server *server) {
-    return server->form_factor && form_factor_engaged(server->form_factor)
-        && !server->locked && !server->sleep_veil && !exclusive_layer(server);
+    return !server->locked && !server->sleep_veil && !exclusive_layer(server);
 }
 
 static bool switcher_touch_begin(struct device *device, int32_t id, uint32_t time,
@@ -7938,14 +7967,8 @@ static bool switcher_touch_begin(struct device *device, int32_t id, uint32_t tim
     if (contested) return true;
     if (!switcher_touch_allowed(server)) return false;
     const bool picking = server->switcher_touch_output != NULL;
-    if (picking && server->switcher_device != device) return true;
-    struct wlr_output *output = wlr_output_layout_output_at(server->layout, x, y);
-    struct wlr_box box;
-    if (!picking) {
-        if (server->switcher_device || !wl_list_empty(&server->touch_contacts) || !output) return false;
-        wlr_output_layout_get_box(server->layout, output, &box);
-        if (!switcher_edge_start(x - box.x, y - box.y, box.height)) return false;
-    }
+    if (!picking) return false;
+    if (server->switcher_device != device) return true;
     device->switcher_touch_active = true;
     device->switcher_touch_invalid = false;
     device->switcher_touch_moved = false;
@@ -7966,14 +7989,6 @@ static void switcher_touch_finish(struct device *device, uint32_t time) {
     double x = device->switcher_touch_last_x, y = device->switcher_touch_last_y;
     double dx = x - device->switcher_touch_x, dy = y - device->switcher_touch_y;
     const uint32_t elapsed = time - device->switcher_touch_time;
-    if (!device->switcher_touch_picking) {
-        struct wlr_output *from = wlr_output_layout_output_at(server->layout,
-            device->switcher_touch_x, device->switcher_touch_y);
-        if (from && from == wlr_output_layout_output_at(server->layout, x, y)
-                && switcher_edge_finish(dx, dy, elapsed))
-            step_switcher_on_output(device, false, from);
-        return;
-    }
     if (!server->switcher_touch_output || server->switcher_device != device) return;
     if (fabs(dx) <= 24 && fabs(dy) >= 48) {
         /* Swipe to advance the highlight, scrolling the list when needed. */
@@ -7991,6 +8006,52 @@ static void switcher_touch_finish(struct device *device, uint32_t time) {
         commit_switcher(server);
     } else {
         cancel_switcher(server);
+    }
+}
+
+// KDE's touchscreen edges (touch_edges.c): any time, as in KWin, but never
+// while locked, under the sleep veil, over an exclusive layer or while a window
+// chooser is open.
+static void touch_edges_reload(struct server *server) {
+    char *kwinrc = read_config_text("kwinrc");
+    struct touch_edges_config config;
+    touch_edges_config_from_kwinrc(kwinrc, &config);
+    free(kwinrc);
+    for (int edge = 0; edge < TOUCH_EDGE_COUNT; edge++) {
+        if (config.edges[edge].action == SCREEN_EDGE_ACTION_ACTIVITY_MANAGER) {
+            config.edges[edge].action = SCREEN_EDGE_ACTION_NONE;   // Lavender has no activities
+        }
+    }
+    touch_edges_init(&server->touch_edges, &config);
+}
+
+static bool touch_edge_begin(struct device *device, int32_t id, double lx, double ly) {
+    struct server *server = device->server;
+    struct wlr_output *output = wlr_output_layout_output_at(server->layout, lx, ly);
+    const bool allowed = output && !server->locked && !server->sleep_veil && !exclusive_layer(server)
+        && !server->switcher_device;
+    struct touch_edges_display display = {0};
+    if (allowed) {
+        struct wlr_box box;
+        wlr_output_layout_get_box(server->layout, output, &box);
+        display = (struct touch_edges_display){box.x, box.y, box.width, box.height};
+    }
+    return touch_edges_down(&server->touch_edges, device, id, lx, ly, allowed ? &display : NULL);
+}
+
+static void run_touch_edge(struct device *device, const struct touch_edge_binding *fired) {
+    struct server *server = device->server;
+    if (server->locked) {
+        return;
+    }
+    if (fired->window_switcher) {
+        struct wlr_output *output = wlr_output_layout_output_at(server->layout,
+            server->touch_edges.start_x, server->touch_edges.start_y);
+        if (output) {
+            step_switcher_on_output(device, false, output);
+        }
+    } else if (fired->action != SCREEN_EDGE_ACTION_NONE) {
+        run_screen_edge_action(server, fired->action);
     }
 }
 
@@ -8012,6 +8073,7 @@ static void touch_down(struct wl_listener *listener, void *data) {
         prompt_press(server, lx, ly);
         return;
     }
+    if (touch_edge_begin(device, event->touch_id, lx, ly)) return;
     if (switcher_touch_begin(device, event->touch_id, event->time_msec, lx, ly)) return;
     struct wlr_surface *surface = NULL;
     struct wlr_scene_node *node = NULL;
@@ -8056,6 +8118,11 @@ static void touch_up(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_up);
     const struct wlr_touch_up_event *event = data;
     note_input_activity(device->server);
+    struct touch_edge_binding fired;
+    if (touch_edges_up(&device->server->touch_edges, device, event->touch_id, &fired)) {
+        run_touch_edge(device, &fired);
+        return;
+    }
     if (device->switcher_touch_active && device->switcher_touch_id == event->touch_id) {
         switcher_touch_finish(device, event->time_msec);
         return;
@@ -8078,6 +8145,14 @@ static void touch_motion(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_motion);
     const struct wlr_touch_motion_event *event = data;
     note_input_activity(device->server);
+    if (device->server->touch_edges.tracking) {
+        // Every finger belongs to the edge swipe while it runs.
+        double edge_x, edge_y;
+        if (touch_layout_coordinates(device, event->x, event->y, &edge_x, &edge_y)) {
+            touch_edges_motion(&device->server->touch_edges, device, event->touch_id, edge_x, edge_y);
+        }
+        return;
+    }
     if (device->switcher_touch_active && device->switcher_touch_id == event->touch_id) {
         if (!touch_layout_coordinates(device, event->x, event->y,
                 &device->switcher_touch_last_x, &device->switcher_touch_last_y))
@@ -8127,6 +8202,10 @@ static void cancel_device_touches(struct device *device) {
 static void touch_cancel(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_cancel);
     const struct wlr_touch_cancel_event *event = data;
+    if (device->server->touch_edges.tracking) {
+        touch_edges_cancel(&device->server->touch_edges);
+        return;
+    }
     if (device->switcher_touch_active && device->switcher_touch_id == event->touch_id) {
         device->switcher_touch_active = false;
         if (device->server->switcher_device == device) cancel_switcher(device->server);
@@ -8477,6 +8556,12 @@ static void finish_window_menu(struct server *server, struct window_menu_result 
 }
 
 static bool window_menu_pointer_moved(struct server *server) {
+    if (server->picking_window) {
+        // Picking a window for the Window Rules page: no client sees the pointer until the click.
+        wlr_seat_pointer_notify_clear_focus(server->seat);
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "crosshair");
+        return true;
+    }
     if (!server->window_menu_open) return false;
     if (server->locked) {
         window_menu_hide(server);
@@ -8512,6 +8597,11 @@ static bool window_menu_handle_key(struct server *server, struct wlr_keyboard *k
     }
     const uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard)
         & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL);
+    if (server->picking_window && event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode == KEY_ESC) {
+        finish_window_pick(server, false);
+        server->window_menu_key = event->keycode;
+        return true;
+    }
     if (!server->window_menu_open) {
         if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED || event->keycode != KEY_F3 || modifiers != WLR_MODIFIER_ALT
                 || server->locked || server->focused_layer) {
@@ -9095,6 +9185,11 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         cancel_switcher(server);
     }
     if (window_menu_button(server, event)) {
+        return;
+    }
+    if (server->picking_window && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        finish_window_pick(server, event->button == BTN_LEFT);
+        server->policy_button = event->button;
         return;
     }
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && server->menu_grab && server->grabbed_window) {
@@ -11137,6 +11232,110 @@ static enum kglobalaccel_access accel_access(void *data, const struct caller_ide
     return KGLOBALACCEL_ASK;
 }
 
+// getWindowInfo and queryWindowInfo for KDE's Window Rules page (kwin_window_info.h): only the settings program
+// the compositor started may ask, and a queried window is the one the person clicks next.
+static void fill_window_info(struct window *window, struct kwin_window_info_data *out) {
+    memset(out, 0, sizeof(*out));
+    const struct window_identity identity = window->ops->get_identity(window);
+    const struct wlr_box box = window_layout_box(window);
+    snprintf(out->uuid, sizeof(out->uuid), "%s", window->uuid);
+    snprintf(out->resource_class, sizeof(out->resource_class), "%s", identity.app_id ? identity.app_id : "");
+    snprintf(out->resource_name, sizeof(out->resource_name), "%s", identity.app_id ? identity.app_id : "");
+    snprintf(out->desktop_file, sizeof(out->desktop_file), "%s", identity.app_id ? identity.app_id : "");
+    snprintf(out->caption, sizeof(out->caption), "%s", identity.title ? identity.title : "");
+    out->has_transient_parent = window->handle && window->handle->parent;
+    out->type = out->has_transient_parent ? 5 : 0; // KWin's WindowType: Dialog, Normal
+    out->x = box.x;
+    out->y = box.y;
+    out->width = box.width;
+    out->height = box.height;
+    out->minimized = window->minimized;
+    out->fullscreen = window->fullscreen;
+    out->keep_above = window->keep_above;
+    out->keep_below = window->keep_below;
+    out->skip_taskbar = window->skip_taskbar;
+    out->maximize_horizontal = out->maximize_vertical = window->maximized;
+    if (window->surface && window->surface->resource) {
+        pid_t pid = 0;
+        wl_client_get_credentials(wl_resource_get_client(window->surface->resource), &pid, NULL, NULL);
+        out->pid = (int)pid;
+    }
+}
+
+static bool facade_displays_authorized(void *data, int pid);
+
+static bool window_info_sender_allowed(void *data, void *message) {
+#ifdef MYTOP_HAVE_LOGIND
+    struct caller_identity caller;
+    if (!caller_identity_from_message(message, &caller)
+            || !caller_identity_is_trustworthy(&caller, (uint32_t)geteuid())) {
+        return false;
+    }
+    return facade_displays_authorized(data, (int)caller.pid);
+#else
+    (void)data;
+    (void)message;
+    return false;
+#endif
+}
+
+static bool window_info_lookup(void *data, const char *uuid, struct kwin_window_info_data *out) {
+    struct server *server = data;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->uuid[0] && !strcmp(window->uuid, uuid) && window->surface->mapped) {
+            fill_window_info(window, out);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool window_info_start_pick(void *data) {
+    struct server *server = data;
+    if (server->locked || prompt_up(server)) return false;
+    if (server->window_menu_open) window_menu_hide(server);
+    server->picking_window = true;
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "crosshair");
+    return true;
+}
+
+static void finish_window_pick(struct server *server, bool pick) {
+    server->picking_window = false;
+    struct window *window = NULL;
+    if (pick && !server->locked) {
+        struct wlr_surface *surface = NULL;
+        double sx, sy;
+        struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+        window = target ? target->window : NULL;
+        if (window && (!window->surface->mapped || !window->uuid[0])) window = NULL;
+    }
+    if (window) {
+        struct kwin_window_info_data data;
+        fill_window_info(window, &data);
+        kwin_window_info_pick_finished(server->kwin_window_info, &data);
+    } else {
+        kwin_window_info_pick_finished(server->kwin_window_info, NULL);
+    }
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+}
+
+static void attach_window_info(struct server *server, void *bus) {
+    if (server->picking_window) finish_window_pick(server, false);
+    kwin_window_info_destroy(server->kwin_window_info);
+    server->kwin_window_info = NULL;
+    if (bus) {
+        const struct kwin_window_info_callbacks callbacks = {
+            .data = server,
+            .sender_allowed = window_info_sender_allowed,
+            .lookup = window_info_lookup,
+            .start_pick = window_info_start_pick,
+        };
+        server->kwin_window_info = kwin_window_info_create(bus, &callbacks);
+    }
+}
+
 // The KWin input device objects (kwin_input_devices.h) live on the facade's bus.
 static const char *renderer_name(struct wlr_renderer *renderer) {
     // Carabiner renders with GLES2 or, without a GPU, pixman; a Vulkan renderer would also be reported as "gles".
@@ -11146,6 +11345,7 @@ static const char *renderer_name(struct wlr_renderer *renderer) {
 
 static void facade_bus_attached(void *data, void *bus) {
     struct server *server = data;
+    attach_window_info(server, bus);
     kwin_virtual_keyboard_dbus_destroy(server->kwin_virtual_keyboard);
     server->kwin_virtual_keyboard = NULL;
     if (bus) {
@@ -11428,6 +11628,7 @@ static void facade_reconfigure(void *data) {
     if (server->form_factor) {
         form_factor_load_override(server->form_factor, saved_tablet_mode_override());
     }
+    touch_edges_reload(server);
     char input_method[PATH_MAX];
     configured_input_method(input_method, sizeof(input_method));
     if (strcmp(input_method, server->input_method_desktop) != 0) {
@@ -12248,6 +12449,7 @@ int main(int argc, char *argv[]) {
         reset_idle_lock(&server);
     }
     start_input_method(&server);
+    touch_edges_reload(&server);
     wlr_log(WLR_INFO, "Mytop compositor listening on %s", server.display_socket);
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
     if (server.x11_display) {
@@ -12462,6 +12664,8 @@ cleanup:
     if (server.focus_timer) {
         wl_event_source_remove(server.focus_timer);
     }
+    kwin_window_info_destroy(server.kwin_window_info);
+    server.kwin_window_info = NULL;
     window_rules_free(&server.window_rules);
     if (server.raise_timer) {
         wl_event_source_remove(server.raise_timer);
