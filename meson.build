@@ -308,7 +308,7 @@ executable(
    'kwin_input_devices.c',
    'screenshot_policy.c', 'kwin_screenshot.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c',
    'input_method_launch.c',
-   'input_method_v1.c', input_method_server_header, input_method_code,
+   'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
    'effects.c', 'effects_scene.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
@@ -585,6 +585,16 @@ input_method_launch_test = executable(
   include_directories: include_directories('.'),
 )
 test('input-method-launch', input_method_launch_test, timeout: 30)
+
+input_panel_test = executable(
+  'test-input-panel',
+  ['tests/test_input_panel.c', 'input_panel.c', input_method_server_header, input_method_client_header,
+   input_method_code],
+  dependencies: [wayland_server, wayland_client, wlroots],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-panel', input_panel_test, timeout: 30)
 
 if systemd.found()
   screensaver_host_test = executable(

@@ -112,6 +112,7 @@
 #include "input_transform.h"
 #include "input_method_launch.h"
 #include "input_method_v1.h"
+#include "input_panel.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
@@ -380,6 +381,12 @@ struct server {
     struct text_input *input_method_target;   // the text field the keyboard types into
     uint32_t input_method_serial;
     bool last_input_touch;                    // KWin's "non-mouse input": touch or pen came last
+    struct input_panel *input_panel;
+    struct wlr_scene_tree *input_panel_tree;  // top of the overlay layer, below switcher, prompts and lock
+    struct wlr_surface *input_panel_surface;
+    struct wlr_scene_tree *input_panel_node;
+    bool input_panel_wanted;                  // KWin's show rule said yes for the current text field
+    bool input_panel_forced;                  // forceActivate (the tray button) asked for it
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
@@ -683,6 +690,8 @@ static void apply_lid_policy(struct server *server);
 static void apply_auto_rotation(struct server *server);
 static void update_form_factor_inputs(struct server *server);
 static void start_input_method(struct server *server);
+static void update_input_panel(struct server *server);
+static bool input_panel_should_show(struct server *server);
 static bool input_method_exited(struct server *server, pid_t pid, bool crashed);
 static void nightlight_apply(struct server *server, bool force);
 static bool output_is_internal_panel(const struct wlr_output *handle);
@@ -5710,8 +5719,14 @@ static void sync_input_method(struct server *server) {
             if (input_method_v1_activate(server->input_method, input->current.content_type.hint,
                     input_method_v1_purpose(input->current.content_type.purpose), ++server->input_method_serial)) {
                 server->input_method_target = target;
+                server->input_panel_wanted = input_panel_should_show(server) || server->input_panel_forced;
             }
         }
+        if (!server->input_method_target) {
+            server->input_panel_wanted = false;
+            server->input_panel_forced = false;
+        }
+        update_input_panel(server);
     }
     if (server->input_method_target) {
         const struct wlr_text_input_v3 *input = server->input_method_target->input;
@@ -8000,7 +8015,8 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
         return false;
     }
     bool input_method_visible = false;
-    if (input_method_v1_filter_global(server->input_method, client, global, &input_method_visible)) {
+    if (input_method_v1_filter_global(server->input_method, client, global, &input_method_visible)
+            || input_panel_filter_global(server->input_panel, client, global, &input_method_visible)) {
         return input_method_visible;
     }
     bool plasma_shell_visible = false;
@@ -8751,6 +8767,105 @@ static void input_method_keysym(void *data, uint32_t serial, uint32_t time, uint
 static void input_method_context_closed(void *data) {
     struct server *server = data;
     server->input_method_target = NULL;
+    server->input_panel_wanted = false;
+    update_input_panel(server);
+}
+
+// KWin's rule (inputmethod.cpp shouldShowOnActive): kwinrc [Wayland]
+// VirtualKeyboardMode; by default the keyboard shows when the text field was
+// reached by touch or pen, never after keyboard or mouse input.
+static bool input_panel_should_show(struct server *server) {
+    char path[PATH_MAX], value[16];
+    int mode = INPUT_PANEL_SHOW_NON_MOUSE;
+    if (kconfig_config_path("kwinrc", path, sizeof(path))) {
+        if (kconfig_file_value(path, "Wayland", "VirtualKeyboardMode", value, sizeof(value))) {
+            mode = atoi(value);
+        } else if (kconfig_file_value(path, "Wayland", "VirtualKeyboardEnabled", value, sizeof(value))) {
+            mode = strcmp(value, "false") == 0 ? INPUT_PANEL_SHOW_NEVER : INPUT_PANEL_SHOW_NON_MOUSE;
+        }
+    }
+    switch (mode) {
+    case INPUT_PANEL_SHOW_NEVER: return false;
+    case INPUT_PANEL_SHOW_ANY: return true;
+    default: return server->last_input_touch;
+    }
+}
+
+// The keyboard window: shown while its text field is active and the show rule
+// said yes, never over the lock screen. Placed as KWin places it: its input
+// region centred along the bottom of the usable area of the output that holds
+// the focused window.
+static void update_input_panel(struct server *server) {
+    if (!server->input_panel_node) {
+        return;
+    }
+    struct wlr_surface *surface = server->input_panel_surface;
+    const bool visible = surface && surface->mapped
+        && input_panel_surface_mode(surface) != INPUT_PANEL_NONE
+        && server->input_method_target && server->input_panel_wanted
+        && !server->locked && !server->sleep_veil;
+    wlr_scene_node_set_enabled(&server->input_panel_node->node, visible);
+    if (!visible) {
+        return;
+    }
+    struct window *window = keyboard_focused_window(server);
+    struct output *output = window
+        ? window_output(server, window->tree->node.x, window->tree->node.y)
+        : nearest_output(server, server->cursor->x, server->cursor->y, false);
+    if (!output) {
+        return;
+    }
+    struct wlr_box full;
+    wlr_output_layout_get_box(server->layout, output->handle, &full);
+    struct wlr_box area = output->usable;
+    if (area.width <= 0 || area.height <= 0) {
+        area = full;
+    }
+    pixman_box32_t extents = *pixman_region32_extents(&surface->input_region);
+    if (extents.x2 <= extents.x1 || extents.y2 <= extents.y1) {
+        extents = (pixman_box32_t){0, 0, surface->current.width, surface->current.height};
+    }
+    const int width = extents.x2 - extents.x1, height = extents.y2 - extents.y1;
+    const int x = width < area.width ? area.x + (area.width - width) / 2 : full.x + (full.width - width) / 2;
+    const int y = area.y + area.height - height;
+    wlr_scene_node_set_position(&server->input_panel_node->node, x - extents.x1, y - extents.y1);
+}
+
+static void input_panel_mode_set(void *data, struct wlr_surface *surface, enum input_panel_mode mode) {
+    (void)mode;
+    struct server *server = data;
+    if (server->input_panel_surface != surface) {
+        if (server->input_panel_node) {
+            wlr_scene_node_destroy(&server->input_panel_node->node);
+        }
+        server->input_panel_surface = surface;
+        server->input_panel_node = wlr_scene_subsurface_tree_create(server->input_panel_tree, surface);
+        if (!server->input_panel_node) {
+            wlr_log(WLR_ERROR, "Could not show the on-screen keyboard");
+            server->input_panel_surface = NULL;
+            return;
+        }
+    }
+    update_input_panel(server);
+}
+
+static void input_panel_committed(void *data, struct wlr_surface *surface) {
+    struct server *server = data;
+    if (surface == server->input_panel_surface) {
+        update_input_panel(server);
+    }
+}
+
+static void input_panel_removed(void *data, struct wlr_surface *surface) {
+    struct server *server = data;
+    if (surface != server->input_panel_surface) {
+        return;
+    }
+    if (server->input_panel_node) {
+        wlr_scene_node_destroy(&server->input_panel_node->node);
+    }
+    server->input_panel_node = NULL;
+    server->input_panel_surface = NULL;
 }
 
 static bool install_screenshot_capture(struct server *server) {
@@ -10238,6 +10353,15 @@ int main(int argc, char *argv[]) {
         };
         // Optional, like the other KDE services: without it there is no on-screen keyboard.
         server.input_method = input_method_v1_create(server.display, &input_method_host);
+        const struct input_panel_host input_panel_host = {
+            .data = &server,
+            .authorized_client = input_method_authorized_client,
+            .mode_set = input_panel_mode_set,
+            .committed = input_panel_committed,
+            .removed = input_panel_removed,
+        };
+        server.input_panel_tree = wlr_scene_tree_create(server.layers[OVERLAY]);
+        server.input_panel = server.input_panel_tree ? input_panel_create(server.display, &input_panel_host) : NULL;
         const struct form_factor_host form_factor_host = {
             .data = &server,
             .authorized_client = private_shell_client,
@@ -10573,6 +10697,8 @@ cleanup:
     wl_display_destroy_clients(server.display);
     input_method_v1_destroy(server.input_method);
     server.input_method = NULL;
+    input_panel_destroy(server.input_panel);
+    server.input_panel = NULL;
     for (size_t i = 0; i < server.compartment_view_count; i++) {
         if (server.compartment_views[i].fd >= 0) close(server.compartment_views[i].fd);
     }
