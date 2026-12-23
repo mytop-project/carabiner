@@ -236,6 +236,12 @@ plasma_shell_header = custom_target(
   output: 'plasma-shell-server-protocol.h',
   command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
 )
+plasma_shell_client_header = custom_target(
+  'plasma-shell-client-header',
+  input: plasma_shell_xml,
+  output: 'plasma-shell-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
 plasma_shell_code = custom_target(
   'plasma-shell-code',
   input: plasma_shell_xml,
@@ -341,7 +347,7 @@ window_switcher_test = executable(
 test('window-switcher-model-and-rendering', window_switcher_test, timeout: 30)
 plasma_shell_test = executable(
   'test-plasma-shell',
-  ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_code],
+  ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_client_header, plasma_shell_code],
   dependencies: [wayland_server, wayland_client, wlroots],
   c_args: test_c_args,
   include_directories: include_directories('.'),
