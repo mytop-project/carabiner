@@ -15,6 +15,9 @@ finish() {
     echo "== processes and threads by name (top 15)"
     ps -L -u "$UID" -o comm= | sort | uniq -c | sort -rn | head -n 15
     echo "== user process limit: $(ulimit -u)"
+    echo "== parents of defunct processes"
+    ps -u "$UID" -o ppid=,stat= | awk '$2 ~ /^Z/ {print $1}' | sort | uniq -c | sort -rn | head -n 5 |
+        while read -r count parent; do printf '%s defunct under %s: %s\n' "$count" "$parent" "$(ps -o args= -p "$parent" | cut -c1-160)"; done
     for tool in diagnose power-check; do
         timeout 90 env -i "${nested[@]}" "/usr/share/mytop-session/mytop-lavender-$tool" > "$tool.txt" 2>&1
         row "$tool" info "exit $? (see $tool.txt)"
