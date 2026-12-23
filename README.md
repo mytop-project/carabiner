@@ -450,6 +450,30 @@ virtual-desktop interfaces, `showDesktop`, `Session`, `NightLight`. A program
 that skips a feature when the name is missing will now try it and fail instead.
 As with the shortcut service, the name is not claimed when it is already owned.
 
+Since tracker #1017 piece H the facade also has KWin's `/Effects`
+(`org.kde.kwin.Effects`, answered from the compositor's own effects),
+`/Compositor` (`org.kde.kwin.Compositing`: compositing is always on) and
+`/Session` (`org.kde.KWin.Session`: state and session names are kept; `quit`
+and `closeWaylandWindows` are refused for every caller on the bus).
+
+#### Screenshots for KDE tools (`org.kde.KWin.ScreenShot2`)
+
+Spectacle and other KDE tools take screenshots through
+`org.kde.KWin.ScreenShot2` (`/org/kde/KWin/ScreenShot2`, version 4): the
+workspace, one screen, the active screen, an area, the active window or a
+window by the id an earlier capture returned. The picture comes back as KWin's
+raw premultiplied ARGB32 through the caller's pipe. Only a program whose
+executable and folder belong to root, and that a root-owned desktop file in
+`/usr/share/applications` or `/usr/local/share/applications` lists with
+`X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2` (Spectacle's
+does), may call it, and never while the session is locked; everyone else gets
+`org.kde.KWin.ScreenShot2.Error.NoAuthorized`. The compositor never handles
+pixels: it plans the picture and runs `mytop-screenshot --raw` on a private
+connection that alone sees the capture protocols. A window is captured from a
+scene holding only that window, so nothing on top of it shows.
+`CaptureInteractive` answers `Cancelled` for now and `hide-caller-windows` is
+not honoured yet.
+
 ### Portal output capture prerequisite
 
 A session supervisor can pass an absolute `--portal-capture-launcher PATH`

@@ -34,6 +34,7 @@
 #endif
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/render/pixman.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
@@ -83,6 +84,9 @@
 #include "battery_guard.h"
 #include "plasma_shell.h"
 #include "activation_feedback.h"
+#include "launch_feedback.h"
+#include "session_management.h"
+#include "session_restore.h"
 #include "launch_session.h"
 
 #ifndef LAUNCH_ICON_HELPER
@@ -97,6 +101,10 @@
 #include "input_config.h"
 #include "kwin_facade.h"
 #include "kwin_input_devices.h"
+#include "kwin_compositor_dbus.h"
+#include "kwin_effects_dbus.h"
+#include "kwin_screenshot.h"
+#include "kwin_session_dbus.h"
 #include "screensaver_host.h"
 #include "lock_logind.h"
 #include "auto_rotate.h"
@@ -301,6 +309,7 @@ struct server {
     struct global_shortcuts *global_shortcuts;
     struct plasma_shell *plasma_shell;
     struct activation_feedback *activation_feedback;
+    struct session_management *session_management;  // session restore (tracker #1017, K22)
     struct launch_session *launch;
     struct kglobalaccel_host *kglobalaccel;
     // What the person has allowed programs to do over the bus (see caller_rules.h); lives as long as the session.
@@ -315,6 +324,11 @@ struct server {
     char caller_rules_path[4096]; // where "Allow always" answers are kept between sessions; empty when unknown
     struct kwin_facade *kwin_facade;
     struct kwin_input_devices *input_devices;
+    // KWin's /Effects, /Compositor and /Session objects and its screenshot service (tracker #1017, piece H).
+    struct kwin_effects_dbus *kwin_effects;
+    struct kwin_compositor_dbus *kwin_compositor;
+    struct kwin_session_dbus *kwin_session;
+    struct kwin_screenshot *kwin_screenshot;
     struct screensaver_host *screensaver;
     struct lock_logind *lock_logind;
     bool screensaver_inhibited;
@@ -4534,6 +4548,142 @@ static bool window_animation_exempt(struct window *window) {
         && plasma_shell_applet_position(window->server->plasma_shell, window->surface, &x, &y));
 }
 
+// Session restore (tracker #1017, K22): what KWin's XdgToplevelWindow keeps of a window and puts back.
+// The layout hash says whether the displays are the ones the place was taken on.
+static uint32_t session_layout_now(struct server *server) {
+    struct session_output outputs[16];
+    size_t count = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (count == sizeof(outputs) / sizeof(*outputs) || !wlr_output_layout_get(server->layout, output->handle)) {
+            continue;
+        }
+        struct wlr_box bounds;
+        wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+        outputs[count++] = (struct session_output){
+            .name = output->handle->name,
+            .x = bounds.x,
+            .y = bounds.y,
+            .width = bounds.width,
+            .height = bounds.height,
+            .scale_milli = (int)(output->handle->scale * 1000.0f + 0.5f),
+        };
+    }
+    return session_layout_hash(outputs, count);
+}
+
+static bool capture_session_state(struct window *window, struct session_window_state *state) {
+    *state = (struct session_window_state){0};
+    // The floating box, also while maximized, fullscreen or tiled: `restored` holds it then.
+    const bool floating = !window->maximized && !window->fullscreen && !window->tile_mode;
+    const struct wlr_box box = floating ? window_layout_box(window) : window->restored;
+    state->has_box = box.width > 0 && box.height > 0;
+    if (state->has_box) {
+        state->x = box.x;
+        state->y = box.y;
+        state->width = box.width;
+        state->height = box.height;
+    }
+    state->layout = session_layout_now(window->server);
+    state->maximized = window->maximized;
+    state->fullscreen = window->fullscreen;
+    state->minimized = window->minimized;
+    state->workspace = window->workspace;
+    return true;
+}
+
+static struct output *restored_output(struct server *server, const struct session_window_state *state) {
+    if (state->has_box && state->layout == session_layout_now(server)) {
+        struct output *output = usable_window_output(server,
+            state->x + state->width / 2.0, state->y + state->height / 2.0);
+        if (output) return output;
+    }
+    return usable_window_output(server, server->cursor->x, server->cursor->y);
+}
+
+// Before the first configure: the stored size, or maximize/fullscreen on the display it was on.
+// The app's own maximize or fullscreen request wins over the stored state (KWin does the same).
+static void configure_restored_toplevel(struct window *window, const struct session_window_state *state) {
+    struct wlr_xdg_toplevel *toplevel = window->handle;
+    if (toplevel->requested.fullscreen || toplevel->requested.maximized || toplevel->parent) return;
+    struct output *output = restored_output(window->server, state);
+    if (state->fullscreen && output) {
+        struct wlr_box area;
+        wlr_output_layout_get_box(window->server->layout, output->handle, &area);
+        wlr_xdg_toplevel_set_fullscreen(toplevel, true);
+        wlr_xdg_toplevel_set_size(toplevel, area.width, area.height);
+    } else if (state->maximized && output) {
+        wlr_xdg_toplevel_set_maximized(toplevel, true);
+        wlr_xdg_toplevel_set_size(toplevel, output->usable.width, output->usable.height);
+    } else if (state->has_box) {
+        wlr_xdg_toplevel_set_size(toplevel, state->width, state->height);
+    }
+}
+
+// After map: the place (only on the same displays, and only if some of it is on one), the workspace and
+// minimized. KWin applies these in XdgToplevelWindow::initialize().
+static void apply_restored_place(struct window *window, const struct session_window_state *state) {
+    struct server *server = window->server;
+    if (state->has_box && state->layout == session_layout_now(server)) {
+        const struct wlr_box saved = {.x = state->x, .y = state->y, .width = state->width, .height = state->height};
+        bool on_a_display = false;
+        struct output *output;
+        wl_list_for_each(output, &server->outputs, link) {
+            on_a_display = on_a_display || box_output_overlap(saved, output) > 0;
+        }
+        if (on_a_display) {
+            if (window->maximized || window->fullscreen) {
+                window->restored = saved;  // where it goes back to when it stops being maximized
+            } else {
+                position_window(window, state->x, state->y);
+            }
+        }
+    }
+    if (state->minimized && !server->locked) minimize_window(window);
+    if (state->workspace < WORKSPACE_COUNT && state->workspace != window->workspace) {
+        const bool focused = keyboard_focused_window(server) == window;
+        window->workspace = state->workspace;
+        wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
+        if (focused) {
+            set_window_activated(window, false);
+            wlr_seat_keyboard_end_grab(server->seat);
+            restore_focus(server);
+        }
+        update_window_suspension(window);
+        sync_taskbar_window(window);
+    }
+}
+
+static void session_owner(void *data, struct wl_client *client, char *out, size_t size) {
+    const struct server *server = data;
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
+        if (client && server->compartment_views[i].client == client) {
+            snprintf(out, size, "compartment:%s", server->compartment_views[i].id);
+            return;
+        }
+    }
+    snprintf(out, size, "host");
+}
+
+static void *session_toplevel(void *data, struct wl_resource *resource) {
+    (void)data;
+    return wlr_xdg_toplevel_from_resource(resource);
+}
+
+static bool session_committed(void *data, void *toplevel) {
+    (void)data;
+    return ((struct wlr_xdg_toplevel *)toplevel)->base->initialized;
+}
+
+static bool session_capture(void *data, void *toplevel, struct session_window_state *state) {
+    struct server *server = data;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->handle == toplevel) return capture_session_state(window, state);
+    }
+    return false;
+}
+
 static void map_window(struct window *window, struct window *parent_window,
         bool initially_maximized, bool initially_fullscreen) {
     struct wlr_box box;
@@ -4631,8 +4781,16 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
     struct wlr_xdg_toplevel *parent = window->handle->parent;
     struct wlr_scene_tree *parent_contents = parent ? parent->base->data : NULL;
     const struct focus_target *target = parent_contents ? parent_contents->node.parent->node.data : NULL;
-    map_window(window, target ? target->window : NULL,
-        window->handle->requested.maximized, window->handle->requested.fullscreen);
+    bool maximized = window->handle->requested.maximized, fullscreen = window->handle->requested.fullscreen;
+    struct session_window_state restored;
+    const bool restoring = session_management_take_restored(window->server->session_management,
+        window->handle, &restored);
+    if (restoring && !maximized && !fullscreen) {
+        maximized = restored.maximized;
+        fullscreen = restored.fullscreen;
+    }
+    map_window(window, target ? target->window : NULL, maximized, fullscreen);
+    if (restoring) apply_restored_place(window, &restored);
     place_shell_applet_popup(window);
     struct compartment_view *view = window->compartment_view;
     if (view && view->startup_timer) {
@@ -4694,7 +4852,11 @@ static void window_commit(struct wl_listener *listener, void *data) {
         wlr_xdg_toplevel_set_wm_capabilities(window->handle,
             WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
                 | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE);
+        struct session_window_state restored;
+        const bool restoring = session_management_initial_commit(window->server->session_management,
+            window->handle, &restored);
         configure_unmapped_toplevel(window);
+        if (restoring) configure_restored_toplevel(window, &restored);
     }
     if (window->resize_anchor_edges && window->surface->mapped) {
         const struct wlr_box anchor = window->resize_anchor;
@@ -7883,6 +8045,10 @@ static bool compartment_view_global(const struct wl_global *global) {
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
+    bool screenshot_visible = false;
+    if (kwin_screenshot_filter_global(server->kwin_screenshot, client, global, &screenshot_visible)) {
+        return screenshot_visible;
+    }
     for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
         if (client == server->compartment_views[i].client) {
             return compartment_view_global(global);
@@ -8778,6 +8944,43 @@ static bool no_clients_left(struct server *server) {
     return connected_clients(server) == 0;
 }
 
+// Logout, before windows are asked to close: every window's place into the store, and the apps to start
+// again at the next login into KDE's plasmasessionrestorestaterc (what plasma-fallback-session-save does
+// at a KDE logout). KDE's own plasma-fallback-session-restore reads it at login. Shell, panel and
+// compartment windows are left out of the app list.
+static void save_session_for_logout(struct server *server) {
+    const size_t count = (size_t)wl_list_length(&server->mapped_windows);
+    char (*ids)[256] = calloc(count + 1, sizeof(*ids));
+    const char **list = calloc(count + 1, sizeof(*list));
+    size_t used = 0;
+    const char *data_home = getenv("XDG_DATA_HOME");
+    const char *data_dirs = getenv("XDG_DATA_DIRS");
+    struct window *window;
+    wl_list_for_each_reverse(window, &server->mapped_windows, mapped_link) {
+        struct session_window_state state;
+        if (window->handle && capture_session_state(window, &state)) {
+            session_management_record(server->session_management, window->handle, &state);
+        }
+        if (!ids || !list || used >= count || window->compartment_view || !window->ops->get_identity) continue;
+        struct wl_client *client = window->surface && window->surface->resource
+            ? wl_resource_get_client(window->surface->resource) : NULL;
+        if (client && client == server->panel_client) continue;
+        const char *app_id = window->ops->get_identity(window).app_id;
+        struct launch_app app;
+        if (!app_id || !launch_feedback_find_app(app_id, data_home, data_dirs, &app)) continue;
+        const int length = snprintf(ids[used], sizeof(*ids), "%s.desktop", app_id);
+        if (length <= 0 || (size_t)length >= sizeof(*ids)) continue;
+        list[used] = ids[used];
+        used++;
+    }
+    if (ids && list && !session_save_app_list(list, used)) {
+        wlr_log(WLR_ERROR, "Could not save the list of apps to start at the next login");
+    }
+    session_management_flush(server->session_management);
+    free(list);
+    free(ids);
+}
+
 static void close_clients_before_exit(struct server *server) {
     const int window_ms = integer_setting("MYTOP_SESSION_CLOSE_TIMEOUT_MS", 5000, 0, 30000);
     const int client_ms = integer_setting("MYTOP_SESSION_TERM_TIMEOUT_MS", 3000, 0, 30000);
@@ -9302,9 +9505,132 @@ static enum kglobalaccel_access accel_access(void *data, const struct caller_ide
 }
 
 // The KWin input device objects (kwin_input_devices.h) live on the facade's bus.
+static const char *renderer_name(struct wlr_renderer *renderer) {
+    // Carabiner renders with GLES2 or, without a GPU, pixman; a Vulkan renderer would also be reported as "gles".
+    if (renderer && wlr_renderer_is_pixman(renderer)) return "pixman";
+    return "gles2";
+}
+
 static void facade_bus_attached(void *data, void *bus) {
     struct server *server = data;
     kwin_input_devices_attach_bus(server->input_devices, bus);
+    // Piece H's objects live exactly as long as the facade's bus.
+    kwin_effects_dbus_destroy(server->kwin_effects);
+    kwin_compositor_dbus_destroy(server->kwin_compositor);
+    kwin_session_dbus_destroy(server->kwin_session);
+    server->kwin_effects = NULL;
+    server->kwin_compositor = NULL;
+    server->kwin_session = NULL;
+    if (bus) {
+        server->kwin_effects = kwin_effects_dbus_create(bus);
+        server->kwin_compositor = kwin_compositor_dbus_create(bus, renderer_name(server->renderer));
+        server->kwin_session = kwin_session_dbus_create(bus);
+    }
+}
+
+// org.kde.kwin.Effects answers from piece F's effects (effects.h, effects_scene.h).
+static size_t effects_provider_list(void *data, const char **names, size_t max) {
+    (void)data;
+    return effects_list(names, max);
+}
+
+static bool effects_provider_is_loaded(void *data, const char *name) {
+    const struct server *server = data;
+    enum effect_id id;
+    return server->effects && effects_id_from_name(name, &id) && effects_scene_is_loaded(server->effects, id);
+}
+
+static bool effects_provider_load(void *data, const char *name) {
+    struct server *server = data;
+    enum effect_id id;
+    if (!server->effects || !effects_id_from_name(name, &id)) return false;
+    effects_scene_set_loaded(server->effects, id, true);
+    kwin_effects_dbus_changed();
+    return effects_scene_is_loaded(server->effects, id);
+}
+
+static void effects_provider_unload(void *data, const char *name) {
+    struct server *server = data;
+    enum effect_id id;
+    if (!server->effects || !effects_id_from_name(name, &id)) return;
+    effects_scene_set_loaded(server->effects, id, false);
+    kwin_effects_dbus_changed();
+}
+
+static void effects_provider_reconfigure(void *data, const char *name) {
+    (void)name;
+    struct server *server = data;
+    // KWin re-reads one effect's settings; Lavender's effects read theirs together.
+    if (server->effects) effects_scene_reload(server->effects);
+}
+
+// ScreenShot2's view of the desktop.
+static bool screenshot_locked(void *data) {
+    const struct server *server = data;
+    return server->locked;
+}
+
+static size_t screenshot_screens(void *data, struct shot_screen *out, size_t max) {
+    struct server *server = data;
+    size_t count = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (count == max) break;
+        if (!output->handle->enabled) continue;
+        struct wlr_box box;
+        wlr_output_layout_get_box(server->layout, output->handle, &box);
+        if (wlr_box_empty(&box)) continue;
+        out[count++] = (struct shot_screen){
+            .name = output->handle->name,
+            .box = {box.x, box.y, box.width, box.height},
+            .scale = output->handle->scale,
+        };
+    }
+    return count;
+}
+
+static const char *screenshot_active_screen(void *data) {
+    return facade_active_output_name(data);
+}
+
+static bool screenshot_fill_window(struct server *server, struct window *window, struct kwin_screenshot_window *out) {
+    if (!window || !window->surface || !window->surface->mapped || window->minimized || !window_visible(window)) {
+        return false;
+    }
+    const struct window_identity identity = window->ops->get_identity(window);
+    const struct wlr_box box = window_layout_box(window);
+    double scale = 1.0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        struct wlr_box output_box, overlap;
+        if (!output->handle->enabled) continue;
+        wlr_output_layout_get_box(server->layout, output->handle, &output_box);
+        if (wlr_box_intersection(&overlap, &box, &output_box) && output->handle->scale > scale) {
+            scale = output->handle->scale;
+        }
+    }
+    *out = (struct kwin_screenshot_window){
+        .surface = window->surface,
+        .xdg = window->handle ? window->handle->base : NULL,
+        .title = identity.title,
+        .app_id = identity.app_id,
+        .scale = scale,
+    };
+    return true;
+}
+
+static bool screenshot_active_window(void *data, struct kwin_screenshot_window *out) {
+    struct server *server = data;
+    return screenshot_fill_window(server, keyboard_focused_window(server), out);
+}
+
+static bool screenshot_window_for_surface(void *data, struct wlr_surface *surface, struct kwin_screenshot_window *out) {
+    struct server *server = data;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->surface == surface) return screenshot_fill_window(server, window, out);
+    }
+    return false;
 }
 
 // org.mytop.Carabiner.Displays: only the settings program this compositor started may change displays.
@@ -9928,6 +10254,16 @@ int main(int argc, char *argv[]) {
         };
         server.activation_feedback = activation_feedback_create(server.display, &feedback_host);
         if (!server.activation_feedback) goto cleanup;
+        const struct session_management_host session_host = {
+            .data = &server,
+            .owner = session_owner,
+            .toplevel = session_toplevel,
+            .committed = session_committed,
+            .capture = session_capture,
+        };
+        // Optional: without it apps start where the compositor places new windows.
+        server.session_management = session_management_create(server.display, &session_host, NULL);
+        if (!server.session_management) wlr_log(WLR_ERROR, "Session restore is unavailable");
         server.global_shortcuts = global_shortcuts_create(server.display, &shortcuts_host);
         if (!server.global_shortcuts) {
             goto cleanup;
@@ -10023,6 +10359,32 @@ int main(int argc, char *argv[]) {
             .bus_attached = facade_bus_attached,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
+        if (server.kwin_facade) {
+            const struct kwin_effects_provider effects_provider = {
+                .data = &server,
+                .list = effects_provider_list,
+                .is_loaded = effects_provider_is_loaded,
+                .load = effects_provider_load,
+                .unload = effects_provider_unload,
+                .reconfigure = effects_provider_reconfigure,
+            };
+            kwin_effects_dbus_set_provider(&effects_provider);
+            const char *screenshot_helper = access("/usr/libexec/mytop-screenshot", X_OK) == 0
+                ? "/usr/libexec/mytop-screenshot" : server.screenshot_tool;
+            const struct kwin_screenshot_host screenshot_host = {
+                .data = &server,
+                .display = server.display,
+                .renderer = server.renderer,
+                .allocator = server.allocator,
+                .helper = screenshot_helper,
+                .locked = screenshot_locked,
+                .screens = screenshot_screens,
+                .active_screen = screenshot_active_screen,
+                .active_window = screenshot_active_window,
+                .window_for_surface = screenshot_window_for_surface,
+            };
+            server.kwin_screenshot = kwin_screenshot_create(&screenshot_host);
+        }
         nightlight_reload(&server);
         window_policy_reload(&server);
         server.nightlight_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.display), nightlight_tick, &server);
@@ -10240,6 +10602,7 @@ cleanup:
     if (status != EXIT_SUCCESS && server.desktop_session_status == 0) {
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
+    if (listening && status == EXIT_SUCCESS) save_session_for_logout(&server);
     if (listening) close_clients_before_exit(&server);
     struct session_exit_child retiring[MAX_WINDOW_SHARES + MAX_COMPARTMENT_VIEWS + 9] = {
         { server.desktop_session_pid, "Desktop shell" },
@@ -10370,6 +10733,9 @@ cleanup:
     if (server.battery_timer) {
         wl_event_source_remove(server.battery_timer);
     }
+    kwin_screenshot_destroy(server.kwin_screenshot);
+    server.kwin_screenshot = NULL;
+    kwin_effects_dbus_set_provider(NULL);
     kwin_facade_destroy(server.kwin_facade);
     server.kwin_facade = NULL;
     screensaver_host_destroy(server.screensaver);
@@ -10391,6 +10757,7 @@ cleanup:
     launch_session_destroy(server.launch);
     server.launch = NULL;
     activation_feedback_destroy(server.activation_feedback);
+    session_management_destroy(server.session_management);
     server.activation_feedback = NULL;
     plasma_shell_destroy(server.plasma_shell);
     server.plasma_shell = NULL;
