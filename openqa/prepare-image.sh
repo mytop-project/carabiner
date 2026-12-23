@@ -65,6 +65,10 @@ $( [ -n "$test_repo" ] && printf '  - path: /etc/yum.repos.d/onii-rainbow-test.r
     permissions: '0755'
     encoding: b64
     content: $(b64 "$here/guest/oqa-inventory")
+  - path: /usr/local/bin/oqa-session-logs
+    permissions: '0755'
+    encoding: b64
+    content: $(b64 "$here/guest/oqa-session-logs")
   - path: /usr/local/sbin/oqa-prep
     permissions: '0755'
     encoding: b64

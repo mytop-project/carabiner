@@ -10,6 +10,13 @@ sub run ($self) {
     my $session = desktop() eq 'kde' ? 'plasma' : 'mytop-native-lavender';
     assert_script_run 'ls /usr/share/wayland-sessions/';
     assert_script_run "test -f /usr/share/wayland-sessions/$session.desktop";
+    if (get_var('WAYLAND_DEBUG')) {
+        # Same session with the compositor logging every Wayland message (WAYLAND_DEBUG=server), so a
+        # client disconnected for a protocol error can be traced to the object it used.
+        assert_script_run "sed -e 's/^Exec=/Exec=env WAYLAND_DEBUG=server /' -e 's/^Name=.*/Name=openQA protocol trace/' /usr/share/wayland-sessions/$session.desktop > /usr/share/wayland-sessions/oqa-trace.desktop";
+        script_run 'grep ^Exec= /usr/share/wayland-sessions/oqa-trace.desktop';
+        $session = 'oqa-trace';
+    }
     assert_script_run "mkdir -p /etc/plasmalogin.conf.d && printf '[Autologin]\\nUser=tester\\nSession=$session.desktop\\n' > /etc/plasmalogin.conf.d/zz-openqa-autologin.conf";
     assert_script_run 'systemctl restart display-manager.service', timeout => 120;
     my $comp = compositor_name();

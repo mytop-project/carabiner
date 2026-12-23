@@ -1,0 +1,32 @@
+#!/bin/bash
+# oqa-session-logs OUT_DIR: copy the desktop session's logs into OUT_DIR, readable in the job log.
+#   session-logs.txt         the last 150 lines of each log, without WAYLAND_DEBUG protocol lines
+#   wayland-protocol-error.txt  when a client was disconnected for a protocol error ("invalid object N",
+#                            "invalid arguments", ...): the protocol lines that named the object, and the
+#                            protocol lines just before the disconnect. Only filled when the session ran
+#                            with WAYLAND_DEBUG=server (openQA's WAYLAND_DEBUG variable).
+set -uo pipefail
+out=$1
+mkdir -p "$out"
+debug='^\[ *[0-9]+\.[0-9]+\] '
+: > "$out/session-logs.txt"
+: > "$out/wayland-protocol-error.txt"
+find /home/tester \( -name 'lavender-session.log*' -o -name 'wayland-session.log' \) -type f 2>/dev/null | sort |
+while read -r f; do
+  printf '== %s (%s lines)\n' "$f" "$(wc -l < "$f")" >> "$out/session-logs.txt"
+  grep -avE "$debug" "$f" | tail -n 150 >> "$out/session-logs.txt"
+  line=$(grep -anE 'error [0-9]+: |error in client communication' "$f" | head -1 | cut -d: -f1)
+  [ -n "$line" ] || continue
+  {
+    printf '== %s: first protocol error at line %s\n' "$f" "$line"
+    sed -n "${line}p" "$f"
+    obj=$(sed -n "$((line > 5 ? line - 5 : 1)),$((line + 5))p" "$f" | sed -n 's/.*invalid object \([0-9]*\).*/\1/p' | head -1)
+    if [ -n "$obj" ]; then
+      printf -- '-- protocol lines naming object %s before the error (last 60)\n' "$obj"
+      head -n "$line" "$f" | grep -anE "$debug" | grep -aE "@$obj[.(]|@$obj\$|delete_id\($obj\)|new id [a-z_0-9]+@$obj[,)]" | tail -n 60
+    fi
+    printf -- '-- the 150 protocol lines before the error\n'
+    head -n "$line" "$f" | grep -aE "$debug" | tail -n 150
+  } >> "$out/wayland-protocol-error.txt"
+done
+exit 0

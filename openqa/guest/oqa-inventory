@@ -26,7 +26,14 @@ done | sort -u > "$out/kwin-members.txt"
 systemctl --user -M "$user@" list-units --no-legend --plain --state=active 2>/dev/null | awk '{print $1}' | sort -u > "$out/user-units.txt"
 ps -u "$user" -o comm= | sort -u > "$out/processes.txt"
 as_user kcmshell6 --list 2>/dev/null | awk '/ - /{print $1}' | sort -u > "$out/settings-modules.txt"
-as_user kpackagetool6 --type Plasma/Applet --list 2>/dev/null | grep -v '^Listing' | sed 's/^ *//' | sort -u > "$out/applets.txt"
+# Plasma 6 builds most applets in as plugins, which kpackagetool6 does not list: read the install.
+{ for d in /usr/lib64/qt6/plugins/plasma/applets /usr/lib/qt6/plugins/plasma/applets; do
+    [ -d "$d" ] && ls -1 "$d" | sed -n 's/\.so$//p'; done
+  for d in /usr/share/plasma/plasmoids /home/$user/.local/share/plasma/plasmoids; do
+    [ -d "$d" ] && ls -1 "$d"; done; } 2>/dev/null | sort -u > "$out/applets.txt"
+# Applets the shell actually placed on the desktop and panels (shell config files of either desktop).
+for f in /home/$user/.config/*appletsrc /home/$user/.config/lavender/*appletsrc; do
+  [ -f "$f" ] && sed -n 's/^plugin=//p' "$f"; done 2>/dev/null | sort -u > "$out/placed-applets.txt"
 ls /etc/xdg/autostart /usr/lib/lavender/etc/xdg/autostart 2>/dev/null | grep '\.desktop$' | sort -u > "$out/autostart.txt"
 busctl --user -M "$user@" call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel allComponents 2>/dev/null | tr ' ' '\n' | sed -n 's/^"\(\/component\/.*\)"$/\1/p' | sort -u > "$out/shortcut-components.txt"
 journalctl -b --no-pager -o cat _UID="$uid" 2>/dev/null | grep -iE 'not supported|unsupported|not available|failed to bind|no such interface|missing' | sed 's/[0-9]\{2,\}/N/g' | sort | uniq -c | sort -rn | head -200 > "$out/session-warnings.txt"

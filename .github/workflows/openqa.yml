@@ -22,6 +22,11 @@ on:
         description: "Open only this many Settings modules (0: all)"
         required: false
         default: "0"
+      wayland_debug:
+        description: "Log every Wayland message in the Lavender session (to trace a client disconnected for a protocol error)"
+        type: boolean
+        required: false
+        default: true
   workflow_run:
     workflows: ["Fedora Unstable packages"]
     types: [completed]
@@ -114,7 +119,7 @@ jobs:
       - name: openQA on Lavender
         id: lavender
         continue-on-error: true
-        run: openqa/run-desktop.sh lavender "$RUNNER_TEMP/image" "$RUNNER_TEMP/results/lavender" SETTINGS_LIMIT="${{ inputs.settings_limit || (startsWith(github.ref, 'refs/heads/codetest-') && '6' || '0') }}"
+        run: openqa/run-desktop.sh lavender "$RUNNER_TEMP/image" "$RUNNER_TEMP/results/lavender" SETTINGS_LIMIT="${{ inputs.settings_limit || (startsWith(github.ref, 'refs/heads/codetest-') && '6' || '0') }}" WAYLAND_DEBUG="${{ inputs.wayland_debug == false && '0' || '1' }}"
       - name: Report
         if: always()
         run: |
@@ -132,7 +137,7 @@ jobs:
           cat "$RUNNER_TEMP/report/report.md" 2>/dev/null | head -n 400 || true
           for d in kde lavender; do
             g="$RUNNER_TEMP/results/$d/guest/oqa"
-            for f in results.tsv coredumps.txt coredump-info.txt session-errors.txt session-journal-tail.txt session-logs.txt; do
+            for f in results.tsv coredumps.txt coredump-info.txt session-errors.txt session-journal-tail.txt session-logs.txt wayland-protocol-error.txt; do
               [ -s "$g/$f" ] || continue
               echo "::group::$d $f"
               head -n 200 "$g/$f"
