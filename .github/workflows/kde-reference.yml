@@ -1,0 +1,60 @@
+name: KDE reference sources
+# Collects the KDE source files that Lavender's tablet mode follows (tracker #1018) from Fedora 45's own
+# source packages, so the design's KDE defaults are checked against the shipped KDE, not from memory.
+# Read-only: it builds nothing and publishes nothing but a workflow artifact.
+on:
+  push:
+    branches: [develop]
+    paths: ['.github/workflows/kde-reference.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 30
+    steps:
+      - name: Download source packages
+        run: |
+          dnf -y install dnf-plugins-core rpm-build cpio xz tar findutils
+          mkdir -p /srpm /src /out
+          cd /srpm
+          for pkg in kwin plasma-desktop plasma-keyboard plasma-workspace kscreen; do
+            dnf -y --enablerepo='*-source' download --source "$pkg" || echo "no source package for $pkg"
+          done
+          ls -la
+      - name: Unpack
+        run: |
+          cd /src
+          for srpm in /srpm/*.src.rpm; do
+            rpm2cpio "$srpm" | cpio -idm --quiet
+          done
+          for tarball in *.tar.*; do tar -xf "$tarball"; done
+          ls
+      - name: Collect the files the design reads
+        run: |
+          cd /src
+          names='tabletmodemanager.* inputmethod.cpp inputmethod.h virtualkeyboard_dbus.* *VirtualKeyboard*.xml
+            screenedge.cpp screenedge.h kwin.kcfg tabbox.cpp tabboxconfig.* virtualdesktops.cpp overvieweffect.cpp
+            overvieweffect.h windowvieweffect.cpp inputpanelv1window.cpp inputpanelv1integration.cpp
+            outputconfigurationstore.cpp connection.cpp device.cpp touch_input.cpp gestures.cpp globalshortcuts.cpp
+            *screenedges*.kcfg *virtualkeyboard*.cpp *workspaceoptions*.kcfg *.desktop.in org.kde.plasma.keyboard.desktop*
+            textinputv3.cpp inputmethod_v1.cpp kwinscreenedgesettings.kcfg kwintouchscreenedgeeffectsettings.kcfg
+            kwintouchscreensettings.kcfg placement.cpp'
+          for name in $names; do
+            find . -path ./out -prune -o -type f -name "$name" -print
+          done | sort -u | grep -v '/po/' > /out/files.txt
+          wc -l /out/files.txt
+          tar -cf /out/kde-reference.tar -T /out/files.txt
+          ls /src > /out/versions.txt
+          grep -rn "TouchBorderActivate\|TouchEdges\|registerTouchscreenSwipeShortcut\|X-KDE-Wayland-VirtualKeyboard\|TabletMode\b" \
+            $(cat /out/files.txt) > /out/grep.txt || true
+          head -c 60000 /out/grep.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kde-reference
+          path: /out/
+          retention-days: 30
