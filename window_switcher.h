@@ -8,6 +8,8 @@
 
 #define SWITCHER_MAX_WINDOWS 128
 #define SWITCHER_MAX_ROWS 7
+/* Windows Highlight Windows may hide at once. */
+#define SWITCHER_MAX_HIDDEN 256
 
 struct wlr_buffer;
 struct wlr_scene_tree;
@@ -77,6 +79,11 @@ bool switcher_grid_layout(size_t count, size_t selected, int screen_width, int s
     struct switcher_grid *grid);
 /* The thumbnail area of item `index`, relative to the popup's top left; false when scrolled out of view. */
 bool switcher_grid_thumb(const struct switcher_grid *grid, size_t index, int *x, int *y);
+
+/* One line of client-controlled text (a caption), sanitised and ellipsised, white on transparent; `field` draws
+ * it in a rounded text field instead (the overview's search field). Logical size, rendered at `scale`. */
+struct wlr_buffer *switcher_text_buffer(const char *text, int width, int height, double scale, bool centered,
+    bool field, bool dim);
 
 /* The grid popup in the scene: chrome drawn with cairo, live thumbnails in the cells. */
 struct switcher_view_window {

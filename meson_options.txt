@@ -9,3 +9,9 @@ option(
   value: 'auto',
   description: 'Build rainbow-launch-icon (needs Qt 6 Gui), which draws the launch feedback icon',
 )
+option(
+  'decoration_helper',
+  type: 'feature',
+  value: 'auto',
+  description: 'Build rainbow-decoration (needs KDecoration 3 and KF6 CoreAddons, Config, ColorScheme), which draws server-side window decorations with KDE\'s plug-ins',
+)

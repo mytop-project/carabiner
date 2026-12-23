@@ -345,7 +345,10 @@ Meta+right drag resizes it (kwinrc `[MouseBindings]`), and the focus policy,
 click raise and auto raise follow kwinrc `[Windows]`, as KDE's Window Behavior
 page writes them. Screen edges and hot corners follow kwinrc `[ElectricBorders]`
 (Show Desktop, Lock Screen, KRunner, Application Launcher), with KWin's delay,
-one-pixel resistance and cooldown. Night Light follows the `[NightColor]` group of `~/.config/kwinrc`
+one-pixel resistance and cooldown. Window rules from `~/.config/kwinrulesrc`, as
+KDE's Window Rules page writes them, are applied when a window opens and again on
+reconfigure: position, size, screen, maximize, fullscreen, minimize, keep
+above/below, skip taskbar and closeable (regular expressions are POSIX extended). Night Light follows the `[NightColor]` group of `~/.config/kwinrc`
 (`Active`, `Mode` 0 constant or 1 day and night, `DayTemperature`,
 `NightTemperature`) and is applied as a gamma ramp on every output that has
 one. Carabiner serves `org.kde.KWin.NightLight` (`inhibit`, `uninhibit`,
@@ -474,8 +477,8 @@ executable and folder belong to root, and that a root-owned desktop file in
 does), may call it, and never while the session is locked; everyone else gets
 `org.kde.KWin.ScreenShot2.Error.NoAuthorized`. The compositor never handles
 pixels: it plans the picture and runs `mytop-screenshot --raw` on a private
-connection that alone sees the capture protocols. A window is captured from a
-scene holding only that window, so nothing on top of it shows.
+connection that alone sees the capture protocols. A window is drawn alone from
+its own surfaces, so nothing on top of it shows.
 `CaptureInteractive` answers `Cancelled` for now and `hide-caller-windows` is
 not honoured yet.
 

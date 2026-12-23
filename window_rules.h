@@ -1,0 +1,123 @@
+// Window rules as KWin keeps them in kwinrulesrc (tracker #1017, piece E, item K10).
+//
+// Pure parsing, matching and evaluation; main.c applies the result to its windows. Follows KWin v6.8.4:
+// rulesettings.kcfg (keys and defaults), rulebooksettings.cpp ([General] rules=), rules.h (rule and match
+// kinds), rules.cpp (Rules::match, matchType, matchWMClass, matchTitle, checkSetRule, checkForceRule, and the
+// first-matching-rule-decides order of WindowRules).
+//
+// Differences from KWin, kept on purpose: regular expressions are POSIX extended (regex.h), not PCRE; a
+// Wayland window's class and name are both its app id.
+#ifndef MYTOP_WINDOW_RULES_H
+#define MYTOP_WINDOW_RULES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// Rules::Unused .. ForceTemporarily, as stored in the file.
+enum window_rule_policy {
+    WINDOW_RULE_UNUSED = 0,
+    WINDOW_RULE_DONT_AFFECT = 1,
+    WINDOW_RULE_FORCE = 2,
+    WINDOW_RULE_APPLY = 3,
+    WINDOW_RULE_REMEMBER = 4,
+    WINDOW_RULE_APPLY_NOW = 5,
+    WINDOW_RULE_FORCE_TEMPORARILY = 6,
+};
+
+// Rules::StringMatch.
+enum window_rule_match {
+    WINDOW_MATCH_UNIMPORTANT = 0,
+    WINDOW_MATCH_EXACT = 1,
+    WINDOW_MATCH_SUBSTRING = 2,
+    WINDOW_MATCH_REGEX = 3,
+};
+
+// KWin's WindowTypeMask bits used here (effect/globals.h).
+#define WINDOW_TYPE_NORMAL_MASK (1u << 0)
+#define WINDOW_TYPE_DIALOG_MASK (1u << 5)
+#define WINDOW_TYPE_UTILITY_MASK (1u << 8)
+#define WINDOW_TYPE_ALL_MASK 0xffffffffu
+
+#define WINDOW_RULE_TEXT_MAX 256
+
+struct window_rule_bool {
+    bool value;
+    enum window_rule_policy policy;
+};
+struct window_rule_point {
+    int x, y;
+    enum window_rule_policy policy;
+};
+struct window_rule_int {
+    int value;
+    enum window_rule_policy policy;
+};
+
+struct window_rule {
+    char id[64];                     // the group name in kwinrulesrc
+    char description[WINDOW_RULE_TEXT_MAX];
+    bool enabled;
+    char wmclass[WINDOW_RULE_TEXT_MAX];
+    enum window_rule_match wmclass_match;
+    bool wmclass_complete;           // match "name class" instead of the class alone
+    char title[WINDOW_RULE_TEXT_MAX];
+    enum window_rule_match title_match;
+    uint32_t types;                  // WINDOW_TYPE_*_MASK; all types by default
+    struct window_rule_point position, size, minsize, maxsize; // size: x is the width, y the height
+    struct window_rule_int screen;
+    struct window_rule_bool maximize_horizontal, maximize_vertical, minimize, fullscreen;
+    struct window_rule_bool above, below, skip_taskbar, skip_pager, skip_switcher, no_border;
+    struct window_rule_bool accept_focus, closeable;
+    char desktops[WINDOW_RULE_TEXT_MAX]; // desktop ids, comma-separated, applied once virtual desktops have ids
+    enum window_rule_policy desktops_policy;
+    // Compiled once on parse when the match kind is a regular expression; NULL otherwise.
+    void *wmclass_regex, *title_regex;
+};
+
+struct window_rules {
+    struct window_rule *rules;
+    size_t count;
+};
+
+// Reads kwinrulesrc text. Rules come in the order [General] rules= lists them. NULL or empty text gives no
+// rules. Returns false only when memory runs out (`out` is then empty).
+bool window_rules_parse(const char *text, struct window_rules *out);
+void window_rules_free(struct window_rules *rules);
+
+struct window_rule_subject {
+    const char *resource_class; // app id
+    const char *resource_name;  // app id too, for a Wayland window
+    const char *title;
+    uint32_t type_mask;         // one WINDOW_TYPE_*_MASK bit
+};
+
+bool window_rule_matches(const struct window_rule *rule, const struct window_rule_subject *subject);
+
+// What the rules decide for one window. Each property comes from the first matching rule that sets it
+// (Rules::checkSetStop), and `force` tells whether that rule forces it.
+struct window_rule_decision_bool {
+    bool set, value, force;
+};
+struct window_rule_decision_point {
+    bool set, force;
+    int x, y;
+};
+struct window_rule_decision_int {
+    bool set, force;
+    int value;
+};
+struct window_rules_decision {
+    struct window_rule_decision_point position, size, minsize, maxsize;
+    struct window_rule_decision_int screen;
+    struct window_rule_decision_bool maximize_horizontal, maximize_vertical, minimize, fullscreen;
+    struct window_rule_decision_bool above, below, skip_taskbar, skip_pager, skip_switcher, no_border;
+    struct window_rule_decision_bool accept_focus, closeable;
+};
+
+// `initial` is true when the window first maps: Apply and Remember take effect only then (checkSetRule), while
+// Force, ApplyNow and ForceTemporarily take effect at any time.
+void window_rules_evaluate(const struct window_rules *rules, const struct window_rule_subject *subject, bool initial,
+    struct window_rules_decision *out);
+
+#endif

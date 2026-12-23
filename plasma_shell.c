@@ -66,10 +66,18 @@ static void destroy_metadata(struct wl_resource *resource) {
     free(entry);
 }
 
+/* The client created the org_kde_plasma_surface, so only the client may destroy it. Destroying it here
+ * when its wl_surface goes first would send delete_id for an object the client still holds, and the
+ * client's own destroy request would then end its connection ("invalid object"). Like KWin, keep the
+ * resource as an inert placeholder until the client destroys it. */
 static void surface_destroyed(struct wl_listener *listener, void *data) {
     (void)data;
     struct plasma_surface *entry = wl_container_of(listener, entry, destroy_surface);
-    wl_resource_destroy(entry->resource);
+    wl_list_remove(&entry->link);
+    wl_list_init(&entry->link);
+    wl_list_remove(&entry->destroy_surface.link);
+    wl_list_init(&entry->destroy_surface.link);
+    entry->surface = NULL;
 }
 
 static void destroy_request(struct wl_client *client, struct wl_resource *resource) {
@@ -80,6 +88,7 @@ static void destroy_request(struct wl_client *client, struct wl_resource *resour
 static void position_request(struct wl_client *client, struct wl_resource *resource, int32_t x, int32_t y) {
     (void)client;
     struct plasma_surface *entry = wl_resource_get_user_data(resource);
+    if (!entry->surface) return;
     entry->positioned = true;
     entry->x = x;
     entry->y = y;
@@ -91,7 +100,7 @@ static void position_request(struct wl_client *client, struct wl_resource *resou
 static void role_request(struct wl_client *client, struct wl_resource *resource, uint32_t role) {
     (void)client;
     struct plasma_surface *entry = wl_resource_get_user_data(resource);
-    if (entry->role == role) return;
+    if (!entry->surface || entry->role == role) return;
     const bool was_applet = role_is_shell_popup(entry->role);
     entry->role = role;
     if (was_applet || role_is_shell_popup(role)) {
