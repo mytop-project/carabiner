@@ -1,3 +1,6 @@
+// realpath() is an XSI interface; glibc hides it under _POSIX_C_SOURCE alone.
+#define _DEFAULT_SOURCE
+
 #include "input_method_launch.h"
 
 #include <limits.h>
