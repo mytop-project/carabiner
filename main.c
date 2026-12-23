@@ -6874,14 +6874,14 @@ static void new_activation_token(struct wl_listener *listener, void *data) {
     const bool from_shell = token->surface && server->panel_client
         && wl_resource_get_client(token->surface->resource) == server->panel_client;
     if (!server->locked && token->app_id && (granted || from_shell)) {
-        launch_session_start(server->launch, token->app_id, token->token);
+        launch_session_start(server->launch, token->app_id, wlr_xdg_activation_token_v1_get_name(token));
     }
 }
 
 static void request_activation(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, request_activation);
     const struct wlr_xdg_activation_v1_request_activate_event *event = data;
-    launch_session_token_used(server->launch, event->token->token);
+    launch_session_token_used(server->launch, wlr_xdg_activation_token_v1_get_name(event->token));
     if (server->locked || exclusive_layer(server) || event->token->data != server || !event->surface->mapped) {
         return;
     }
