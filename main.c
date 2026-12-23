@@ -5015,9 +5015,12 @@ static void map_window(struct window *window, struct window *parent_window,
     position_window(window,
         box.x + display_relative_offset(x_offset, 0, box.width, geometry.width),
         box.y + display_relative_offset(y_offset, 0, box.height, geometry.height));
-    // Under the touch profile a new top-level window fills the screen.
+    // A new top-level window fills the screen only when the shell chose the touch
+    // profile (Lilac, as Plasma Mobile does). Lavender's own tablet mode follows
+    // KWin on the desktop, which places windows as usual (tracker #1018, 3.6).
     const bool touch_profile = !parent_window && !server->locked && server->form_factor
-        && form_factor_profile(server->form_factor) == FORM_FACTOR_PROFILE_TOUCH;
+        && form_factor_profile(server->form_factor) == FORM_FACTOR_PROFILE_TOUCH
+        && form_factor_profile_chosen(server->form_factor);
     if (initially_maximized || touch_profile) {
         maximize_window(window, true);
     }
