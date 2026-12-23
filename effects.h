@@ -97,6 +97,8 @@ void effects_config_defaults(struct effects_config *config);
 void effects_config_parse(struct effects_config *config, const char *kwinrc, const char *kdeglobals);
 // Reads $XDG_CONFIG_HOME/kwinrc and kdeglobals.
 void effects_config_load(struct effects_config *config);
+// The text of $XDG_CONFIG_HOME/<name> (up to 256 KiB), newly allocated, or NULL.
+char *effects_config_text(const char *name);
 
 // KWin's animationTime(): `base_ms` times the duration factor.
 uint32_t effects_duration_ms(const struct effects_config *config, uint32_t base_ms);

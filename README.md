@@ -472,8 +472,8 @@ executable and folder belong to root, and that a root-owned desktop file in
 does), may call it, and never while the session is locked; everyone else gets
 `org.kde.KWin.ScreenShot2.Error.NoAuthorized`. The compositor never handles
 pixels: it plans the picture and runs `mytop-screenshot --raw` on a private
-connection that alone sees the capture protocols. A window is captured from a
-scene holding only that window, so nothing on top of it shows.
+connection that alone sees the capture protocols. A window is drawn alone from
+its own surfaces, so nothing on top of it shows.
 `CaptureInteractive` answers `Cancelled` for now and `hide-caller-windows` is
 not honoured yet.
 

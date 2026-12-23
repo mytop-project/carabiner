@@ -243,7 +243,7 @@ void effects_config_parse(struct effects_config *config, const char *kwinrc, con
     read_int(kwinrc, "Effect-blur", "Saturation", &config->blur_saturation, 0, 300);
 }
 
-static char *read_small_file(const char *name) {
+char *effects_config_text(const char *name) {
     char path[4096];
     if (!kconfig_config_path(name, path, sizeof(path))) return NULL;
     FILE *file = fopen(path, "re");
@@ -266,8 +266,8 @@ static char *read_small_file(const char *name) {
 }
 
 void effects_config_load(struct effects_config *config) {
-    char *kwinrc = read_small_file("kwinrc");
-    char *kdeglobals = read_small_file("kdeglobals");
+    char *kwinrc = effects_config_text("kwinrc");
+    char *kdeglobals = effects_config_text("kdeglobals");
     effects_config_parse(config, kwinrc, kdeglobals);
     free(kwinrc);
     free(kdeglobals);
