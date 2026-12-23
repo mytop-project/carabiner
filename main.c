@@ -4649,7 +4649,7 @@ static void apply_restored_place(struct window *window, const struct session_win
         }
     }
     if (state->minimized && !server->locked) minimize_window(window);
-    if (state->workspace < WORKSPACE_COUNT && state->workspace != window->workspace) {
+    if (state->workspace < virtual_desktops_count(server->desktops) && state->workspace != window->workspace) {
         const bool focused = keyboard_focused_window(server) == window;
         window->workspace = state->workspace;
         wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
