@@ -121,6 +121,15 @@ int main(void) {
     CHECK(input_method_restart_after_crash(&later, 1300 + 20000));
     CHECK(later.crashes == 1);
 
+    // Content types: same numbers up to password, PIN becomes password, the rest shift down by one.
+    CHECK(input_method_v1_purpose(0) == 0 && input_method_v1_purpose(6) == 6 && input_method_v1_purpose(8) == 8);
+    CHECK(input_method_v1_purpose(9) == 8);
+    CHECK(input_method_v1_purpose(10) == 9 && input_method_v1_purpose(13) == 12);
+    CHECK(input_method_v1_purpose(99) == 0);
+    CHECK(input_method_sensitive_field(0, 8) && input_method_sensitive_field(0, 9));
+    CHECK(input_method_sensitive_field(0x40, 0) && input_method_sensitive_field(0x80, 0));
+    CHECK(!input_method_sensitive_field(0x1 | 0x200, 6));
+
     char cleanup[PATH_MAX * 2 + 16];
     snprintf(cleanup, sizeof(cleanup), "rm -rf %s", root);
     if (system(cleanup) != 0) return 1;

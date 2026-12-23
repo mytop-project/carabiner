@@ -96,14 +96,18 @@
 #include "dpms.h"
 #include "input_config.h"
 #include "kwin_facade.h"
+#include "kwin_input_devices.h"
 #include "screensaver_host.h"
 #include "lock_logind.h"
 #include "auto_rotate.h"
 #include "form_factor.h"
 #include "input_transform.h"
+#include "input_method_launch.h"
+#include "input_method_v1.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
+#include "effects_scene.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -236,6 +240,7 @@ struct server {
     struct wlr_output_layout *layout;
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_scene_tree *layers[SCENE_LAYER_COUNT];
+    struct effects_scene *effects;   // window and desktop animations (piece F)
     struct wlr_cursor *cursor;
     struct wlr_relative_pointer_manager_v1 *relative_pointer;
     struct wlr_pointer_constraints_v1 *pointer_constraints;
@@ -270,6 +275,15 @@ struct server {
     struct wlr_box switcher_touch_box;
     struct wlr_output *switcher_touch_output;
     unsigned switcher_epoch;
+    // KDE's Alt+Tab (tracker #1017 piece C): the Thumbnail Grid view, kwinrc [TabBox] as read when it opened,
+    // the modifier whose release picks the window, the popup delay and the Highlight Windows state.
+    struct switcher_view *switcher_view;
+    struct switcher_config switcher_config;
+    uint32_t switcher_modifier;
+    bool switcher_shown;
+    struct wl_event_source *switcher_delay;
+    struct window *switcher_lit;
+    bool switcher_lit_forced;
     struct window *front_fullscreen;
     struct window *grabbed_window;
     double move_offset_x, move_offset_y;
@@ -299,6 +313,7 @@ struct server {
     struct wl_event_source *prompt_timer;
     char caller_rules_path[4096]; // where "Allow always" answers are kept between sessions; empty when unknown
     struct kwin_facade *kwin_facade;
+    struct kwin_input_devices *input_devices;
     struct screensaver_host *screensaver;
     struct lock_logind *lock_logind;
     bool screensaver_inhibited;
@@ -340,6 +355,17 @@ struct server {
     size_t auto_rotate_policy_count;
     struct wl_global *data_control_global, *ext_data_control_global;
     struct virtual_keyboard *virtual_keyboard;
+    // The on-screen keyboard (tracker #1018, 3.4): started by Carabiner on a
+    // private connection, the only client that sees zwp_input_method_v1.
+    struct input_method_v1 *input_method;
+    struct wl_client *input_method_client;
+    struct wl_listener input_method_client_destroy;
+    pid_t input_method_pid;
+    struct input_method_restarts input_method_restarts;
+    char input_method_desktop[PATH_MAX];      // kwinrc [Wayland] InputMethod when it was last started
+    struct text_input *input_method_target;   // the text field the keyboard types into
+    uint32_t input_method_serial;
+    bool last_input_touch;                    // KWin's "non-mouse input": touch or pen came last
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
@@ -461,6 +487,7 @@ struct device {
     struct wlr_input_device *handle;
     struct wl_list link;
     uint32_t swallowed_shortcuts;
+    uint32_t switching_swallowed; // piece C's keys (switching_shortcut) whose release is the compositor's
     bool touch_output_unavailable;
     bool switcher_touch_active, switcher_touch_picking, switcher_touch_invalid, switcher_touch_moved;
     int32_t switcher_touch_id;
@@ -506,6 +533,7 @@ struct child_process {
     bool audio_shortcut;
     struct window_share *share;
     struct compartment_view *compartment_view;
+    bool input_method;
 };
 
 struct window_size_limits {
@@ -640,6 +668,8 @@ static void recover_floating_windows(struct server *server);
 static void apply_lid_policy(struct server *server);
 static void apply_auto_rotation(struct server *server);
 static void update_form_factor_inputs(struct server *server);
+static void start_input_method(struct server *server);
+static bool input_method_exited(struct server *server, pid_t pid, bool crashed);
 static void nightlight_apply(struct server *server, bool force);
 static bool output_is_internal_panel(const struct wlr_output *handle);
 static bool place_shell_applet_popup(struct window *window);
@@ -888,11 +918,44 @@ static void clear_pointer_constraint(struct server *server) {
     wlr_pointer_constraint_v1_send_deactivated(constraint);
 }
 
+static void set_buffer_opacity(struct wlr_scene_buffer *buffer, int sx, int sy, void *data) {
+    (void)sx;
+    (void)sy;
+    wlr_scene_buffer_set_opacity(buffer, *(const float *)data);
+}
+
+// Highlight Windows (KWin's highlightwindow effect, ghost opacity 0): while the switcher is up only the
+// selected window shows, even when it is minimized. NULL puts every window back.
+static void highlight_switcher_window(struct server *server, struct window *selected) {
+    if (server->switcher_lit_forced && server->switcher_lit && server->switcher_lit != selected) {
+        wlr_scene_node_set_enabled(&server->switcher_lit->tree->node, false);
+    }
+    if (server->switcher_lit != selected) server->switcher_lit_forced = false;
+    server->switcher_lit = selected;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        const float opacity = !selected || window == selected ? 1.0f : 0.0f;
+        wlr_scene_node_for_each_buffer(&window->tree->node, set_buffer_opacity, (void *)&opacity);
+    }
+    if (selected && !selected->tree->node.enabled) {
+        wlr_scene_node_set_enabled(&selected->tree->node, true);
+        server->switcher_lit_forced = true;
+    }
+}
+
 static void cancel_switcher(struct server *server) {
     server->switcher_epoch++;
+    if (server->switcher_lit) highlight_switcher_window(server, NULL);
     server->switcher_touch_output = NULL;
     server->switcher_device = NULL;
     server->switcher_count = 0;
+    server->switcher_shown = false;
+    server->switcher_modifier = 0;
+    if (server->switcher_delay) wl_event_source_timer_update(server->switcher_delay, 0);
+    if (server->switcher_view) {
+        switcher_view_destroy(server->switcher_view);
+        server->switcher_view = NULL;
+    }
     if (server->switcher_surface) {
         wlr_scene_node_destroy(&server->switcher_surface->node);
         server->switcher_surface = NULL;
@@ -1596,6 +1659,11 @@ static struct wl_client *private_shell_client(void *data) {
     return server->private_desktop_session ? server->panel_client : NULL;
 }
 
+static bool effects_locked(void *data) {
+    const struct server *server = data;
+    return server->locked;
+}
+
 static bool global_shortcuts_locked(void *data) {
     const struct server *server = data;
     return server->locked;
@@ -1733,6 +1801,10 @@ static void raise_fullscreen(struct server *server, struct window *window) {
 
 static void set_window_activated(struct window *window, bool activated) {
     window->ops->set_activated(window, activated);
+    if (window->surface && window->surface->mapped) {
+        effects_scene_window_activated(window->server->effects, window->tree, window_layout_box(window),
+            activated, true);
+    }
     if (window->task) {
         wlr_foreign_toplevel_handle_v1_set_activated(window->task, activated);
     }
@@ -2097,6 +2169,7 @@ static void minimize_window(struct window *window) {
     }
     wl_list_remove(&window->mapped_link);
     wl_list_insert(&server->mapped_windows, &window->mapped_link);
+    effects_scene_window_minimizing(server->effects, window->tree, window_layout_box(window), NULL);
     wlr_scene_node_set_enabled(&window->tree->node, false);
     set_window_activated(window, false);
     update_window_suspension(window);
@@ -2119,6 +2192,9 @@ static void restore_window(struct window *window) {
             window->ops->set_minimized(window, false);
         }
         wlr_scene_node_set_enabled(&window->tree->node, true);
+        if (window_visible(window)) {
+            effects_scene_window_restored(window->server->effects, window->tree, window_layout_box(window), NULL);
+        }
         update_window_suspension(window);
     }
 }
@@ -2167,6 +2243,11 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
             current->workspace = workspace;
         }
     }
+    struct wlr_box slide_layout;
+    wlr_output_layout_get_box(server->layout, NULL, &slide_layout);
+    struct wlr_scene_tree *const slide_layers[] = {server->layers[WINDOWS], server->layers[FULLSCREEN]};
+    effects_scene_desktop_switching(server->effects, slide_layers, 2, workspace > server->workspace ? 1 : -1,
+        slide_layout);
     server->workspace = workspace;
     if (server->showing_desktop) {
         // Show desktop belongs to the workspace it was asked on.
@@ -2962,6 +3043,7 @@ static int reap_children(int signal, void *data) {
     bool panel_exited = false;
     bool restart_portal = false;
     bool recover_locker = false;
+    bool restart_input_method = false;
     bool desktop_session_ended = false;
     struct child_process *child, *next;
     wl_list_for_each_safe(child, next, &server->children, link) {
@@ -3035,6 +3117,9 @@ static int reap_children(int signal, void *data) {
                 server->panel_recovery_attempted = false;
             }
             server->panel_recovery_pending = failed && !server->panel_recovery_attempted;
+        } else if (child->input_method) {
+            restart_input_method |= input_method_exited(server, child->pid,
+                exited == child->pid && WIFSIGNALED(child_status));
         } else if (server->polkit_agent_pid == child->pid) {
             server->polkit_agent_pid = 0;
             wlr_log(WLR_ERROR, "The desktop authentication agent exited");
@@ -3142,6 +3227,9 @@ static int reap_children(int signal, void *data) {
         free(child);
     }
     if (desktop_session_ended) return 0;
+    if (restart_input_method) {
+        start_input_method(server);
+    }
     if (recover_locker && server->locker) {
         wlr_log(WLR_INFO, "Restarting the locker once without revealing the desktop");
         start_child(server, server->locker, LOCKER_CHILD);
@@ -4105,6 +4193,9 @@ static void maximize_window(struct window *window, bool maximize) {
         return;
     }
     if (maximize != window->maximized) {
+        if (window_visible(window) && window->surface && window->surface->mapped) {
+            effects_scene_window_geometry_changing(window->server->effects, window->tree, window_layout_box(window));
+        }
         window->resize_anchor_edges = WLR_EDGE_NONE;
         window->maximized = maximize;
         if (maximize) {
@@ -4132,6 +4223,9 @@ static void tile_window_on(struct window *window, uint32_t mode, struct output *
         return;
     }
     mode = tiling_sanitize(mode);
+    if ((window->tile_mode != mode || target) && window_visible(window) && window->surface && window->surface->mapped) {
+        effects_scene_window_geometry_changing(window->server->effects, window->tree, window_layout_box(window));
+    }
     if (mode == TILE_NONE) {
         if (window->tile_mode) {
             window->tile_mode = TILE_NONE;
@@ -4413,6 +4507,13 @@ static void request_resize(struct wl_listener *listener, void *data) {
     }
 }
 
+// KWin's open/close animation skips the shell's own popups (they slide in instead).
+static bool window_animation_exempt(struct window *window) {
+    int x, y;
+    return window->server->locked || (window->handle && window->server->plasma_shell
+        && plasma_shell_applet_position(window->server->plasma_shell, window->surface, &x, &y));
+}
+
 static void map_window(struct window *window, struct window *parent_window,
         bool initially_maximized, bool initially_fullscreen) {
     struct wlr_box box;
@@ -4449,6 +4550,9 @@ static void map_window(struct window *window, struct window *parent_window,
     }
     if (window_visible(window)) {
         focus_window(server, window);
+        if (!window_animation_exempt(window)) {
+            effects_scene_window_opened(server->effects, window->tree, window_layout_box(window));
+        }
     } else {
         wl_list_insert(&server->mapped_windows, &window->mapped_link);
     }
@@ -4520,6 +4624,9 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
 
 static void unmap_window(struct window *window) {
     struct server *server = window->server;
+    if (window_visible(window) && !window_animation_exempt(window)) {
+        effects_scene_window_closing(server->effects, window->tree, window_layout_box(window));
+    }
     cancel_switcher_for_window(window);
     struct window_share *share = share_for_window(server, window);
     if (share) {
@@ -4588,6 +4695,9 @@ static void window_commit(struct wl_listener *listener, void *data) {
         check_capture_output(window->server);
     }
     sync_taskbar_output(window);
+    if (window->surface->mapped) {
+        effects_scene_window_committed(window->server->effects, window->tree, window_layout_box(window));
+    }
 }
 
 static void window_destroy(struct wl_listener *listener, void *data) {
@@ -5409,6 +5519,50 @@ static void update_form_factor_inputs(struct server *server) {
     form_factor_set_inputs(server->form_factor, &inputs);
 }
 
+static struct text_input *focused_text_input(struct server *server) {
+    struct text_input *entry;
+    wl_list_for_each(entry, &server->text_inputs, link) {
+        if (entry->input->focused_surface && entry->input->current_enabled) {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+// Keeps the on-screen keyboard's context on the focused, enabled text field
+// (docs/input-method-v1-design.md steps 1, 2 and 4). Never while locked: lock
+// surfaces get no text input. For a password, PIN, hidden or sensitive field
+// the keyboard gets the content type but not the text already there.
+static void sync_input_method(struct server *server) {
+    if (!server->input_method) {
+        return;
+    }
+    struct text_input *target = server->locked ? NULL : focused_text_input(server);
+    if (target != server->input_method_target) {
+        if (server->input_method_target) {
+            input_method_v1_deactivate(server->input_method);
+            server->input_method_target = NULL;
+        }
+        if (target) {
+            const struct wlr_text_input_v3 *input = target->input;
+            if (input_method_v1_activate(server->input_method, input->current.content_type.hint,
+                    input_method_v1_purpose(input->current.content_type.purpose), ++server->input_method_serial)) {
+                server->input_method_target = target;
+            }
+        }
+    }
+    if (server->input_method_target) {
+        const struct wlr_text_input_v3 *input = server->input_method_target->input;
+        const bool share = !input_method_sensitive_field(input->current.content_type.hint,
+                input->current.content_type.purpose)
+            && (input->current.features & WLR_TEXT_INPUT_V3_FEATURE_SURROUNDING_TEXT)
+            && input->current.surrounding.text;
+        input_method_v1_update(server->input_method, share ? input->current.surrounding.text : "",
+            share ? input->current.surrounding.cursor : 0, share ? input->current.surrounding.anchor : 0,
+            ++server->input_method_serial);
+    }
+}
+
 static void update_text_input_support(struct server *server) {
     bool supported = false;
     const struct text_input *entry;
@@ -5416,6 +5570,7 @@ static void update_text_input_support(struct server *server) {
         supported |= entry->input->focused_surface && entry->input->current_enabled;
     }
     virtual_keyboard_set_client_supports_text_input(server->virtual_keyboard, supported);
+    sync_input_method(server);
 }
 
 static void text_input_changed(struct wl_listener *listener, void *data) {
@@ -5434,6 +5589,10 @@ static void text_input_destroyed(struct wl_listener *listener, void *data) {
     (void)data;
     struct text_input *entry = wl_container_of(listener, entry, destroy);
     struct server *server = entry->server;
+    if (server->input_method_target == entry) {
+        input_method_v1_deactivate(server->input_method);
+        server->input_method_target = NULL;
+    }
     wl_list_remove(&entry->commit.link);
     wl_list_remove(&entry->disable.link);
     wl_list_remove(&entry->destroy.link);
@@ -5525,12 +5684,44 @@ static bool switcher_pass_pointer(struct wlr_scene_buffer *buffer, double *x, do
     return false;
 }
 
+static struct wlr_box switcher_window_geometry(void *data) {
+    struct window *window = data;
+    return window->ops->get_geometry(window);
+}
+
+// The Thumbnail Grid (KDE's default switcher). False when it can't be drawn here; the list is the fallback.
+static bool show_switcher_grid(struct server *server, struct wlr_output *output, struct wlr_box box) {
+    if (server->switcher_touch_output || server->switcher_config.layout != SWITCHER_LAYOUT_GRID) return false;
+    struct switcher_view_window windows[SWITCHER_MAX_WINDOWS];
+    for (size_t i = 0; i < server->switcher_count; i++) {
+        struct window *w = server->switcher_windows[i];
+        struct window_identity identity = w->ops->get_identity(w);
+        windows[i] = (struct switcher_view_window){.surface = w->surface, .geometry = switcher_window_geometry,
+            .data = w, .title = identity.title, .app_id = identity.app_id, .minimized = w->minimized};
+    }
+    if (!server->switcher_view) server->switcher_view = switcher_view_create(server->layers[WINDOW_SWITCHER]);
+    const double scale = output->scale > 3 ? 3 : output->scale < 1 ? 1 : output->scale;
+    if (server->switcher_view && switcher_view_show(server->switcher_view, windows, server->switcher_count,
+            server->switcher_selected, box.x, box.y, box.width, box.height, scale)) {
+        return true;
+    }
+    switcher_view_destroy(server->switcher_view);
+    server->switcher_view = NULL;
+    return false;
+}
+
 static bool show_switcher(struct server *server) {
     struct wlr_output *output = server->switcher_touch_output;
     if (!output) output = launcher_output(server);
     if (!output || !output->enabled) return false;
     struct wlr_box box;
     wlr_output_layout_get_box(server->layout, output, &box);
+    server->switcher_shown = true;
+    if (server->switcher_config.highlight && !server->switcher_touch_output
+            && server->switcher_selected < server->switcher_count) {
+        highlight_switcher_window(server, server->switcher_windows[server->switcher_selected]);
+    }
+    if (show_switcher_grid(server, output, box)) return true;
     if (box.width < 212 || box.height < 133) return false;
     const int width = box.width > 592 ? 560 : box.width - 32;
     size_t rows = (box.height - 97) / 36;
@@ -5567,19 +5758,47 @@ static bool show_switcher(struct server *server) {
     return true;
 }
 
-static bool step_switcher_on_output(struct device *device, bool backward, struct wlr_output *touch_output) {
+static int switcher_delay_done(void *data) {
+    struct server *server = data;
+    if (server->switcher_device && !server->switcher_shown && !show_switcher(server)) cancel_switcher(server);
+    return 0;
+}
+
+// Opens or steps the switcher. `modifier` is the held key whose release picks the window (0 for touch);
+// `current_app` lists only the focused application's windows (Walk Through Windows of Current Application).
+static bool step_switcher_on_output_for(struct device *device, bool backward, struct wlr_output *touch_output,
+        uint32_t modifier, bool current_app) {
     struct server *server = device->server;
     if (server->switcher_device != device) {
         cancel_switcher(server);
+        switcher_config_defaults(&server->switcher_config);
+        switcher_config_load(&server->switcher_config, "TabBox");
         struct window *focused = keyboard_focused_window(server);
-        size_t anchor = SWITCHER_MAX_WINDOWS;
+        const char *focused_app = focused ? focused->ops->get_identity(focused).app_id : NULL;
+        struct window *candidates_windows[SWITCHER_MAX_WINDOWS];
+        struct switcher_candidate candidates[SWITCHER_MAX_WINDOWS];
+        size_t count = 0;
+        unsigned stacking = 0;
         struct window *window;
         wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-            if (window->workspace != server->workspace || !window->surface || !window->surface->mapped
+            if (!window->surface || !window->surface->mapped
                     || plasma_shell_is_applet_popup(server->plasma_shell, window->surface)) continue;
-            if (window == focused) anchor = server->switcher_count;
-            server->switcher_windows[server->switcher_count++] = window;
-            if (server->switcher_count == SWITCHER_MAX_WINDOWS) break;
+            candidates_windows[count] = window;
+            candidates[count] = (struct switcher_candidate){.app_id = window->ops->get_identity(window).app_id,
+                .minimized = window->minimized, .current_desktop = window->workspace == server->workspace,
+                .stacking = stacking++};
+            if (++count == SWITCHER_MAX_WINDOWS) break;
+        }
+        size_t chosen[SWITCHER_MAX_WINDOWS];
+        // Touch keeps the plain list of this desktop's windows.
+        struct switcher_config touch_config;
+        switcher_config_defaults(&touch_config);
+        const size_t picked = switcher_choose(candidates, count,
+            touch_output ? &touch_config : &server->switcher_config, current_app, focused_app, chosen);
+        size_t anchor = SWITCHER_MAX_WINDOWS;
+        for (size_t i = 0; i < picked; i++) {
+            if (candidates_windows[chosen[i]] == focused) anchor = server->switcher_count;
+            server->switcher_windows[server->switcher_count++] = candidates_windows[chosen[i]];
         }
         if (server->switcher_count < 2) {
             cancel_switcher(server);
@@ -5588,26 +5807,95 @@ static bool step_switcher_on_output(struct device *device, bool backward, struct
         server->switcher_device = device;
         server->switcher_touch_output = touch_output;
         server->switcher_selected = anchor;
+        server->switcher_modifier = touch_output ? 0 : modifier;
+        server->switcher_selected = switcher_step(server->switcher_count, server->switcher_selected, backward);
+        if (touch_output) {
+            if (!show_switcher(server)) {
+                cancel_switcher(server);
+                return false;
+            }
+            return true;
+        }
+        // KDE shows the popup after [TabBox] DelayTime, so a quick Alt+Tab only switches.
+        if (!server->switcher_config.show_popup) return true;
+        if (server->switcher_config.delay_ms > 0) {
+            if (!server->switcher_delay) {
+                server->switcher_delay = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+                    switcher_delay_done, server);
+            }
+            if (server->switcher_delay) {
+                wl_event_source_timer_update(server->switcher_delay, server->switcher_config.delay_ms);
+                return true;
+            }
+        }
+        if (!show_switcher(server)) {
+            cancel_switcher(server);
+            return false;
+        }
+        return true;
     }
     server->switcher_selected = switcher_step(server->switcher_count, server->switcher_selected, backward);
-    if (!show_switcher(server)) {
+    if (server->switcher_shown && !show_switcher(server)) {
         cancel_switcher(server);
         return false;
     }
     return true;
 }
 
-static bool step_switcher(struct device *device, bool backward) {
-    return step_switcher_on_output(device, backward, NULL);
+static bool step_switcher_on_output(struct device *device, bool backward, struct wlr_output *touch_output) {
+    return step_switcher_on_output_for(device, backward, touch_output, WLR_MODIFIER_ALT, false);
 }
 
 static void commit_switcher(struct server *server) {
+    if (server->switcher_selected >= server->switcher_count) {
+        cancel_switcher(server);
+        return;
+    }
     struct window *window = server->switcher_windows[server->switcher_selected];
     cancel_switcher(server);
     if (server->locked || server->sleep_veil || exclusive_layer(server)
-            || !window->surface || !window->surface->mapped || window->workspace != server->workspace) return;
+            || !window->surface || !window->surface->mapped) return;
+    // [TabBox] DesktopMode=0 lists other desktops' windows; picking one goes to its desktop, as KWin does.
+    if (window->workspace != server->workspace) select_workspace(server, window->workspace, false);
+    if (window->workspace != server->workspace) return;
     restore_window(window);
     focus_window(server, window);
+}
+
+// KWin's switching shortcuts that the shortcut table above doesn't hold (tracker #1017 piece C).
+enum {
+    SWITCHING_KEY_GRAVE = 1u << 0,
+};
+
+static uint32_t switching_key_bit(uint32_t keycode) {
+    switch (keycode) {
+    case KEY_GRAVE: return SWITCHING_KEY_GRAVE;
+    default: return 0;
+    }
+}
+
+// Walk Through Windows of Current Application: Alt+` and Meta+`, with Shift (Alt+~) in reverse.
+static bool switching_shortcut(struct device *device, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    const uint32_t bit = switching_key_bit(event->keycode);
+    if (!bit) return false;
+    if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        if (!(device->switching_swallowed & bit)) return false;
+        device->switching_swallowed &= ~bit;
+        return true;
+    }
+    struct server *server = device->server;
+    const uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard)
+        & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL);
+    const uint32_t base = modifiers & ~WLR_MODIFIER_SHIFT;
+    const bool can_navigate = !server->focused_layer || panel_owns_on_demand_focus(server);
+    if (server->locked || server->sleep_veil || server->grabbed_window || !can_navigate) return false;
+    if (bit == SWITCHING_KEY_GRAVE && (base == WLR_MODIFIER_ALT || base == WLR_MODIFIER_LOGO)) {
+        step_switcher_on_output_for(device, modifiers & WLR_MODIFIER_SHIFT, NULL, base, true);
+        device->switching_swallowed |= bit;
+        return true;
+    }
+    return false;
 }
 
 static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboard,
@@ -5695,8 +5983,9 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     const bool switch_key = shortcut == SWITCH_KEY
         && (switch_modifier == WLR_MODIFIER_LOGO || switch_modifier == WLR_MODIFIER_ALT);
     const bool switch_backward = switch_key && (modifiers & WLR_MODIFIER_SHIFT);
-    if (switch_key && switch_modifier == WLR_MODIFIER_ALT && !server->locked && !server->sleep_veil
-            && !server->grabbed_window && can_navigate && step_switcher(device, switch_backward)) {
+    // Walk Through Windows: Alt+Tab and Meta+Tab, Shift for reverse (KWin's TabBox::initShortcuts).
+    if (switch_key && !server->locked && !server->sleep_veil && !server->grabbed_window && can_navigate
+            && step_switcher_on_output_for(device, switch_backward, NULL, switch_modifier, false)) {
         device->swallowed_shortcuts |= shortcut;
         return true;
     }
@@ -5922,6 +6211,7 @@ static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyb
 static void keyboard_key(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, key);
     note_input_activity(device->server);
+    device->server->last_input_touch = false;
     struct wlr_keyboard_key_event *event = data;
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
     if (key_trace_enabled()) {
@@ -5935,6 +6225,7 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     if (prompt_key(server, keyboard, event)) return;
     if (server->switcher_device && (server->switcher_device != device
             || (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_TAB
+            && event->keycode != KEY_GRAVE && event->keycode != KEY_LEFTMETA && event->keycode != KEY_RIGHTMETA
             && event->keycode != KEY_LEFTSHIFT && event->keycode != KEY_RIGHTSHIFT
             && event->keycode != KEY_LEFTALT && event->keycode != KEY_RIGHTALT))) {
         const bool cancel_key = event->keycode == KEY_ESC && event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
@@ -5945,7 +6236,8 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
         }
     }
     const bool launch = super_launcher_released(device, event);
-    if (keyboard_shortcut(device, keyboard, event) || global_shortcut_key(device, keyboard, event)) {
+    if (switching_shortcut(device, keyboard, event) || keyboard_shortcut(device, keyboard, event)
+            || global_shortcut_key(device, keyboard, event)) {
         return;
     }
     wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
@@ -5958,8 +6250,9 @@ static void keyboard_modifiers(struct wl_listener *listener, void *data) {
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     wlr_seat_keyboard_notify_modifiers(device->server->seat, &keyboard->modifiers);
-    if (device->server->switcher_device == device
-            && !(wlr_keyboard_get_modifiers(keyboard) & WLR_MODIFIER_ALT)) {
+    // Releasing the key that opened the switcher (Alt or Meta) picks the selected window.
+    const uint32_t held = device->server->switcher_modifier ? device->server->switcher_modifier : WLR_MODIFIER_ALT;
+    if (device->server->switcher_device == device && !(wlr_keyboard_get_modifiers(keyboard) & held)) {
         commit_switcher(device->server);
     }
 }
@@ -5981,6 +6274,7 @@ static void device_destroy(struct wl_listener *listener, void *data) {
     } else {
         finish_window_grab(device->server);
     }
+    kwin_input_devices_remove(device->server->input_devices, device->handle);
     wl_list_remove(&device->link);
     wl_list_remove(&device->destroy.link);
     update_seat_devices(device->server);
@@ -6124,8 +6418,8 @@ static void new_input(struct wl_listener *listener, void *data) {
     }
     device->server = server;
     device->handle = handle;
+    kwin_input_devices_add_wlr(server->input_devices, handle);
     if (handle->type == WLR_INPUT_DEVICE_POINTER) {
-        input_config_apply(&server->input_config, handle);
         wlr_cursor_attach_input_device(server->cursor, handle);
     } else if (handle->type == WLR_INPUT_DEVICE_TOUCH) {
         attach_touch_device(device);
@@ -6147,6 +6441,7 @@ static void new_input(struct wl_listener *listener, void *data) {
         xkb_context_unref(context);
         if (!configured) {
             wlr_log(WLR_ERROR, "Could not configure keyboard %s", handle->name);
+            kwin_input_devices_remove(server->input_devices, handle);
             free(device);
             return;
         }
@@ -6450,6 +6745,7 @@ static void touch_down(struct wl_listener *listener, void *data) {
     const struct wlr_touch_down_event *event = data;
     struct server *server = device->server;
     server->super_tap_device = NULL;
+    server->last_input_touch = true;
     note_input_activity(server);
     if (find_touch(device, event->touch_id)) {
         return;
@@ -7150,6 +7446,7 @@ static void focus_follows_pointer(struct server *server, struct focus_target *ta
 static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
     note_input_activity(server);
+    server->last_input_touch = false;
     struct wlr_pointer_button_event *event = data;
     if (prompt_up(server)) {
         if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && event->button == BTN_LEFT) {
@@ -7232,8 +7529,11 @@ static void cursor_axis(struct wl_listener *listener, void *data) {
             !wlr_seat_pointer_has_grab(server->seat)) {
         pointer_motion(server, event->time_msec);
     }
+    // KWin's per-device scroll speed (libinput events.cpp scrollValue): both the delta and the v120 steps.
+    const double scroll_factor = kwin_input_devices_scroll_factor(server->input_devices, &event->pointer->base);
     wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
-        event->delta, event->delta_discrete, event->source, event->relative_direction);
+        event->delta * scroll_factor, (int32_t)lround(event->delta_discrete * scroll_factor), event->source,
+        event->relative_direction);
 }
 
 // Touchpad gestures. Pinch, hold and swipes with other finger counts go to the
@@ -7532,6 +7832,10 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
     }
     if (screenshot_global) {
         return false;
+    }
+    bool input_method_visible = false;
+    if (input_method_v1_filter_global(server->input_method, client, global, &input_method_visible)) {
+        return input_method_visible;
     }
     bool plasma_shell_visible = false;
     if (plasma_shell_filter_global(server->plasma_shell, client, global, &plasma_shell_visible)) {
@@ -8101,6 +8405,186 @@ static void open_settings_page(struct server *server, const char *page) {
         return;
     }
     wl_list_insert(&server->children, &child->link);
+}
+
+// ------------------------------------------------- on-screen keyboard
+// KWin starts the keyboard named in kwinrc [Wayland] InputMethod on a private
+// connection; so does Carabiner, after input_method_launch.c has checked that
+// the system installed it (tracker #1018, 3.4).
+
+static struct wl_client *input_method_authorized_client(void *data) {
+    const struct server *server = data;
+    return server->input_method_client;
+}
+
+static void input_method_client_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, input_method_client_destroy);
+    wl_list_remove(&server->input_method_client_destroy.link);
+    server->input_method_client = NULL;
+}
+
+static void stop_input_method(struct server *server) {
+    if (server->input_method_pid > 0) {
+        // The child entry stays listed and is reaped as an ordinary exit.
+        kill(-server->input_method_pid, SIGTERM);
+    }
+    server->input_method_pid = 0;
+    if (server->input_method_client) {
+        wl_client_destroy(server->input_method_client);
+    }
+}
+
+static void configured_input_method(char *out, size_t size) {
+    char path[PATH_MAX];
+    out[0] = '\0';
+    if (!kconfig_config_path("kwinrc", path, sizeof(path))
+            || !kconfig_file_value(path, "Wayland", "InputMethod", out, size)) {
+        out[0] = '\0';
+    }
+}
+
+static void start_input_method(struct server *server) {
+    stop_input_method(server);
+    if (!server->input_method) {
+        return;
+    }
+    char configured[PATH_MAX];
+    configured_input_method(configured, sizeof(configured));
+    snprintf(server->input_method_desktop, sizeof(server->input_method_desktop), "%s", configured);
+    if (!configured[0]) {
+        return;
+    }
+    const char *data_dirs = getenv("XDG_DATA_DIRS");
+    if (!data_dirs || !*data_dirs) {
+        data_dirs = "/usr/local/share:/usr/share";
+    }
+    struct input_method_command command;
+    char why[160];
+    if (!input_method_choose(configured, data_dirs, "/usr/local/bin:/usr/bin", "/usr/", 0, &command, why,
+            sizeof(why))) {
+        wlr_log(WLR_ERROR, "Not starting the on-screen keyboard %s: %s", configured, why);
+        return;
+    }
+    struct child_process *child = calloc(1, sizeof(*child));
+    int connection[2];
+    if (!child || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) < 0) {
+        free(child);
+        wlr_log(WLR_ERROR, "Could not open the on-screen keyboard's connection");
+        return;
+    }
+    server->input_method_client = attach_private_client(server->display, connection[0], "The on-screen keyboard");
+    if (!server->input_method_client) {
+        close(connection[1]);
+        free(child);
+        return;
+    }
+    server->input_method_client_destroy.notify = input_method_client_destroyed;
+    wl_client_add_destroy_listener(server->input_method_client, &server->input_method_client_destroy);
+    const int result = spawn_session_client(&child->pid, command.argv, NULL, NULL, connection[0], connection[1], true);
+    close(connection[1]);
+    if (result) {
+        wl_client_destroy(server->input_method_client);
+        free(child);
+        wlr_log(WLR_ERROR, "Could not start the on-screen keyboard %s: %s", command.program, strerror(result));
+        return;
+    }
+    child->input_method = true;
+    server->input_method_pid = child->pid;
+    wl_list_insert(&server->children, &child->link);
+    wlr_log(WLR_INFO, "Started the on-screen keyboard %s", command.program);
+}
+
+// Returns true when the crashed keyboard should be started again.
+static bool input_method_exited(struct server *server, pid_t pid, bool crashed) {
+    if (server->input_method_pid != pid) {
+        return false;   // one Carabiner stopped itself
+    }
+    server->input_method_pid = 0;
+    if (server->input_method_client) {
+        wl_client_destroy(server->input_method_client);
+    }
+    if (!crashed) {
+        return false;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const uint64_t now_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+    if (input_method_restart_after_crash(&server->input_method_restarts, now_ms)) {
+        wlr_log(WLR_ERROR, "The on-screen keyboard crashed; starting it again");
+        return true;
+    }
+    wlr_log(WLR_ERROR, "The on-screen keyboard keeps crashing; leaving it stopped");
+    return false;
+}
+
+static struct wlr_text_input_v3 *input_method_target_input(struct server *server) {
+    return server->input_method_target ? server->input_method_target->input : NULL;
+}
+
+static void input_method_commit_string(void *data, uint32_t serial, const char *text) {
+    (void)serial;
+    struct wlr_text_input_v3 *input = input_method_target_input(data);
+    if (input && text) {
+        wlr_text_input_v3_send_commit_string(input, text);
+        wlr_text_input_v3_send_done(input);
+    }
+}
+
+static void input_method_preedit_string(void *data, uint32_t serial, const char *text, const char *commit) {
+    (void)serial;
+    (void)commit;
+    struct wlr_text_input_v3 *input = input_method_target_input(data);
+    if (input && text) {
+        const int32_t end = (int32_t)strlen(text);
+        wlr_text_input_v3_send_preedit_string(input, text, end, end);
+        wlr_text_input_v3_send_done(input);
+    }
+}
+
+static void input_method_delete_surrounding(void *data, int32_t index, uint32_t length) {
+    struct wlr_text_input_v3 *input = input_method_target_input(data);
+    if (!input) {
+        return;
+    }
+    // input-method v1 counts from the cursor (negative is before it); v3 wants
+    // byte counts before and after the cursor.
+    const uint32_t before = index < 0 ? (uint32_t)-(int64_t)index : 0;
+    const uint32_t after = index < 0 ? (length > before ? length - before : 0) : (uint32_t)index + length;
+    wlr_text_input_v3_send_delete_surrounding_text(input, before, after);
+    wlr_text_input_v3_send_done(input);
+}
+
+static void input_method_keysym(void *data, uint32_t serial, uint32_t time, uint32_t sym, uint32_t state,
+        uint32_t modifiers) {
+    (void)serial;
+    (void)modifiers;
+    struct server *server = data;
+    struct wlr_text_input_v3 *input = input_method_target_input(server);
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    if (!input || !keyboard || !keyboard->keymap
+            || server->seat->keyboard_state.focused_surface != input->focused_surface) {
+        return;
+    }
+    // A key the focused window receives as typed (Backspace, Enter, arrows).
+    for (xkb_keycode_t code = xkb_keymap_min_keycode(keyboard->keymap);
+            code <= xkb_keymap_max_keycode(keyboard->keymap); code++) {
+        const xkb_keysym_t *symbols = NULL;
+        const int count = xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, 0, 0, &symbols);
+        for (int i = 0; i < count; i++) {
+            if (symbols[i] == sym) {
+                wlr_seat_keyboard_notify_key(server->seat, time, code - 8,
+                    state == WL_KEYBOARD_KEY_STATE_PRESSED ? WL_KEYBOARD_KEY_STATE_PRESSED
+                        : WL_KEYBOARD_KEY_STATE_RELEASED);
+                return;
+            }
+        }
+    }
+}
+
+static void input_method_context_closed(void *data) {
+    struct server *server = data;
+    server->input_method_target = NULL;
 }
 
 static bool install_screenshot_capture(struct server *server) {
@@ -8750,6 +9234,12 @@ static enum kglobalaccel_access accel_access(void *data, const struct caller_ide
     return KGLOBALACCEL_ASK;
 }
 
+// The KWin input device objects (kwin_input_devices.h) live on the facade's bus.
+static void facade_bus_attached(void *data, void *bus) {
+    struct server *server = data;
+    kwin_input_devices_attach_bus(server->input_devices, bus);
+}
+
 // org.mytop.Carabiner.Displays: only the settings program this compositor started may change displays.
 static bool facade_displays_authorized(void *data, int pid) {
     const struct server *server = data;
@@ -8878,8 +9368,15 @@ static void facade_reconfigure(void *data) {
     if (server->form_factor) {
         form_factor_load_override(server->form_factor, saved_tablet_mode_override());
     }
+    char input_method[PATH_MAX];
+    configured_input_method(input_method, sizeof(input_method));
+    if (strcmp(input_method, server->input_method_desktop) != 0) {
+        server->input_method_restarts = (struct input_method_restarts){0};
+        start_input_method(server);
+    }
     nightlight_reload(server);
     nightlight_apply(server, false);
+    effects_scene_reload(server->effects);
 }
 
 // Show desktop (the panel's Show Desktop button): every window on this
@@ -9173,6 +9670,11 @@ int main(int argc, char *argv[]) {
     }
     wlr_log_init(WLR_INFO, NULL);
     input_config_load(&server.input_config);
+    // Changing input devices is display-control class: the same caller check as org.mytop.Carabiner.Displays.
+    const struct kwin_input_devices_callbacks input_devices_callbacks = {
+        .data = &server, .authorized = facade_displays_authorized,
+    };
+    server.input_devices = kwin_input_devices_create(&input_devices_callbacks, &server.input_config, NULL);
     server.keyboard_repeat_rate = integer_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 0, 100);
     server.keyboard_repeat_delay = integer_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 0, 5000);
     int status = EXIT_FAILURE;
@@ -9217,6 +9719,10 @@ int main(int argc, char *argv[]) {
         }
     }
     wlr_scene_node_set_enabled(&server.layers[LOCK]->node, false);
+    {
+        const struct effects_scene_host effects_host = {.data = &server, .locked = effects_locked};
+        server.effects = effects_scene_create(wl_display_get_event_loop(server.display), &effects_host);
+    }
     server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
     server.cursor = wlr_cursor_create();
     const char *cursor_theme = getenv("XCURSOR_THEME");
@@ -9385,6 +9891,17 @@ int main(int argc, char *argv[]) {
         if (!server.virtual_keyboard) {
             goto cleanup;
         }
+        const struct input_method_v1_host input_method_host = {
+            .data = &server,
+            .authorized_client = input_method_authorized_client,
+            .commit_string = input_method_commit_string,
+            .preedit_string = input_method_preedit_string,
+            .delete_surrounding_text = input_method_delete_surrounding,
+            .keysym = input_method_keysym,
+            .context_closed = input_method_context_closed,
+        };
+        // Optional, like the other KDE services: without it there is no on-screen keyboard.
+        server.input_method = input_method_v1_create(server.display, &input_method_host);
         const struct form_factor_host form_factor_host = {
             .data = &server,
             .authorized_client = private_shell_client,
@@ -9420,6 +9937,7 @@ int main(int argc, char *argv[]) {
             .displays_capture = facade_displays_capture,
             .display_lid_disabled = facade_display_lid_disabled,
             .reconfigure = facade_reconfigure,
+            .bus_attached = facade_bus_attached,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
         nightlight_reload(&server);
@@ -9567,6 +10085,7 @@ int main(int argc, char *argv[]) {
         }
         reset_idle_lock(&server);
     }
+    start_input_method(&server);
     wlr_log(WLR_INFO, "Mytop compositor listening on %s", server.display_socket);
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
     if (server.x11_display) {
@@ -9623,6 +10142,10 @@ cleanup:
     }
     if (server.activation_timer) {
         wl_event_source_remove(server.activation_timer);
+    }
+    if (server.switcher_delay) {
+        wl_event_source_remove(server.switcher_delay);
+        server.switcher_delay = NULL;
     }
     if (server.activation_pid) {
         kill(server.activation_pid, SIGKILL);
@@ -9683,7 +10206,10 @@ cleanup:
         wl_list_remove(&server.constraint_pointer_focus.link);
         wl_list_remove(&server.constraint_keyboard_focus.link);
     }
+    stop_input_method(&server);
     wl_display_destroy_clients(server.display);
+    input_method_v1_destroy(server.input_method);
+    server.input_method = NULL;
     for (size_t i = 0; i < server.compartment_view_count; i++) {
         if (server.compartment_views[i].fd >= 0) close(server.compartment_views[i].fd);
     }
@@ -9805,6 +10331,8 @@ cleanup:
     if (server.cursor_theme) {
         wlr_xcursor_manager_destroy(server.cursor_theme);
     }
+    effects_scene_destroy(server.effects);
+    server.effects = NULL;
     if (server.scene) {
         wlr_scene_node_destroy(&server.scene->tree.node);
     }
@@ -9818,5 +10346,6 @@ cleanup:
         wlr_renderer_destroy(server.renderer);
     }
     wl_display_destroy(server.display);
+    kwin_input_devices_destroy(server.input_devices);
     return status;
 }

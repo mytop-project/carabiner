@@ -1,9 +1,16 @@
-# Pointer settings file
+# Pointer settings file (old)
 
-Carabiner applies touchpad and mouse settings from
-`${XDG_CONFIG_HOME:-$HOME/.config}/mytop/input` when it starts, and to each
-pointer device as it appears. Restart the session after editing. This is the
-file Lavender Settings' Mouse and Touchpad pages will write.
+Mouse and touchpad settings are now set from Lavender Settings' stock KDE Mouse
+and Touchpad pages, and kept where KDE keeps them: `kcminputrc` in the
+session's config home, group `[Libinput][<vendor>][<product>][<device name>]`,
+with `[Libinput][Defaults][Touchpad]` and `[Libinput][Defaults][Pointer]`
+replacing the built-in defaults (`kwin_input_devices.h`, tracker #1017 K3).
+
+Carabiner still reads `${XDG_CONFIG_HOME:-$HOME/.config}/mytop/input` from
+before that, as a layer between the defaults and `kcminputrc`: a value saved
+for a device in `kcminputrc` wins over this file. Nothing writes this file any
+more. `tap=on` adds nothing (tap-to-click is already on by default, as in KDE);
+`tap=off` still turns it off.
 
 ## Format
 
