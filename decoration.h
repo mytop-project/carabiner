@@ -70,6 +70,7 @@ struct decoration_state {
     float scale;           // the display's scale
     bool active, maximized, fullscreen;
     bool closeable, maximizable, minimizable, movable, resizable, modal;
+    bool keep_above, keep_below;
     uint32_t adjacent_edges;  // WLR_EDGE_* the window is tiled against
 };
 

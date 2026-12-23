@@ -236,6 +236,12 @@ plasma_shell_header = custom_target(
   output: 'plasma-shell-server-protocol.h',
   command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
 )
+plasma_shell_client_header = custom_target(
+  'plasma-shell-client-header',
+  input: plasma_shell_xml,
+  output: 'plasma-shell-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
 plasma_shell_code = custom_target(
   'plasma-shell-code',
   input: plasma_shell_xml,
@@ -263,22 +269,63 @@ activation_feedback_code = custom_target(
   output: 'plasma-activation-feedback-protocol.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
+# Session restore (tracker #1017, K22): xdg-session-management-v1 from wayland-protocols (1.49 and later,
+# the version KWin 6.8 builds against). Its code names xdg_toplevel, so xdg-shell's interface code is
+# generated here too; wlroots keeps its own copy private. Other modules may reuse xdg_shell_code.
+session_management_xml = protocol_dir / 'xdg-session-management/xdg-session-management-v1.xml'
+if not import('fs').exists(session_management_xml)
+  error('wayland-protocols 1.49 or later is needed for xdg-session-management-v1 (session restore)')
+endif
+session_management_header = custom_target(
+  'xdg-session-management-header',
+  input: session_management_xml,
+  output: 'xdg-session-management-v1-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+session_management_code = custom_target(
+  'xdg-session-management-code',
+  input: session_management_xml,
+  output: 'xdg-session-management-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+xdg_shell_code = custom_target(
+  'xdg-shell-code',
+  input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/xdg-shell/xdg-shell.xml',
+  output: 'xdg-shell-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+session_restore_sources = ['session_restore.c', 'session_management.c', session_management_header,
+  session_management_code, xdg_shell_code]
+
 libm = cc.find_library('m', required: false)
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 decoration_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-decoration'
 
+# Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
+window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c')
+
 executable(
   'mytop-compositor',
-  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+   'virtual_desktops.c', 'kwin_virtual_desktops.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
    'decoration.c',
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
+   'lock_logind.c',
+   'kwin_input_devices.c',
+   'screenshot_policy.c', 'kwin_screenshot.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c',
+   'input_method_launch.c',
+   'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
+   'kwin_virtual_keyboard_dbus.c',
+   'effects.c', 'effects_scene.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
-   + kde_output_server_headers + kde_output_code + private_server_headers + private_code,
+   + window_policy_sources
+   + kde_output_server_headers + kde_output_code + private_server_headers + private_code
+   + session_restore_sources,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
     '-DLAUNCH_ICON_HELPER="' + launch_icon_helper_path + '"',
@@ -312,7 +359,7 @@ cairo_dep = dependency('cairo')
 executable(
   'mytop-screenshot',
   ['tools/mytop-screenshot.c'] + screenshot_client_headers,
-  dependencies: [wayland_client, cairo_dep],
+  dependencies: [wayland_client, cairo_dep, libm],
   install: true,
   install_dir: get_option('libexecdir'),
 )
@@ -363,15 +410,23 @@ endif
 test_c_args = ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L']
 window_switcher_test = executable(
   'test-window-switcher',
-  ['tests/test_window_switcher.c', 'window_switcher.c'],
-  dependencies: [wayland_server, wlroots, libdrm, pangocairo],
+  ['tests/test_window_switcher.c', 'window_switcher.c', 'window_thumbnails.c', 'kconfig_file.c'],
+  dependencies: [wayland_server, wlroots, libdrm, pangocairo, libm],
   c_args: test_c_args,
   include_directories: include_directories('.'),
 )
 test('window-switcher-model-and-rendering', window_switcher_test, timeout: 30)
+window_thumbnails_test = executable(
+  'test-window-thumbnails',
+  ['tests/test_window_thumbnails.c', 'window_thumbnails.c'],
+  dependencies: [wayland_server, wlroots, libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('window-thumbnails-geometry', window_thumbnails_test, timeout: 30)
 plasma_shell_test = executable(
   'test-plasma-shell',
-  ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_code],
+  ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_client_header, plasma_shell_code],
   dependencies: [wayland_server, wayland_client, wlroots],
   c_args: test_c_args,
   include_directories: include_directories('.'),
@@ -461,12 +516,24 @@ test('trusted-prompt', trusted_prompt_test, timeout: 30)
 if systemd.found()
   kwin_facade_test = executable(
     'test-kwin-facade',
-    ['tests/test_kwin_facade.c', 'kwin_facade.c', 'caller_identity.c'],
+    ['tests/test_kwin_facade.c', 'kwin_facade.c', 'caller_identity.c', 'kwin_virtual_desktops.c', 'virtual_desktops.c', 'kconfig_file.c'],
     dependencies: [wayland_server, wlroots, systemd],
     c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
     include_directories: include_directories('.'),
   )
   test('kwin-facade', kwin_facade_test, timeout: 60)
+endif
+
+if systemd.found()
+  kwin_input_devices_test = executable(
+    'test-kwin-input-devices',
+    ['tests/test_kwin_input_devices.c', 'kwin_input_devices.c', 'kconfig_file.c', 'input_config.c', 'output_config.c',
+     'output_setups.c', 'caller_identity.c'],
+    dependencies: [wlroots, systemd, libm],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-input-devices', kwin_input_devices_test, timeout: 60)
 endif
 
 input_method_test = executable(
@@ -549,6 +616,61 @@ kconfig_file_test = executable(
 )
 test('kconfig-file', kconfig_file_test, timeout: 30)
 
+# Virtual desktops (tracker #1017, K7): the desktop list, the panel's ext-workspace view of it, and
+# KWin's /VirtualDesktopManager on D-Bus.
+virtual_desktops_test = executable(
+  'test-virtual-desktops',
+  ['tests/test_virtual_desktops.c', 'virtual_desktops.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('virtual-desktops', virtual_desktops_test, timeout: 30)
+
+workspace_client_header = custom_target(
+  'workspace-client-header',
+  input: workspace_xml,
+  output: 'ext-workspace-v1-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+workspace_server_test = executable(
+  'test-workspace-server',
+  ['tests/test_workspace_server.c', 'workspace_server.c', 'virtual_desktops.c', 'kconfig_file.c',
+   workspace_header, workspace_client_header, workspace_code],
+  dependencies: [wayland_server, wayland_client, wlroots],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('workspace-server', workspace_server_test, timeout: 30)
+
+if systemd.found()
+  kwin_virtual_desktops_test = executable(
+    'test-kwin-virtual-desktops',
+    ['tests/test_kwin_virtual_desktops.c', 'kwin_virtual_desktops.c', 'virtual_desktops.c', 'kconfig_file.c'],
+    dependencies: [wlroots, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-virtual-desktops', kwin_virtual_desktops_test, timeout: 60)
+endif
+
+input_method_launch_test = executable(
+  'test-input-method-launch',
+  ['tests/test_input_method_launch.c', 'input_method_launch.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-method-launch', input_method_launch_test, timeout: 30)
+
+input_panel_test = executable(
+  'test-input-panel',
+  ['tests/test_input_panel.c', 'input_panel.c', input_method_server_header, input_method_client_header,
+   input_method_code],
+  dependencies: [wayland_server, wayland_client, wlroots],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-panel', input_panel_test, timeout: 30)
+
 if systemd.found()
   screensaver_host_test = executable(
     'test-screensaver-host',
@@ -558,6 +680,17 @@ if systemd.found()
     include_directories: include_directories('.'),
   )
   test('screensaver-host', screensaver_host_test, timeout: 60)
+endif
+
+if systemd.found()
+  lock_logind_test = executable(
+    'test-lock-logind',
+    ['tests/test_lock_logind.c', 'lock_logind.c'],
+    dependencies: [wayland_server, wlroots, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('lock-logind', lock_logind_test, timeout: 60)
 endif
 
 launch_feedback_test = executable(
@@ -585,3 +718,75 @@ activation_feedback_test = executable(
   include_directories: include_directories('.'),
 )
 test('activation-feedback', activation_feedback_test, timeout: 30)
+
+session_restore_test = executable(
+  'test-session-restore',
+  ['tests/test_session_restore.c', 'session_restore.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('session-restore', session_restore_test, timeout: 60)
+
+tiling_test = executable(
+  'test-tiling',
+  ['tests/test_tiling.c', 'tiling.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('tiling', tiling_test, timeout: 30)
+
+window_options_test = executable(
+  'test-window-options',
+  ['tests/test_window_options.c', 'window_options.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('window-options', window_options_test, timeout: 30)
+
+# Desktop effects (piece F of tracker #1017): KDE's settings, curves, spring and geometry.
+effects_test = executable(
+  'test-effects',
+  ['tests/test_effects.c', 'effects.c', 'kconfig_file.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('effects', effects_test, timeout: 30)
+
+# Piece H (tracker #1017): who may take a screenshot and how the picture is laid out; KWin's /Effects, /Compositor
+# and /Session objects.
+screenshot_policy_test = executable(
+  'test-screenshot-policy',
+  ['tests/test_screenshot_policy.c', 'screenshot_policy.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('screenshot-policy', screenshot_policy_test, timeout: 30)
+if systemd.found()
+  kwin_dbus_objects_test = executable(
+    'test-kwin-dbus-objects',
+    ['tests/test_kwin_dbus_objects.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c'],
+    dependencies: [wlroots, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-dbus-objects', kwin_dbus_objects_test, timeout: 60)
+  kwin_virtual_keyboard_test = executable(
+    'test-kwin-virtual-keyboard-dbus',
+    ['tests/test_kwin_virtual_keyboard_dbus.c', 'kwin_virtual_keyboard_dbus.c'],
+    dependencies: [systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-virtual-keyboard-dbus', kwin_virtual_keyboard_test, timeout: 60)
+endif
+
+screen_edges_test = executable(
+  'test-screen-edges',
+  ['tests/test_screen_edges.c', 'screen_edges.c', 'kconfig_file.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('screen-edges', screen_edges_test, timeout: 30)

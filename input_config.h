@@ -1,12 +1,12 @@
 #pragma once
 
-// Pointer device settings from ${XDG_CONFIG_HOME:-$HOME/.config}/mytop/input.
-// The file format is specified in docs/input-config.md. Every field is
-// tri-state: UNSET leaves the device at its libinput default.
+// Pointer device settings from ${XDG_CONFIG_HOME:-$HOME/.config}/mytop/input,
+// Lavender's own file from before the KDE settings pages worked. The file
+// format is specified in docs/input-config.md. Every field is tri-state: UNSET
+// leaves the device at its default. kwin_input_devices.c reads it as a layer
+// under kcminputrc and applies the result; nothing writes it any more.
 
 #include <stdbool.h>
-
-struct wlr_input_device;
 
 enum input_tri { INPUT_UNSET = -1, INPUT_OFF = 0, INPUT_ON = 1 };
 
@@ -37,6 +37,3 @@ void input_config_defaults(struct input_config *config);
 int input_config_parse(struct input_config *config, const char *text);
 // Defaults plus the user's file, if any.
 void input_config_load(struct input_config *config);
-// Applies the class that matches HANDLE (touchpad or pointer). Does nothing
-// for other devices and when built without libinput.
-void input_config_apply(const struct input_config *config, struct wlr_input_device *handle);

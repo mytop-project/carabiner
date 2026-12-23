@@ -7,12 +7,6 @@
 #include <string.h>
 #include <wlr/util/log.h>
 
-#ifdef MYTOP_HAVE_LIBINPUT
-#include <libinput.h>
-#include <wlr/backend/libinput.h>
-#include <wlr/types/wlr_input_device.h>
-#endif
-
 #include "output_config.h"
 
 static void reset_class(struct input_class_settings *settings) {
@@ -178,85 +172,3 @@ void input_config_load(struct input_config *config) {
     }
     free(text);
 }
-
-#ifdef MYTOP_HAVE_LIBINPUT
-static void log_failed(const char *what, const char *device, enum libinput_config_status status) {
-    if (status != LIBINPUT_CONFIG_STATUS_SUCCESS) {
-        wlr_log(WLR_ERROR, "Could not set %s on %s: %s", what, device, libinput_config_status_to_str(status));
-    }
-}
-
-void input_config_apply(const struct input_config *config, struct wlr_input_device *handle) {
-    if (!wlr_input_device_is_libinput(handle)) {
-        return;
-    }
-    struct libinput_device *dev = wlr_libinput_get_device_handle(handle);
-    if (!dev || !libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_POINTER)) {
-        return;
-    }
-    const char *name = handle->name ? handle->name : "pointer";
-    bool touchpad = libinput_device_config_tap_get_finger_count(dev) > 0;
-    const struct input_class_settings *s = touchpad ? &config->touchpad : &config->pointer;
-
-    if (touchpad && s->tap != INPUT_UNSET) {
-        log_failed("tap-to-click", name, libinput_device_config_tap_set_enabled(dev,
-            s->tap == INPUT_ON ? LIBINPUT_CONFIG_TAP_ENABLED : LIBINPUT_CONFIG_TAP_DISABLED));
-    }
-    if (s->natural_scroll != INPUT_UNSET && libinput_device_config_scroll_has_natural_scroll(dev)) {
-        log_failed("natural scrolling", name,
-            libinput_device_config_scroll_set_natural_scroll_enabled(dev, s->natural_scroll == INPUT_ON));
-    }
-    if (s->has_accel && libinput_device_config_accel_is_available(dev)) {
-        log_failed("pointer speed", name, libinput_device_config_accel_set_speed(dev, s->accel));
-    }
-    if (s->accel_profile != INPUT_ACCEL_UNSET && libinput_device_config_accel_is_available(dev)) {
-        enum libinput_config_accel_profile profile = s->accel_profile == INPUT_ACCEL_FLAT
-            ? LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT : LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE;
-        if (libinput_device_config_accel_get_profiles(dev) & profile) {
-            log_failed("acceleration profile", name, libinput_device_config_accel_set_profile(dev, profile));
-        }
-    }
-    if (s->scroll_method != INPUT_SCROLL_UNSET) {
-        enum libinput_config_scroll_method method = s->scroll_method == INPUT_SCROLL_TWO_FINGER
-            ? LIBINPUT_CONFIG_SCROLL_2FG : s->scroll_method == INPUT_SCROLL_EDGE
-            ? LIBINPUT_CONFIG_SCROLL_EDGE : s->scroll_method == INPUT_SCROLL_BUTTON
-            ? LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN : LIBINPUT_CONFIG_SCROLL_NO_SCROLL;
-        if (method == LIBINPUT_CONFIG_SCROLL_NO_SCROLL || (libinput_device_config_scroll_get_methods(dev) & method)) {
-            log_failed("scroll method", name, libinput_device_config_scroll_set_method(dev, method));
-        }
-    }
-    if (touchpad && s->click_method != INPUT_CLICK_UNSET) {
-        enum libinput_config_click_method method = s->click_method == INPUT_CLICK_FINGERS
-            ? LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER : LIBINPUT_CONFIG_CLICK_METHOD_BUTTON_AREAS;
-        if (libinput_device_config_click_get_methods(dev) & method) {
-            log_failed("click method", name, libinput_device_config_click_set_method(dev, method));
-        }
-    }
-    if (s->disable_while_typing != INPUT_UNSET && libinput_device_config_dwt_is_available(dev)) {
-        log_failed("disable while typing", name, libinput_device_config_dwt_set_enabled(dev,
-            s->disable_while_typing == INPUT_ON ? LIBINPUT_CONFIG_DWT_ENABLED : LIBINPUT_CONFIG_DWT_DISABLED));
-    }
-    if (s->left_handed != INPUT_UNSET && libinput_device_config_left_handed_is_available(dev)) {
-        log_failed("left-handed mode", name,
-            libinput_device_config_left_handed_set(dev, s->left_handed == INPUT_ON));
-    }
-    if (s->middle_emulation != INPUT_UNSET && libinput_device_config_middle_emulation_is_available(dev)) {
-        log_failed("middle-button emulation", name, libinput_device_config_middle_emulation_set_enabled(dev,
-            s->middle_emulation == INPUT_ON ? LIBINPUT_CONFIG_MIDDLE_EMULATION_ENABLED
-                                            : LIBINPUT_CONFIG_MIDDLE_EMULATION_DISABLED));
-    }
-    if (touchpad && s->disable_with_mouse != INPUT_UNSET) {
-        uint32_t modes = libinput_device_config_send_events_get_modes(dev);
-        if (modes & LIBINPUT_CONFIG_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE) {
-            log_failed("disable with external mouse", name, libinput_device_config_send_events_set_mode(dev,
-                s->disable_with_mouse == INPUT_ON ? LIBINPUT_CONFIG_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE
-                                                  : LIBINPUT_CONFIG_SEND_EVENTS_ENABLED));
-        }
-    }
-}
-#else
-void input_config_apply(const struct input_config *config, struct wlr_input_device *handle) {
-    (void)config;
-    (void)handle;
-}
-#endif

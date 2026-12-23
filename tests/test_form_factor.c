@@ -75,8 +75,12 @@ static void settle(void) {
 
 static void test_rules(void) {
     bool available, engaged;
+    // A touchscreen laptop with a touchpad: tablet mode is available, not on (KWin's rule).
     struct form_factor_inputs desktop = {.touch_devices = 1, .pointer_devices = 1};
     form_factor_compute(&desktop, 0, &available, &engaged);
+    CHECK(available && !engaged);
+    struct form_factor_inputs plain = {.pointer_devices = 1};
+    form_factor_compute(&plain, 0, &available, &engaged);
     CHECK(!available && !engaged);
 
     struct form_factor_inputs tablet = {.touch_devices = 1};
@@ -91,11 +95,13 @@ static void test_rules(void) {
     form_factor_compute(&convertible, 0, &available, &engaged);
     CHECK(available && engaged);
 
-    // The override wins both ways.
+    // The Touch Mode setting decides on or off both ways; availability stays the hardware's.
     form_factor_compute(&desktop, MYTOP_FORM_FACTOR_V1_OVERRIDE_ON, &available, &engaged);
     CHECK(available && engaged);
+    form_factor_compute(&plain, MYTOP_FORM_FACTOR_V1_OVERRIDE_ON, &available, &engaged);
+    CHECK(!available && engaged);
     form_factor_compute(&convertible, MYTOP_FORM_FACTOR_V1_OVERRIDE_OFF, &available, &engaged);
-    CHECK(!available && !engaged);
+    CHECK(available && !engaged);
 
     struct form_factor_inputs nothing = {0};
     form_factor_compute(&nothing, 0, &available, &engaged);
@@ -138,20 +144,22 @@ int main(void) {
     inputs.pointer_devices = 1;
     form_factor_set_inputs(module, &inputs);   // a mouse arrives before the debounce ends
     settle();
-    CHECK(!form_factor_available(module) && seen.done_count == 1);
+    // One update for both changes: available (a touchscreen), not engaged (a mouse).
+    CHECK(form_factor_available(module) && !form_factor_engaged(module) && seen.done_count == 2);
+    CHECK(seen.available == 1 && seen.engaged == 0 && profile_callbacks == 0);
     inputs.pointer_devices = 0;
     form_factor_set_inputs(module, &inputs);
     settle();
     CHECK(form_factor_available(module) && form_factor_engaged(module));
     CHECK(seen.available == 1 && seen.engaged == 1 && seen.profile == MYTOP_FORM_FACTOR_V1_PROFILE_TOUCH);
-    CHECK(seen.done_count == 2);
+    CHECK(seen.done_count == 3);
     CHECK(profile_callbacks == 1 && last_profile == FORM_FACTOR_PROFILE_TOUCH);
     CHECK(form_factor_profile(module) == FORM_FACTOR_PROFILE_TOUCH);
 
     // The override forces desktop behaviour; auto returns to the hardware.
     mytop_form_factor_v1_set_override(proxy, MYTOP_FORM_FACTOR_V1_OVERRIDE_OFF);
     harness_pump();
-    CHECK(seen.available == 0 && seen.engaged == 0 && seen.profile == MYTOP_FORM_FACTOR_V1_PROFILE_DESKTOP);
+    CHECK(seen.available == 1 && seen.engaged == 0 && seen.profile == MYTOP_FORM_FACTOR_V1_PROFILE_DESKTOP);
     mytop_form_factor_v1_set_override(proxy, MYTOP_FORM_FACTOR_V1_OVERRIDE_AUTO);
     harness_pump();
     CHECK(seen.engaged == 1 && seen.profile == MYTOP_FORM_FACTOR_V1_PROFILE_TOUCH);

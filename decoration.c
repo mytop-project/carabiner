@@ -287,6 +287,8 @@ static uint32_t state_flags(const struct decoration_state *state) {
     if (state->movable) flags |= RDP_STATE_MOVABLE;
     if (state->resizable) flags |= RDP_STATE_RESIZABLE;
     if (state->modal) flags |= RDP_STATE_MODAL;
+    if (state->keep_above) flags |= RDP_STATE_KEEP_ABOVE;
+    if (state->keep_below) flags |= RDP_STATE_KEEP_BELOW;
     return flags;
 }
 
@@ -1041,7 +1043,8 @@ static bool same_state(const struct decoration_state *a, const struct decoration
     return a->width == b->width && a->height == b->height && a->scale == b->scale && a->active == b->active
         && a->maximized == b->maximized && a->fullscreen == b->fullscreen && a->closeable == b->closeable
         && a->maximizable == b->maximizable && a->minimizable == b->minimizable && a->movable == b->movable
-        && a->resizable == b->resizable && a->modal == b->modal && a->adjacent_edges == b->adjacent_edges;
+        && a->resizable == b->resizable && a->modal == b->modal && a->adjacent_edges == b->adjacent_edges
+        && a->keep_above == b->keep_above && a->keep_below == b->keep_below;
 }
 
 void decoration_set_state(struct decoration *decoration, const struct decoration_state *state) {
