@@ -32,8 +32,6 @@
 #include <pixman.h>
 #include <time.h>
 #include <wlr/interfaces/wlr_ext_image_capture_source_v1.h>
-#include <wlr/render/drm_format_set.h>
-#include <wlr/render/pass.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
@@ -445,78 +443,88 @@ static void add_surface_extent(struct wlr_surface *surface, int sx, int sy, void
 }
 
 struct draw_context {
-    struct wlr_render_pass *pass;
+    pixman_image_t *target;
     int origin_x, origin_y;
     double scale;
+    bool failed;
 };
 
+// Copies one surface's pixels (its viewport's part of the buffer) and composites them, scaled, onto the target.
 static void draw_surface(struct wlr_surface *surface, int sx, int sy, void *data) {
     struct draw_context *context = data;
     struct wlr_texture *texture = wlr_surface_get_texture(surface);
     if (!texture || surface->current.width <= 0 || surface->current.height <= 0) return;
     struct wlr_fbox source;
     wlr_surface_get_buffer_source_box(surface, &source);
+    int src_x = (int)floor(source.x), src_y = (int)floor(source.y);
+    int src_w = (int)ceil(source.width), src_h = (int)ceil(source.height);
+    if (src_x < 0) src_x = 0;
+    if (src_y < 0) src_y = 0;
+    if (src_x + src_w > (int)texture->width) src_w = (int)texture->width - src_x;
+    if (src_y + src_h > (int)texture->height) src_h = (int)texture->height - src_y;
+    if (src_w <= 0 || src_h <= 0 || src_w > SHOT_MAX_SIDE || src_h > SHOT_MAX_SIDE) return;
+    uint32_t *pixels = malloc((size_t)src_w * (size_t)src_h * 4);
+    if (!pixels) {
+        context->failed = true;
+        return;
+    }
+    if (!wlr_texture_read_pixels(texture, &(struct wlr_texture_read_pixels_options){
+            .data = pixels,
+            .format = DRM_FORMAT_ARGB8888,
+            .stride = (uint32_t)src_w * 4,
+            .src_box = {.x = src_x, .y = src_y, .width = src_w, .height = src_h},
+        })) {
+        free(pixels);
+        context->failed = true;
+        return;
+    }
+    pixman_image_t *image = pixman_image_create_bits(PIXMAN_a8r8g8b8, src_w, src_h, pixels, src_w * 4);
     const int x1 = (int)lround((sx - context->origin_x) * context->scale);
     const int y1 = (int)lround((sy - context->origin_y) * context->scale);
     const int x2 = (int)lround((sx - context->origin_x + surface->current.width) * context->scale);
     const int y2 = (int)lround((sy - context->origin_y + surface->current.height) * context->scale);
-    wlr_render_pass_add_texture(context->pass, &(struct wlr_render_texture_options){
-        .texture = texture,
-        .src_box = source,
-        .dst_box = {.x = x1, .y = y1, .width = x2 - x1, .height = y2 - y1},
-        .transform = surface->current.transform,
-        .filter_mode = WLR_SCALE_FILTER_BILINEAR,
-        .blend_mode = WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
-    });
+    // A buffer with a transform (rare for windows) is drawn untransformed, stretched to the surface's size.
+    if (image && x2 > x1 && y2 > y1) {
+        pixman_transform_t transform;
+        pixman_transform_init_scale(&transform, pixman_double_to_fixed((double)src_w / (x2 - x1)),
+            pixman_double_to_fixed((double)src_h / (y2 - y1)));
+        pixman_image_set_transform(image, &transform);
+        pixman_image_set_filter(image, PIXMAN_FILTER_BILINEAR, NULL, 0);
+        pixman_image_composite32(PIXMAN_OP_OVER, image, NULL, context->target, 0, 0, 0, 0, x1, y1, x2 - x1, y2 - y1);
+    }
+    if (image) pixman_image_unref(image);
+    free(pixels);
 }
 
-// Draws the window's surfaces, and nothing else, into an offscreen buffer and copies it into the helper's
-// shared-memory buffer.
+// Draws the window's surfaces, and nothing else, straight into the helper's shared-memory buffer.
 static bool draw_window(struct kwin_screenshot *screenshot, struct wlr_buffer *target) {
     struct shot_request *request = screenshot->running;
     if (!request || !request->surface || !request->surface->mapped) return false;
     const int width = (int)screenshot->window_source.width, height = (int)screenshot->window_source.height;
     if (!target || target->width != width || target->height != height) return false;
-    const struct wlr_drm_format *format = wlr_drm_format_set_get(
-        wlr_renderer_get_render_formats(screenshot->host.renderer), DRM_FORMAT_ARGB8888);
-    if (!format) return false;
-    struct wlr_buffer *offscreen = wlr_allocator_create_buffer(screenshot->host.allocator, width, height, format);
-    if (!offscreen) return false;
+    void *pixels = NULL;
+    uint32_t pixel_format = 0;
+    size_t stride = 0;
+    if (!wlr_buffer_begin_data_ptr_access(target, WLR_BUFFER_DATA_PTR_ACCESS_WRITE, &pixels, &pixel_format,
+            &stride)) {
+        return false;
+    }
     bool ok = false;
-    struct wlr_render_pass *pass = wlr_renderer_begin_buffer_pass(screenshot->host.renderer, offscreen, NULL);
-    if (pass) {
-        wlr_render_pass_add_rect(pass, &(struct wlr_render_rect_options){
-            .box = {.width = width, .height = height},
-            .color = {0, 0, 0, 0},
-            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
-        });
+    if (pixel_format == DRM_FORMAT_ARGB8888 && stride == (size_t)width * 4) {
+        memset(pixels, 0, stride * (size_t)height);
         struct draw_context context = {
-            .pass = pass,
+            .target = pixman_image_create_bits(PIXMAN_a8r8g8b8, width, height, pixels, (int)stride),
             .origin_x = screenshot->window_origin_x,
             .origin_y = screenshot->window_origin_y,
             .scale = screenshot->window_scale,
         };
-        wlr_surface_for_each_surface(request->surface, draw_surface, &context);
-        ok = wlr_render_pass_submit(pass);
+        if (context.target) {
+            wlr_surface_for_each_surface(request->surface, draw_surface, &context);
+            pixman_image_unref(context.target);
+            ok = !context.failed;
+        }
     }
-    struct wlr_texture *drawn = ok ? wlr_texture_from_buffer(screenshot->host.renderer, offscreen) : NULL;
-    ok = false;
-    void *pixels = NULL;
-    uint32_t pixel_format = 0;
-    size_t stride = 0;
-    if (drawn && wlr_buffer_begin_data_ptr_access(target, WLR_BUFFER_DATA_PTR_ACCESS_WRITE, &pixels, &pixel_format,
-            &stride)) {
-        ok = pixel_format == DRM_FORMAT_ARGB8888 && stride == (size_t)width * 4
-            && wlr_texture_read_pixels(drawn, &(struct wlr_texture_read_pixels_options){
-                .data = pixels,
-                .format = pixel_format,
-                .stride = (uint32_t)stride,
-                .src_box = {.width = width, .height = height},
-            });
-        wlr_buffer_end_data_ptr_access(target);
-    }
-    if (drawn) wlr_texture_destroy(drawn);
-    wlr_buffer_drop(offscreen);
+    wlr_buffer_end_data_ptr_access(target);
     return ok;
 }
 
@@ -1057,7 +1065,7 @@ bool kwin_screenshot_filter_global(const struct kwin_screenshot *screenshot, con
 }
 
 struct kwin_screenshot *kwin_screenshot_create(const struct kwin_screenshot_host *host) {
-    if (!host || !host->display || !host->renderer || !host->allocator || !host->helper || host->helper[0] != '/'
+    if (!host || !host->display || !host->renderer || !host->helper || host->helper[0] != '/'
             || !host->locked || !host->screens || !host->active_screen || !host->active_window
             || !host->window_for_surface) {
         return NULL;

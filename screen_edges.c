@@ -1,11 +1,16 @@
 #include "screen_edges.h"
 
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 #include "kconfig_file.h"
+
+// Rounds down without libm, so anything linking this file needs no -lm.
+static int floor_int(double value) {
+    const int whole = (int)value;
+    return value < whole ? whole - 1 : whole;
+}
 
 // KWin's DISTANCE_RESET (screenedge.cpp): moving this far (Manhattan) from where an edge was hit starts over.
 #define DISTANCE_RESET 30
@@ -290,7 +295,7 @@ static bool can_activate(struct screen_edges *edges, struct screen_edge_zone *zo
 struct screen_edges_result screen_edges_motion(struct screen_edges *edges, const struct screen_edges_input *input) {
     struct screen_edges_result result = {.action = SCREEN_EDGE_ACTION_NONE, .edge = SCREEN_EDGE_NONE};
     const struct screen_edges_config *c = &edges->config;
-    const int x = (int)floor(input->x), y = (int)floor(input->y);
+    const int x = floor_int(input->x), y = floor_int(input->y);
     // Edge::activatesForPointer and isBlocked: nothing while a button is held or a window is being moved, and
     // nothing over a fullscreen window unless asked for.
     const bool blocked = input->button_pressed || input->moving_window
