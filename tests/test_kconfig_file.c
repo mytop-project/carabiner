@@ -78,6 +78,22 @@ int main(void) {
     CHECK(kconfig_file_value(path, "NightColor", "Active", value, sizeof(value)) && !strcmp(value, "true"));
     // A value with a newline would add a line of its own: refused.
     CHECK(!kconfig_file_set_value(path, "Input", "TabletMode", "on\n[Wayland]"));
+    // Taking a key out: only that group, locale variants too, other lines kept.
+    CHECK(same(kconfig_text_without_value("[Desktops]\nName_2=Work\nName_2[de]=Arbeit\nNumber=3\n[Other]\nName_2=x\n",
+        "Desktops", "Name_2"), "[Desktops]\nNumber=3\n[Other]\nName_2=x\n"));
+    CHECK(same(kconfig_text_without_value("[Desktops]\nNumber=3", "Desktops", "Name_2"), "[Desktops]\nNumber=3"));
+    CHECK(same(kconfig_text_without_value(NULL, "Desktops", "Name_2"), ""));
+    // Whole-file read and write keep what the other helpers wrote.
+    char *whole = kconfig_file_read(path);
+    CHECK(whole && strstr(whole, "TabletMode=off"));
+    char *changed = whole ? kconfig_text_with_value(whole, "Desktops", "Number", "4") : NULL;
+    CHECK(changed && kconfig_file_write(path, changed));
+    CHECK(kconfig_file_value(path, "Desktops", "Number", value, sizeof(value)) && !strcmp(value, "4"));
+    CHECK(kconfig_file_value(path, "Input", "TabletMode", value, sizeof(value)) && !strcmp(value, "off"));
+    CHECK(stat(path, &info) == 0 && (info.st_mode & 0777) == 0600);
+    free(whole);
+    free(changed);
+    CHECK(!kconfig_file_read("/nonexistent/kwinrc"));
     unlink(path);
     rmdir(dir);
     return failures ? 1 : 0;

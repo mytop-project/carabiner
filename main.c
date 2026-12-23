@@ -115,6 +115,7 @@
 #include "direct_logind.h"
 #include "sleep_logind.h"
 #include "sleep_veil.h"
+#include "virtual_desktops.h"
 #include "workspace_server.h"
 #include "window_switcher.h"
 #include <wlr/types/wlr_buffer.h>
@@ -393,6 +394,10 @@ struct server {
     struct wl_global *shell_lock_global;
     struct wl_list shell_lock_resources;
     struct workspace_server *workspaces;
+    // Virtual desktops (tracker #1017, K7): `workspace` and each window's `workspace` are positions in this list.
+    struct virtual_desktops *desktops;
+    struct virtual_desktops_listener desktops_listener;
+    struct kwin_virtual_desktops *desktops_dbus;
     struct wlr_foreign_toplevel_manager_v1 *taskbar;
     struct wlr_session_lock_v1 *lock;
     bool locked, lock_acknowledged, untracked_output;
@@ -2069,7 +2074,7 @@ static bool panel_owns_on_demand_focus(const struct server *server) {
 static void select_workspace(struct server *server, unsigned workspace, bool move_window) {
     cancel_switcher(server);
     if (server->locked || (server->focused_layer && (move_window || !panel_owns_on_demand_focus(server))) ||
-            workspace >= WORKSPACE_COUNT
+            workspace >= virtual_desktops_count(server->desktops)
             || workspace == server->workspace) {
         return;
     }
@@ -2094,7 +2099,7 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
     revoke_activation_tokens(server);
     finish_window_grab(server);
     raise_fullscreen(server, NULL);
-    workspace_server_set_active(server->workspaces, workspace);
+    virtual_desktops_set_current(server->desktops, workspace);
     wlr_seat_pointer_end_grab(server->seat);
     wlr_seat_keyboard_end_grab(server->seat);
     server->focused_layer = NULL;
@@ -2112,6 +2117,40 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
 
 static void activate_panel_workspace(void *data, unsigned workspace) {
     select_workspace(data, workspace, false);
+}
+
+// A desktop added before others moves their windows' positions up by one (tracker #1017, K7).
+static void desktop_created(void *data, unsigned position) {
+    struct server *server = data;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->workspace >= position) window->workspace++;
+    }
+    server->workspace = virtual_desktops_current(server->desktops);
+}
+
+// A removed desktop's windows go where KWin's Workspace puts them: the desktop that took its
+// place, or the last one. When it was the current desktop, that one becomes current too, so its
+// windows stay in view.
+static void desktop_removed(void *data, unsigned position, const char *id) {
+    (void)id;
+    struct server *server = data;
+    const unsigned fallback = virtual_desktops_fallback(server->desktops, position);
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->workspace == position) window->workspace = fallback;
+        else if (window->workspace > position) window->workspace--;
+    }
+    const unsigned current = virtual_desktops_current(server->desktops);
+    if (current == server->workspace && position != current) return;
+    server->workspace = current;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
+        update_window_suspension(window);
+    }
+    sync_taskbar_windows(server);
+    update_idle_inhibition(server);
+    restore_focus(server);
 }
 
 static void focus_lock_surface(struct server *server, struct wlr_surface *preferred) {
@@ -8429,6 +8468,7 @@ static void facade_reconfigure(void *data) {
     }
     nightlight_reload(server);
     nightlight_apply(server, false);
+    virtual_desktops_reload_settings(server->desktops);
 }
 
 // Show desktop (the panel's Show Desktop button): every window on this
@@ -8846,12 +8886,25 @@ int main(int argc, char *argv[]) {
         wlr_log(WLR_ERROR, "Could not set up screenshots; the Print key stays off");
         server.screenshot_tool = NULL;
     }
+    // Kept in kwinrc [Desktops], shared with KDE on the same install.
+    char desktops_config[4096];
+    server.desktops = virtual_desktops_create(kconfig_config_path("kwinrc", desktops_config, sizeof(desktops_config))
+        ? desktops_config : NULL);
+    if (!server.desktops) {
+        wlr_log(WLR_ERROR, "Could not set up virtual desktops");
+        goto cleanup;
+    }
+    server.desktops_listener = (struct virtual_desktops_listener){
+        .data = &server, .created = desktop_created, .removed = desktop_removed};
+    virtual_desktops_add_listener(server.desktops, &server.desktops_listener);
+    server.desktops_dbus = kwin_virtual_desktops_create(server.desktops,
+        &(struct kwin_virtual_desktops_host){.data = &server, .activate = activate_panel_workspace});
     if (server.panel || server.private_desktop_session) {
         server.taskbar = wlr_foreign_toplevel_manager_v1_create(server.display);
         if (!server.taskbar) {
             wlr_log(WLR_ERROR, "Could not create the panel taskbar interface");
         }
-        server.workspaces = workspace_server_create(server.display, WORKSPACE_COUNT,
+        server.workspaces = workspace_server_create(server.display, server.desktops,
             activate_panel_workspace, &server);
         if (!server.workspaces) {
             wlr_log(WLR_ERROR, "Could not create the panel workspace interface");
@@ -8967,6 +9020,7 @@ int main(int argc, char *argv[]) {
             .displays_capture = facade_displays_capture,
             .display_lid_disabled = facade_display_lid_disabled,
             .reconfigure = facade_reconfigure,
+            .virtual_desktops = server.desktops_dbus,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
         nightlight_reload(&server);
@@ -9253,6 +9307,7 @@ cleanup:
         }
     }
     workspace_server_destroy(server.workspaces);
+    server.workspaces = NULL;
     if (listening) {
         wl_list_remove(&server.new_output.link);
         wl_list_remove(&server.new_input.link);
@@ -9300,6 +9355,10 @@ cleanup:
     }
     kwin_facade_destroy(server.kwin_facade);
     server.kwin_facade = NULL;
+    kwin_virtual_desktops_destroy(server.desktops_dbus);
+    server.desktops_dbus = NULL;
+    virtual_desktops_destroy(server.desktops);
+    server.desktops = NULL;
     screensaver_host_destroy(server.screensaver);
     server.screensaver = NULL;
     // Input devices are destroyed later and still call into the form factor.

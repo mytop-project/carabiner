@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <wayland-server-core.h>
 
+#include "kwin_virtual_desktops.h"
 #include "nightlight.h"
 #include "output_management.h"
 
@@ -63,6 +64,9 @@ struct kwin_facade_callbacks {
     void (*caller_rules_foreach)(void *data, void (*fn)(void *fn_data, const char *exe, const char *call),
         void *fn_data);
     bool (*caller_rules_revoke)(void *data, const char *exe, const char *call);
+    // /VirtualDesktopManager (kwin_virtual_desktops.h), put on this bus; changes are allowed to the same
+    // sender as displays_authorized. Optional.
+    struct kwin_virtual_desktops *virtual_desktops;
 };
 
 struct kwin_facade;

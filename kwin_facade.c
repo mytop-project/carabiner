@@ -370,6 +370,10 @@ static bool displays_sender_allowed(struct kwin_facade *facade, sd_bus_message *
     return settings_sender_allowed(facade, m, "A display change");
 }
 
+static bool desktops_sender_allowed(void *data, void *m) {
+    return settings_sender_allowed(data, m, "A virtual desktop change");
+}
+
 // Reads a(sa{sv}) into requests. Unknown keys are an error, so a typo is never silently ignored.
 static int read_requests(sd_bus_message *m, struct output_management_request *requests, size_t *count) {
     *count = 0;
@@ -863,6 +867,9 @@ struct kwin_facade *kwin_facade_create_on_bus(struct wl_event_loop *loop, void *
         kwin_facade_destroy(facade);
         return NULL;
     }
+    if (kwin_virtual_desktops_attach(facade->callbacks.virtual_desktops, facade->bus, desktops_sender_allowed, facade) < 0) {
+        wlr_log(WLR_ERROR, "Could not serve /VirtualDesktopManager on the session bus");
+    }
     bus_call_log_init(&facade->call_log, KWIN_SERVICE, facade->bus, &facade->call_log_slot);
     facade->source = wl_event_loop_add_fd(loop, sd_event_get_fd(facade->event), WL_EVENT_READABLE, bus_ready, facade);
     if (!facade->source) {
@@ -919,6 +926,7 @@ void kwin_facade_destroy(struct kwin_facade *facade) {
     sd_bus_slot_unref(facade->carabiner_slot);
     sd_bus_slot_unref(facade->displays_slot);
     sd_bus_slot_unref(facade->rules_slot);
+    kwin_virtual_desktops_detach(facade->callbacks.virtual_desktops);
     if (facade->revert_timer) wl_event_source_remove(facade->revert_timer);
     free(facade->revert_requests);
     for (size_t i = 0; i < facade->inhibition_count; i++) {

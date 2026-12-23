@@ -268,7 +268,7 @@ launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rai
 
 executable(
   'mytop-compositor',
-  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c', 'virtual_desktops.c', 'kwin_virtual_desktops.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
@@ -433,7 +433,7 @@ test('trusted-prompt', trusted_prompt_test, timeout: 30)
 if systemd.found()
   kwin_facade_test = executable(
     'test-kwin-facade',
-    ['tests/test_kwin_facade.c', 'kwin_facade.c', 'caller_identity.c'],
+    ['tests/test_kwin_facade.c', 'kwin_facade.c', 'caller_identity.c', 'kwin_virtual_desktops.c', 'virtual_desktops.c', 'kconfig_file.c'],
     dependencies: [wayland_server, wlroots, systemd],
     c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
     include_directories: include_directories('.'),
@@ -520,6 +520,43 @@ kconfig_file_test = executable(
   include_directories: include_directories('.'),
 )
 test('kconfig-file', kconfig_file_test, timeout: 30)
+
+# Virtual desktops (tracker #1017, K7): the desktop list, the panel's ext-workspace view of it, and
+# KWin's /VirtualDesktopManager on D-Bus.
+virtual_desktops_test = executable(
+  'test-virtual-desktops',
+  ['tests/test_virtual_desktops.c', 'virtual_desktops.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('virtual-desktops', virtual_desktops_test, timeout: 30)
+
+workspace_client_header = custom_target(
+  'workspace-client-header',
+  input: workspace_xml,
+  output: 'ext-workspace-v1-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+workspace_server_test = executable(
+  'test-workspace-server',
+  ['tests/test_workspace_server.c', 'workspace_server.c', 'virtual_desktops.c', 'kconfig_file.c',
+   workspace_header, workspace_client_header, workspace_code],
+  dependencies: [wayland_server, wayland_client, wlroots],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('workspace-server', workspace_server_test, timeout: 30)
+
+if systemd.found()
+  kwin_virtual_desktops_test = executable(
+    'test-kwin-virtual-desktops',
+    ['tests/test_kwin_virtual_desktops.c', 'kwin_virtual_desktops.c', 'virtual_desktops.c', 'kconfig_file.c'],
+    dependencies: [wlroots, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-virtual-desktops', kwin_virtual_desktops_test, timeout: 60)
+endif
 
 input_method_launch_test = executable(
   'test-input-method-launch',
