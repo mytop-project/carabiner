@@ -278,6 +278,7 @@ executable(
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    'lock_logind.c',
    'kwin_input_devices.c',
+   'screenshot_policy.c', 'kwin_screenshot.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c',
    'input_method_launch.c',
    'input_method_v1.c', input_method_server_header, input_method_code,
    'effects.c', 'effects_scene.c',
@@ -318,7 +319,7 @@ cairo_dep = dependency('cairo')
 executable(
   'mytop-screenshot',
   ['tools/mytop-screenshot.c'] + screenshot_client_headers,
-  dependencies: [wayland_client, cairo_dep],
+  dependencies: [wayland_client, cairo_dep, libm],
   install: true,
   install_dir: get_option('libexecdir'),
 )
@@ -612,3 +613,24 @@ effects_test = executable(
   include_directories: include_directories('.'),
 )
 test('effects', effects_test, timeout: 30)
+
+# Piece H (tracker #1017): who may take a screenshot and how the picture is laid out; KWin's /Effects, /Compositor
+# and /Session objects.
+screenshot_policy_test = executable(
+  'test-screenshot-policy',
+  ['tests/test_screenshot_policy.c', 'screenshot_policy.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('screenshot-policy', screenshot_policy_test, timeout: 30)
+if systemd.found()
+  kwin_dbus_objects_test = executable(
+    'test-kwin-dbus-objects',
+    ['tests/test_kwin_dbus_objects.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c'],
+    dependencies: [wlroots, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-dbus-objects', kwin_dbus_objects_test, timeout: 60)
+endif

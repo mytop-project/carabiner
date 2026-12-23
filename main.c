@@ -34,6 +34,7 @@
 #endif
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/render/pixman.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
@@ -97,6 +98,10 @@
 #include "input_config.h"
 #include "kwin_facade.h"
 #include "kwin_input_devices.h"
+#include "kwin_compositor_dbus.h"
+#include "kwin_effects_dbus.h"
+#include "kwin_screenshot.h"
+#include "kwin_session_dbus.h"
 #include "screensaver_host.h"
 #include "lock_logind.h"
 #include "auto_rotate.h"
@@ -313,6 +318,11 @@ struct server {
     char caller_rules_path[4096]; // where "Allow always" answers are kept between sessions; empty when unknown
     struct kwin_facade *kwin_facade;
     struct kwin_input_devices *input_devices;
+    // KWin's /Effects, /Compositor and /Session objects and its screenshot service (tracker #1017, piece H).
+    struct kwin_effects_dbus *kwin_effects;
+    struct kwin_compositor_dbus *kwin_compositor;
+    struct kwin_session_dbus *kwin_session;
+    struct kwin_screenshot *kwin_screenshot;
     struct screensaver_host *screensaver;
     struct lock_logind *lock_logind;
     bool screensaver_inhibited;
@@ -7526,6 +7536,10 @@ static bool compartment_view_global(const struct wl_global *global) {
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
+    bool screenshot_visible = false;
+    if (kwin_screenshot_filter_global(server->kwin_screenshot, client, global, &screenshot_visible)) {
+        return screenshot_visible;
+    }
     for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
         if (client == server->compartment_views[i].client) {
             return compartment_view_global(global);
@@ -8945,9 +8959,132 @@ static enum kglobalaccel_access accel_access(void *data, const struct caller_ide
 }
 
 // The KWin input device objects (kwin_input_devices.h) live on the facade's bus.
+static const char *renderer_name(struct wlr_renderer *renderer) {
+    // Carabiner renders with GLES2 or, without a GPU, pixman; a Vulkan renderer would also be reported as "gles".
+    if (renderer && wlr_renderer_is_pixman(renderer)) return "pixman";
+    return "gles2";
+}
+
 static void facade_bus_attached(void *data, void *bus) {
     struct server *server = data;
     kwin_input_devices_attach_bus(server->input_devices, bus);
+    // Piece H's objects live exactly as long as the facade's bus.
+    kwin_effects_dbus_destroy(server->kwin_effects);
+    kwin_compositor_dbus_destroy(server->kwin_compositor);
+    kwin_session_dbus_destroy(server->kwin_session);
+    server->kwin_effects = NULL;
+    server->kwin_compositor = NULL;
+    server->kwin_session = NULL;
+    if (bus) {
+        server->kwin_effects = kwin_effects_dbus_create(bus);
+        server->kwin_compositor = kwin_compositor_dbus_create(bus, renderer_name(server->renderer));
+        server->kwin_session = kwin_session_dbus_create(bus);
+    }
+}
+
+// org.kde.kwin.Effects answers from piece F's effects (effects.h, effects_scene.h).
+static size_t effects_provider_list(void *data, const char **names, size_t max) {
+    (void)data;
+    return effects_list(names, max);
+}
+
+static bool effects_provider_is_loaded(void *data, const char *name) {
+    const struct server *server = data;
+    enum effect_id id;
+    return server->effects && effects_id_from_name(name, &id) && effects_scene_is_loaded(server->effects, id);
+}
+
+static bool effects_provider_load(void *data, const char *name) {
+    struct server *server = data;
+    enum effect_id id;
+    if (!server->effects || !effects_id_from_name(name, &id)) return false;
+    effects_scene_set_loaded(server->effects, id, true);
+    kwin_effects_dbus_changed();
+    return effects_scene_is_loaded(server->effects, id);
+}
+
+static void effects_provider_unload(void *data, const char *name) {
+    struct server *server = data;
+    enum effect_id id;
+    if (!server->effects || !effects_id_from_name(name, &id)) return;
+    effects_scene_set_loaded(server->effects, id, false);
+    kwin_effects_dbus_changed();
+}
+
+static void effects_provider_reconfigure(void *data, const char *name) {
+    (void)name;
+    struct server *server = data;
+    // KWin re-reads one effect's settings; Lavender's effects read theirs together.
+    if (server->effects) effects_scene_reload(server->effects);
+}
+
+// ScreenShot2's view of the desktop.
+static bool screenshot_locked(void *data) {
+    const struct server *server = data;
+    return server->locked;
+}
+
+static size_t screenshot_screens(void *data, struct shot_screen *out, size_t max) {
+    struct server *server = data;
+    size_t count = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (count == max) break;
+        if (!output->handle->enabled) continue;
+        struct wlr_box box;
+        wlr_output_layout_get_box(server->layout, output->handle, &box);
+        if (wlr_box_empty(&box)) continue;
+        out[count++] = (struct shot_screen){
+            .name = output->handle->name,
+            .box = {box.x, box.y, box.width, box.height},
+            .scale = output->handle->scale,
+        };
+    }
+    return count;
+}
+
+static const char *screenshot_active_screen(void *data) {
+    return facade_active_output_name(data);
+}
+
+static bool screenshot_fill_window(struct server *server, struct window *window, struct kwin_screenshot_window *out) {
+    if (!window || !window->surface || !window->surface->mapped || window->minimized || !window_visible(window)) {
+        return false;
+    }
+    const struct window_identity identity = window->ops->get_identity(window);
+    const struct wlr_box box = window_layout_box(window);
+    double scale = 1.0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        struct wlr_box output_box, overlap;
+        if (!output->handle->enabled) continue;
+        wlr_output_layout_get_box(server->layout, output->handle, &output_box);
+        if (wlr_box_intersection(&overlap, &box, &output_box) && output->handle->scale > scale) {
+            scale = output->handle->scale;
+        }
+    }
+    *out = (struct kwin_screenshot_window){
+        .surface = window->surface,
+        .xdg = window->handle ? window->handle->base : NULL,
+        .title = identity.title,
+        .app_id = identity.app_id,
+        .scale = scale,
+    };
+    return true;
+}
+
+static bool screenshot_active_window(void *data, struct kwin_screenshot_window *out) {
+    struct server *server = data;
+    return screenshot_fill_window(server, keyboard_focused_window(server), out);
+}
+
+static bool screenshot_window_for_surface(void *data, struct wlr_surface *surface, struct kwin_screenshot_window *out) {
+    struct server *server = data;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->surface == surface) return screenshot_fill_window(server, window, out);
+    }
+    return false;
 }
 
 // org.mytop.Carabiner.Displays: only the settings program this compositor started may change displays.
@@ -9648,6 +9785,32 @@ int main(int argc, char *argv[]) {
             .bus_attached = facade_bus_attached,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
+        if (server.kwin_facade) {
+            const struct kwin_effects_provider effects_provider = {
+                .data = &server,
+                .list = effects_provider_list,
+                .is_loaded = effects_provider_is_loaded,
+                .load = effects_provider_load,
+                .unload = effects_provider_unload,
+                .reconfigure = effects_provider_reconfigure,
+            };
+            kwin_effects_dbus_set_provider(&effects_provider);
+            const char *screenshot_helper = access("/usr/libexec/mytop-screenshot", X_OK) == 0
+                ? "/usr/libexec/mytop-screenshot" : server.screenshot_tool;
+            const struct kwin_screenshot_host screenshot_host = {
+                .data = &server,
+                .display = server.display,
+                .renderer = server.renderer,
+                .allocator = server.allocator,
+                .helper = screenshot_helper,
+                .locked = screenshot_locked,
+                .screens = screenshot_screens,
+                .active_screen = screenshot_active_screen,
+                .active_window = screenshot_active_window,
+                .window_for_surface = screenshot_window_for_surface,
+            };
+            server.kwin_screenshot = kwin_screenshot_create(&screenshot_host);
+        }
         nightlight_reload(&server);
         window_policy_reload(&server);
         server.nightlight_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.display), nightlight_tick, &server);
@@ -9989,6 +10152,9 @@ cleanup:
     if (server.battery_timer) {
         wl_event_source_remove(server.battery_timer);
     }
+    kwin_screenshot_destroy(server.kwin_screenshot);
+    server.kwin_screenshot = NULL;
+    kwin_effects_dbus_set_provider(NULL);
     kwin_facade_destroy(server.kwin_facade);
     server.kwin_facade = NULL;
     screensaver_host_destroy(server.screensaver);
