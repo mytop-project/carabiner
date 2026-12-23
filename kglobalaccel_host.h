@@ -76,6 +76,13 @@ void kglobalaccel_host_set_trace(struct kglobalaccel_host *host, bool trace);
 // True when at least one action holds a key, so the caller can skip key work.
 bool kglobalaccel_host_active(const struct kglobalaccel_host *host);
 
+// A pointer button, a scroll, or a key the compositor kept for itself: a modifier held now is no longer
+// pressed alone (kglobalacceld's pointerPressed and axisTriggered), so releasing it fires nothing.
+void kglobalaccel_host_cancel_modifier_only(struct kglobalaccel_host *host);
+// True when a registered action's key is exactly these modifiers pressed alone (KGLOBALACCEL_MOD_* mask),
+// for example plasmashell's "Activate Application Launcher" on Meta.
+bool kglobalaccel_host_holds_modifier_only(const struct kglobalaccel_host *host, uint32_t modifier);
+
 typedef void (*kglobalaccel_internal_fn)(void *data);
 
 // An action the compositor answers itself, as KWin owns components such as "KDE Keyboard Layout Switcher":

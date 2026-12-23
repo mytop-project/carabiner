@@ -6026,6 +6026,11 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
 static bool super_launcher_released(struct device *device, const struct wlr_keyboard_key_event *event) {
     struct server *server = device->server;
     if (!server->super_launcher_shortcut || !server->launcher || server->locked) return false;
+    // A registered modifier-only shortcut on Meta (plasmashell's launcher) answers the tap instead.
+    if (kglobalaccel_host_holds_modifier_only(server->kglobalaccel, KGLOBALACCEL_MOD_LOGO)) {
+        server->super_tap_device = NULL;
+        return false;
+    }
 
     if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
         const bool tapped = server->super_tap_device == device && server->super_tap_key == event->keycode;
@@ -6081,8 +6086,22 @@ static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyb
     const xkb_layout_index_t layout = xkb_state_key_get_layout(keyboard->xkb_state, code);
     const xkb_keysym_t *symbols = NULL;
     const int count = xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, layout, 0, &symbols);
-    const uint32_t keysym = count > 0 ? symbols[0] : 0;
+    uint32_t keysym = count > 0 ? symbols[0] : 0;
     const uint32_t held = wlr_keyboard_get_modifiers(keyboard);
+    // QXkbCommon::lookupLatinKeysym: with Ctrl, Alt or Meta held on a non-latin layout, the first other layout
+    // with a latin symbol on this key names the shortcut, so Meta+Alt+K still switches from a Cyrillic layout.
+    if (keysym > 0xff && !kglobalaccel_qt_key_from_keysym(keysym)
+            && (held & (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO))) {
+        const xkb_layout_index_t layouts = xkb_keymap_num_layouts_for_key(keyboard->keymap, code);
+        for (xkb_layout_index_t other = 0; other < layouts; other++) {
+            const xkb_keysym_t *latin = NULL;
+            if (other != layout && xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, other, 0, &latin) == 1
+                    && latin[0] <= 0xff) {
+                keysym = latin[0];
+                break;
+            }
+        }
+    }
     uint32_t modifiers = 0;
     if (held & WLR_MODIFIER_SHIFT) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_SHIFT;
     if (held & WLR_MODIFIER_CTRL) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_CTRL;
@@ -6112,6 +6131,13 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     // Shortcuts can change focus, so the new client needs this keyboard's state.
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     struct server *server = device->server;
+    if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_LEFTMETA
+            && event->keycode != KEY_RIGHTMETA && event->keycode != KEY_LEFTSHIFT && event->keycode != KEY_RIGHTSHIFT
+            && event->keycode != KEY_LEFTCTRL && event->keycode != KEY_RIGHTCTRL && event->keycode != KEY_LEFTALT
+            && event->keycode != KEY_RIGHTALT) {
+        // Any other key, even one the compositor keeps (Meta+Left), means Meta was not tapped alone.
+        kglobalaccel_host_cancel_modifier_only(server->kglobalaccel);
+    }
     if (prompt_key(server, keyboard, event)) return;
     if (server->switcher_device && (server->switcher_device != device
             || (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_TAB
@@ -7249,6 +7275,7 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     note_input_activity(server);
     server->last_input_touch = false;
     struct wlr_pointer_button_event *event = data;
+    kglobalaccel_host_cancel_modifier_only(server->kglobalaccel); // Meta+click is not a Meta tap
     if (prompt_up(server)) {
         if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && event->button == BTN_LEFT) {
             prompt_press(server, server->cursor->x, server->cursor->y);
@@ -7307,6 +7334,7 @@ static void cursor_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, axis);
     note_input_activity(server);
     struct wlr_pointer_axis_event *event = data;
+    kglobalaccel_host_cancel_modifier_only(server->kglobalaccel);
     if (prompt_up(server)) return;
     // Workspace switches clear pointer focus even if the cursor stays still.
     if (!server->seat->pointer_state.focused_surface &&

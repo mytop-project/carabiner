@@ -237,6 +237,37 @@ static void test_internal_actions(void) {
     CHECK(kglobalaccel_host_key(host, 20, 37, 'k', 0, false)); // its release is swallowed too
     CHECK(!kglobalaccel_host_key(host, 30, 37, 'k', KGLOBALACCEL_MOD_LOGO, true));
     CHECK(internal_runs == 1);
+
+    // Modifier-only shortcuts (kglobalacceld keyEvent): Meta pressed and released alone fires the action whose
+    // key is Meta, written either as Key_Meta or as Meta+Key_Meta; the modifier itself still reaches the window.
+    int launcher_runs = 0;
+    const int meta_alone = 0x10000000 | 0x01000022;
+    CHECK(!kglobalaccel_host_holds_modifier_only(host, KGLOBALACCEL_MOD_LOGO));
+    CHECK(kglobalaccel_host_add_internal(host, "plasmashell", "Plasma", "activate application launcher",
+        "Activate Application Launcher", &meta_alone, 1, internal_action, &launcher_runs));
+    CHECK(kglobalaccel_host_holds_modifier_only(host, KGLOBALACCEL_MOD_LOGO));
+    CHECK(!kglobalaccel_host_holds_modifier_only(host, KGLOBALACCEL_MOD_SHIFT));
+    CHECK(!kglobalaccel_host_key(host, 100, 125, 0xffeb, 0, true));
+    CHECK(!kglobalaccel_host_key(host, 110, 125, 0xffeb, KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(launcher_runs == 1);
+    // Meta with another key, a click or a scroll in between is not a tap.
+    CHECK(!kglobalaccel_host_key(host, 120, 125, 0xffeb, 0, true));
+    CHECK(!kglobalaccel_host_key(host, 130, 30, 'a', KGLOBALACCEL_MOD_LOGO, true));
+    CHECK(!kglobalaccel_host_key(host, 140, 30, 'a', KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(!kglobalaccel_host_key(host, 150, 125, 0xffeb, KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(!kglobalaccel_host_key(host, 160, 125, 0xffeb, 0, true));
+    kglobalaccel_host_cancel_modifier_only(host);
+    CHECK(!kglobalaccel_host_key(host, 170, 125, 0xffeb, KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(launcher_runs == 1);
+    // Meta then Shift, both released: fires for Meta+Shift, which nothing holds, not for Meta.
+    CHECK(!kglobalaccel_host_key(host, 180, 125, 0xffeb, 0, true));
+    CHECK(!kglobalaccel_host_key(host, 190, 42, 0xffe1, KGLOBALACCEL_MOD_LOGO, true));
+    CHECK(!kglobalaccel_host_key(host, 200, 42, 0xffe1, KGLOBALACCEL_MOD_LOGO | KGLOBALACCEL_MOD_SHIFT, false));
+    CHECK(!kglobalaccel_host_key(host, 210, 125, 0xffeb, KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(launcher_runs == 1);
+    CHECK(!kglobalaccel_host_key(host, 220, 126, 0xffec, 0, true)); // Super_R too
+    CHECK(!kglobalaccel_host_key(host, 230, 126, 0xffec, KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(launcher_runs == 2);
     kglobalaccel_host_destroy(host);
     sd_bus_flush_close_unref(server_side);
     sd_bus_flush_close_unref(client_side);
