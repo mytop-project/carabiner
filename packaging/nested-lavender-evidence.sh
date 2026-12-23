@@ -17,6 +17,15 @@ finish() {
         row "$tool" info "exit $? (see $tool.txt)"
     done
     find "$HOME" -name lavender-session.log -type f -exec cp {} . \;
+    if (( status )); then
+        # Artifacts can't always be fetched by whoever reads the run, so print the tail of each log.
+        for f in session.log lavender-session.log sway.log panel.log; do
+            [ -f "$f" ] && { echo "== last lines of $f"; tail -n 60 "$f"; }
+        done
+        find "$HOME/.local/state/lavender-autostart" -name '*.log' -type f 2>/dev/null | while read -r f; do
+            echo "== last lines of $f"; tail -n 30 "$f"
+        done
+    fi
     exit "$status"
 }
 trap finish EXIT
@@ -38,7 +47,7 @@ export WLR_RENDERER=pixman
 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$PWD/sway.conf" > sway.log 2>&1 &
 parent=$!
 ready() {
-    outer=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-[0-9]*' -printf '%f\n')
+    outer=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-[0-9]*' ! -name '*.*' -printf '%f\n')
     [[ $outer =~ ^wayland-[0-9]+$ ]]
 }
 wait_for 30 ready
@@ -57,6 +66,7 @@ drawn() {
 }
 shot empty
 stage=session
+set -x
 mytop-session --native-lavender > session.log 2>&1 &
 wait_for 300 pgrep -u "$UID" -x plasmashell
 shell=$(pgrep -nu "$UID" -x plasmashell)
@@ -66,7 +76,7 @@ while IFS= read -r -d '' var; do
     nested+=("$var")
 done < "/proc/$shell/environ"
 # Clients use the shell's private bus and socket. Only grim uses the parent.
-display=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-[0-9]*' ! -name "$outer" -printf '%f\n')
+display=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-[0-9]*' ! -name '*.*' ! -name "$outer" -printf '%f\n')
 [[ $display =~ ^wayland-[0-9]+$ ]]
 nested+=("WAYLAND_DISPLAY=$display")
 client=(env -i "${nested[@]}")
@@ -80,7 +90,49 @@ shot desktop
 drawn empty desktop
 wait_for 30 panel || row panel fail "no confirmed live panel (see panel.log)"
 kill -0 "$comp" "$shell"
+set +x
 row session pass "compositor $comp and plasmashell $shell"
+stage=tray
+# Report only: what the panel and its system tray hold, and why a tray widget such as the battery is
+# missing (tracker #1013, "the power widget is still gone").
+(
+    set +e
+    echo "== panels and their widgets"
+    "${bus[@]}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell evaluateScript s \
+        'panels().forEach(p => print(p.id + ": " + p.widgets().map(w => w.type).join(", ")))'
+    echo "== tray plasmoids installed"
+    for d in /usr/share/plasma/plasmoids /usr/lib/lavender/share/plasma/plasmoids; do
+        [ -d "$d" ] && grep -l '"X-Plasma-NotificationArea": *"true"' "$d"/*/metadata.json 2>/dev/null | sed 's|/metadata.json||'
+    done
+    rpm -qf /usr/share/plasma/plasmoids/org.kde.plasma.battery 2>&1
+    rpm -q plasma-workspace powerdevil onii-lavender-power 2>&1
+    echo "== system tray config"
+    find "$HOME" -name '*appletsrc' -print -exec grep -n -E '^\[|plugin=|extraItems|knownItems|hiddenItems|shownItems' {} \;
+    echo "== shell messages about the tray and battery"
+    find "$HOME" -name lavender-session.log -type f -exec grep -h -i -E 'battery|systemtray|systray|batterymonitor|powerdevil|PowerManagement|notificationarea' {} + |
+        sed -E 's/[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?//g' | sort | uniq -c | sort -rn | head -60
+    grep -h -i -E 'battery|systemtray|systray|batterymonitor' session.log | sort | uniq -c | sort -rn | head -40
+    echo "== battery widget code loaded by the shell (before starting the power daemon)"
+    grep -c -E 'batterymonitor|org.kde.plasma.private.battery' "/proc/$shell/maps"
+    echo "== start lavender-powerd in this session (a nested preview leaves it out on purpose)"
+    "${client[@]}" /usr/libexec/lavender-powerd > powerd.log 2>&1 &
+    powerd=$!
+    sleep 25
+    if kill -0 "$powerd"; then echo "lavender-powerd still running"; else wait "$powerd"; echo "lavender-powerd exited with $?"; fi
+    "${client[@]}" busctl --user list --no-legend | grep -E '^org\.(kde\.Solid\.PowerManagement|kde\.ScreenBrightness|freedesktop\.PowerManagement) ' || echo "power names not owned"
+    echo "== battery widget code loaded by the shell (after)"
+    grep -c -E 'batterymonitor|org.kde.plasma.private.battery' "/proc/$shell/maps"
+    echo "== lavender-powerd output"
+    grep -v -E 'polkit_system_bus_name_new|^$' powerd.log | head -40
+    kill "$powerd" 2>/dev/null
+) 2>&1 | tee tray.txt
+row tray info "see tray.txt"
+if "${bus[@]}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell evaluateScript s \
+    'print(panels().map(p => p.widgets().map(w => w.type).join(",")).join(";"))' | grep -q 'com\.oniimediaworks\.lavender\.taskmanager'; then
+    row shell pass "panel runs Lavender's own applets (com.oniimediaworks.lavender.*)"
+else
+    row shell fail "panel runs KDE's stock applets, so Lavender's shell package was not used"
+fi
 stage=settings
 "${bus[@]}" org.mytop.Carabiner /org/mytop/Carabiner org.mytop.Carabiner OpenSettings s '' > settings-call.log 2>&1
 wait_for 90 pgrep -u "$UID" -f '^/usr/bin/lavender-settings'

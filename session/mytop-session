@@ -152,7 +152,7 @@ case "${1:-}" in
             export MYTOP_LAVENDER_SHELL_PLUGIN=org.kde.plasma.mobileshell
             desktop_mode=--native-lavender
         elif [ "$desktop_mode" = --native-lavender ]; then
-            export MYTOP_LAVENDER_SHELL_PLUGIN=org.kde.plasma.desktop
+            export MYTOP_LAVENDER_SHELL_PLUGIN=com.oniimediaworks.lavender.desktop
         fi
         nested_lavender=false
         shell_session_flag=--desktop-session
@@ -386,7 +386,7 @@ case "${1:-}" in
         elif [ "$desktop_mode" = --native-lxqt ] && launcher=$(command -v lxqt-runner); then
             set -- "$@" --launcher "$launcher"
         elif [ "$desktop_mode" = --native-lavender ] && [ "$shell_session_flag" = --private-desktop-session ] &&
-            [ "${MYTOP_LAVENDER_SHELL_PLUGIN:-org.kde.plasma.desktop}" = org.kde.plasma.desktop ] &&
+            [ "${MYTOP_LAVENDER_SHELL_PLUGIN:-com.oniimediaworks.lavender.desktop}" = com.oniimediaworks.lavender.desktop ] &&
             [ -x "@MYTOP_SESSION_DATADIR@/mytop-lavender-launcher" ]; then
             launcher_flag=--launcher
             if printf '%s\n' "$compositor_help" | grep -Fq -- '--launcher-output PATH'; then
@@ -571,7 +571,7 @@ EOF
             export XDG_CURRENT_DESKTOP=Mytop-Lavender:Mytop:KDE
             screencast_backend=${MYTOP_NATIVE_SCREENCAST_BACKEND:-}
             if [ -z "${MYTOP_NATIVE_SCREENCAST_BACKEND+x}" ] &&
-                [ "$MYTOP_LAVENDER_SHELL_PLUGIN" = org.kde.plasma.desktop ]; then
+                [ "$MYTOP_LAVENDER_SHELL_PLUGIN" = com.oniimediaworks.lavender.desktop ]; then
                 if [ -n "$config_root" ] && [ -f "$config_root/mytop/enable-screencast" ]; then
                     screencast_backend=/usr/libexec/mytop-screencast-backend
                 fi
