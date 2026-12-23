@@ -107,6 +107,8 @@
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "effects_scene.h"
+#include "a11y_effects.h"
+#include "a11y_render.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -240,6 +242,11 @@ struct server {
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_scene_tree *layers[SCENE_LAYER_COUNT];
     struct effects_scene *effects;   // window and desktop animations (piece F)
+    struct a11y_render *a11y_render; // zoom, magnifier, invert, colour correction, visual bell
+    struct a11y_settings a11y_settings;
+    struct a11y_state a11y;
+    uint32_t a11y_swallowed[8];
+    size_t a11y_swallowed_count;
     struct wlr_cursor *cursor;
     struct wlr_relative_pointer_manager_v1 *relative_pointer;
     struct wlr_pointer_constraints_v1 *pointer_constraints;
@@ -1011,6 +1018,106 @@ static void acknowledge_lock(struct server *server) {
     wlr_session_lock_v1_send_locked(server->lock);
 }
 
+static int64_t a11y_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void schedule_all_frames(struct server *server) {
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->handle->enabled) wlr_output_schedule_frame(output->handle);
+    }
+}
+
+// What the accessibility pass draws on this output (a11y_effects.h); keeps frames coming while
+// the zoom animates or the visual bell flashes.
+static void build_a11y_frame(struct output *output, struct a11y_frame *frame) {
+    struct server *server = output->server;
+    const int64_t now = a11y_now_ms();
+    const bool animating = a11y_update(&server->a11y, &server->a11y_settings, now);
+    struct wlr_box box, all;
+    wlr_output_layout_get_box(server->layout, output->handle, &box);
+    wlr_output_layout_get_box(server->layout, NULL, &all);
+    a11y_build_frame(&server->a11y, &server->a11y_settings,
+        (struct a11y_rect){box.x, box.y, box.width, box.height}, (struct a11y_rect){all.x, all.y, all.width, all.height},
+        (int)output->handle->transform, (struct a11y_point){server->cursor->x, server->cursor->y}, now, frame);
+    if (animating || now < server->a11y.bell_until_ms) wlr_output_schedule_frame(output->handle);
+}
+
+// Settings for zoom, magnifier, invert and colour correction from the effects state (kwinrc,
+// or loadEffect/unloadEffect), and the visual bell from kaccessrc.
+static void a11y_load_settings(struct server *server) {
+    struct a11y_settings settings;
+    a11y_settings_defaults(&settings);
+    if (server->effects) {
+        const struct effects_config *config = effects_scene_config(server->effects);
+        settings.zoom = effects_scene_is_loaded(server->effects, EFFECT_ZOOM);
+        settings.magnifier = effects_scene_is_loaded(server->effects, EFFECT_MAGNIFIER);
+        settings.colorblind = effects_scene_is_loaded(server->effects, EFFECT_COLORBLINDNESS);
+        settings.invert = effects_scene_is_loaded(server->effects, EFFECT_INVERT);
+        settings.zoom_factor = config->zoom_factor;
+        settings.tracking = config->zoom_tracking;
+        settings.lens_width = config->magnifier_width;
+        settings.lens_height = config->magnifier_height;
+        settings.colorblind_mode = config->colorblind_mode;
+        settings.colorblind_intensity = config->colorblind_intensity;
+        settings.duration_factor = config->duration_factor;
+    }
+    char *kaccessrc = effects_config_text("kaccessrc");
+    a11y_settings_parse_bell(&settings, kaccessrc);
+    free(kaccessrc);
+    if (!settings.zoom && !settings.magnifier) {
+        server->a11y.zoom = server->a11y.target = server->a11y.source = 1.0;
+    }
+    if (!settings.invert) server->a11y.inverted = false;
+    server->a11y_settings = settings;
+    schedule_all_frames(server);
+}
+
+static void effects_loaded_changed(void *data, enum effect_id id) {
+    (void)id;
+    a11y_load_settings(data);
+}
+
+// Zoom and invert keys (KWin's defaults: Meta+= / Meta++, Meta+-, Meta+0, Ctrl+Meta+I). Their
+// releases are swallowed too, so the focused client never sees half a shortcut.
+static bool a11y_key(struct device *device, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    struct server *server = device->server;
+    for (size_t i = 0; i < server->a11y_swallowed_count; i++) {
+        if (server->a11y_swallowed[i] != event->keycode) continue;
+        if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+            server->a11y_swallowed[i] = server->a11y_swallowed[--server->a11y_swallowed_count];
+        }
+        return true;
+    }
+    if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED || !keyboard->keymap || !keyboard->xkb_state
+            || !a11y_render_available(server->a11y_render)) {
+        return false;
+    }
+    const xkb_keycode_t code = event->keycode + 8;
+    const xkb_layout_index_t layout = xkb_state_key_get_layout(keyboard->xkb_state, code);
+    const xkb_keysym_t *symbols = NULL;
+    const int count = xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, layout, 0, &symbols);
+    const uint32_t keysym = count > 0 ? symbols[0] : 0;
+    // A11Y_MOD_* use wlroots' modifier bit values.
+    const enum a11y_action action = a11y_shortcut(wlr_keyboard_get_modifiers(keyboard), keysym);
+    const struct a11y_settings *settings = &server->a11y_settings;
+    if (action == A11Y_ACTION_NONE || (action == A11Y_ACTION_INVERT && !settings->invert)
+            || (action != A11Y_ACTION_INVERT && !settings->zoom && !settings->magnifier)) {
+        return false;
+    }
+    a11y_apply(&server->a11y, settings, action, (struct a11y_point){server->cursor->x, server->cursor->y},
+        a11y_now_ms());
+    if (server->a11y_swallowed_count < sizeof(server->a11y_swallowed) / sizeof(server->a11y_swallowed[0])) {
+        server->a11y_swallowed[server->a11y_swallowed_count++] = event->keycode;
+    }
+    schedule_all_frames(server);
+    return true;
+}
+
 static void output_frame(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, frame);
@@ -1025,7 +1132,15 @@ static void output_frame(struct wl_listener *listener, void *data) {
         output->lock_frame_pending = true;
         output->lock_frame_seq = output->handle->commit_seq + 1;
     }
-    if (view && wlr_scene_output_commit(view, NULL)) {
+    struct a11y_frame a11y_frame;
+    build_a11y_frame(output, &a11y_frame);
+    bool committed;
+    if (view && a11y_render_wants(output->server->a11y_render, view, output->handle, &a11y_frame)) {
+        committed = a11y_render_commit(output->server->a11y_render, view, output->handle, &a11y_frame);
+    } else {
+        committed = view && wlr_scene_output_commit(view, NULL);
+    }
+    if (committed) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         wlr_scene_output_send_frame_done(view, &now);
@@ -6156,7 +6271,7 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     }
     const bool launch = super_launcher_released(device, event);
     if (switching_shortcut(device, keyboard, event) || keyboard_shortcut(device, keyboard, event)
-            || global_shortcut_key(device, keyboard, event)) {
+            || a11y_key(device, keyboard, event) || global_shortcut_key(device, keyboard, event)) {
         return;
     }
     wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
@@ -9431,6 +9546,12 @@ int main(int argc, char *argv[]) {
         const struct effects_scene_host effects_host = {.data = &server, .locked = effects_locked};
         server.effects = effects_scene_create(wl_display_get_event_loop(server.display), &effects_host);
     }
+    // The output list is ready by now (a11y_load_settings schedules frames on it).
+    server.a11y_render = a11y_render_create(server.renderer, server.allocator);
+    a11y_state_init(&server.a11y, server.effects ? effects_scene_config(server.effects)->zoom_initial : 1.0);
+    a11y_load_settings(&server);
+    if (server.effects) effects_scene_set_changed_handler(server.effects, effects_loaded_changed, &server);
+
     server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
     server.cursor = wlr_cursor_create();
     const char *cursor_theme = getenv("XCURSOR_THEME");
@@ -10033,6 +10154,8 @@ cleanup:
     if (server.cursor_theme) {
         wlr_xcursor_manager_destroy(server.cursor_theme);
     }
+    a11y_render_destroy(server.a11y_render);
+    server.a11y_render = NULL;
     effects_scene_destroy(server.effects);
     server.effects = NULL;
     if (server.scene) {

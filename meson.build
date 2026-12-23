@@ -264,6 +264,10 @@ activation_feedback_code = custom_target(
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 libm = cc.find_library('m', required: false)
+# The accessibility pass (zoom, invert, colour correction) draws with GLES through wlroots' GLES2 renderer.
+egl = dependency('egl', required: false)
+glesv2 = dependency('glesv2', required: false)
+gles_args = egl.found() and glesv2.found() ? ['-DMYTOP_HAVE_GLES'] : []
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
@@ -280,14 +284,14 @@ executable(
    'kwin_input_devices.c',
    'input_method_launch.c',
    'input_method_v1.c', input_method_server_header, input_method_code,
-   'effects.c', 'effects_scene.c',
+   'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
    + window_policy_sources
    + kde_output_server_headers + kde_output_code + private_server_headers + private_code,
-  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm],
-  c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
+  dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm, egl, glesv2],
+  c_args: gles_args + ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
     '-DLAUNCH_ICON_HELPER="' + launch_icon_helper_path + '"'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : [])
     + (libinput.found() ? ['-DMYTOP_HAVE_LIBINPUT'] : []),
   install: true,
@@ -612,3 +616,11 @@ effects_test = executable(
   include_directories: include_directories('.'),
 )
 test('effects', effects_test, timeout: 30)
+a11y_effects_test = executable(
+  'test-a11y-effects',
+  ['tests/test_a11y_effects.c', 'a11y_effects.c', 'kconfig_file.c'],
+  dependencies: [libm, xkbcommon],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('a11y-effects', a11y_effects_test, timeout: 30)
