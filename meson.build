@@ -263,6 +263,34 @@ activation_feedback_code = custom_target(
   output: 'plasma-activation-feedback-protocol.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
+# Session restore (tracker #1017, K22): xdg-session-management-v1 from wayland-protocols (1.49 and later,
+# the version KWin 6.8 builds against). Its code names xdg_toplevel, so xdg-shell's interface code is
+# generated here too; wlroots keeps its own copy private. Other modules may reuse xdg_shell_code.
+session_management_xml = protocol_dir / 'xdg-session-management/xdg-session-management-v1.xml'
+if not import('fs').exists(session_management_xml)
+  error('wayland-protocols 1.49 or later is needed for xdg-session-management-v1 (session restore)')
+endif
+session_management_header = custom_target(
+  'xdg-session-management-header',
+  input: session_management_xml,
+  output: 'xdg-session-management-v1-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+session_management_code = custom_target(
+  'xdg-session-management-code',
+  input: session_management_xml,
+  output: 'xdg-session-management-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+xdg_shell_code = custom_target(
+  'xdg-shell-code',
+  input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/xdg-shell/xdg-shell.xml',
+  output: 'xdg-shell-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+session_restore_sources = ['session_restore.c', 'session_management.c', session_management_header,
+  session_management_code, xdg_shell_code]
+
 libm = cc.find_library('m', required: false)
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 
@@ -285,7 +313,8 @@ executable(
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
    + window_policy_sources
-   + kde_output_server_headers + kde_output_code + private_server_headers + private_code,
+   + kde_output_server_headers + kde_output_code + private_server_headers + private_code
+   + session_restore_sources,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
     '-DLAUNCH_ICON_HELPER="' + launch_icon_helper_path + '"'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : [])
@@ -595,6 +624,14 @@ activation_feedback_test = executable(
   include_directories: include_directories('.'),
 )
 test('activation-feedback', activation_feedback_test, timeout: 30)
+
+session_restore_test = executable(
+  'test-session-restore',
+  ['tests/test_session_restore.c', 'session_restore.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('session-restore', session_restore_test, timeout: 60)
 
 tiling_test = executable(
   'test-tiling',
