@@ -96,6 +96,7 @@
 #include "dpms.h"
 #include "input_config.h"
 #include "kwin_facade.h"
+#include "kwin_input_devices.h"
 #include "screensaver_host.h"
 #include "auto_rotate.h"
 #include "form_factor.h"
@@ -291,6 +292,7 @@ struct server {
     struct wl_event_source *prompt_timer;
     char caller_rules_path[4096]; // where "Allow always" answers are kept between sessions; empty when unknown
     struct kwin_facade *kwin_facade;
+    struct kwin_input_devices *input_devices;
     struct screensaver_host *screensaver;
     bool screensaver_inhibited;
     uint64_t last_activity_ms;
@@ -5799,6 +5801,7 @@ static void device_destroy(struct wl_listener *listener, void *data) {
     } else {
         finish_window_grab(device->server);
     }
+    kwin_input_devices_remove(device->server->input_devices, device->handle);
     wl_list_remove(&device->link);
     wl_list_remove(&device->destroy.link);
     update_seat_devices(device->server);
@@ -5942,8 +5945,8 @@ static void new_input(struct wl_listener *listener, void *data) {
     }
     device->server = server;
     device->handle = handle;
+    kwin_input_devices_add_wlr(server->input_devices, handle);
     if (handle->type == WLR_INPUT_DEVICE_POINTER) {
-        input_config_apply(&server->input_config, handle);
         wlr_cursor_attach_input_device(server->cursor, handle);
     } else if (handle->type == WLR_INPUT_DEVICE_TOUCH) {
         attach_touch_device(device);
@@ -5965,6 +5968,7 @@ static void new_input(struct wl_listener *listener, void *data) {
         xkb_context_unref(context);
         if (!configured) {
             wlr_log(WLR_ERROR, "Could not configure keyboard %s", handle->name);
+            kwin_input_devices_remove(server->input_devices, handle);
             free(device);
             return;
         }
@@ -6803,8 +6807,11 @@ static void cursor_axis(struct wl_listener *listener, void *data) {
             !wlr_seat_pointer_has_grab(server->seat)) {
         pointer_motion(server, event->time_msec);
     }
+    // KWin's per-device scroll speed (libinput events.cpp scrollValue): both the delta and the v120 steps.
+    const double scroll_factor = kwin_input_devices_scroll_factor(server->input_devices, &event->pointer->base);
     wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
-        event->delta, event->delta_discrete, event->source, event->relative_direction);
+        event->delta * scroll_factor, (int32_t)lround(event->delta_discrete * scroll_factor), event->source,
+        event->relative_direction);
 }
 
 // Touchpad gestures. Pinch, hold and swipes with other finger counts go to the
@@ -8321,6 +8328,12 @@ static enum kglobalaccel_access accel_access(void *data, const struct caller_ide
     return KGLOBALACCEL_ASK;
 }
 
+// The KWin input device objects (kwin_input_devices.h) live on the facade's bus.
+static void facade_bus_attached(void *data, void *bus) {
+    struct server *server = data;
+    kwin_input_devices_attach_bus(server->input_devices, bus);
+}
+
 // org.mytop.Carabiner.Displays: only the settings program this compositor started may change displays.
 static bool facade_displays_authorized(void *data, int pid) {
     const struct server *server = data;
@@ -8717,6 +8730,11 @@ int main(int argc, char *argv[]) {
     }
     wlr_log_init(WLR_INFO, NULL);
     input_config_load(&server.input_config);
+    // Changing input devices is display-control class: the same caller check as org.mytop.Carabiner.Displays.
+    const struct kwin_input_devices_callbacks input_devices_callbacks = {
+        .data = &server, .authorized = facade_displays_authorized,
+    };
+    server.input_devices = kwin_input_devices_create(&input_devices_callbacks, &server.input_config, NULL);
     server.keyboard_repeat_rate = integer_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 0, 100);
     server.keyboard_repeat_delay = integer_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 0, 5000);
     int status = EXIT_FAILURE;
@@ -8964,6 +8982,7 @@ int main(int argc, char *argv[]) {
             .displays_capture = facade_displays_capture,
             .display_lid_disabled = facade_display_lid_disabled,
             .reconfigure = facade_reconfigure,
+            .bus_attached = facade_bus_attached,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
         nightlight_reload(&server);
@@ -9345,5 +9364,6 @@ cleanup:
         wlr_renderer_destroy(server.renderer);
     }
     wl_display_destroy(server.display);
+    kwin_input_devices_destroy(server.input_devices);
     return status;
 }

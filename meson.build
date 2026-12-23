@@ -272,7 +272,7 @@ executable(
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
-   'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
+   'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'kwin_input_devices.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
@@ -437,6 +437,18 @@ if systemd.found()
     include_directories: include_directories('.'),
   )
   test('kwin-facade', kwin_facade_test, timeout: 60)
+endif
+
+if systemd.found()
+  kwin_input_devices_test = executable(
+    'test-kwin-input-devices',
+    ['tests/test_kwin_input_devices.c', 'kwin_input_devices.c', 'kconfig_file.c', 'input_config.c', 'output_config.c',
+     'output_setups.c', 'caller_identity.c'],
+    dependencies: [wlroots, systemd, libm],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-input-devices', kwin_input_devices_test, timeout: 60)
 endif
 
 input_method_test = executable(
