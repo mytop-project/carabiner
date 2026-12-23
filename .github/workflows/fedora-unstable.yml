@@ -208,6 +208,15 @@ jobs:
             'pkgconfig(Qt6Network)' 'pkgconfig(Qt6Qml)' 'pkgconfig(Qt6Quick)' \
             'pkgconfig(Qt6QuickControls2)' 'pkgconfig(Qt6Test)' \
             extra-cmake-modules 'cmake(KF6CoreAddons)' 'cmake(KF6KCMUtils)'
+      - name: Install the decoration helper's build dependencies (Fedora 45, tracker #1017 K21)
+        if: matrix.fedora == 45
+        shell: bash
+        run: |
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          # KDecoration at the Plasma release Lavender runs on, beside the Qt series installed above.
+          dnf -y install cmake "kdecoration-devel-$LAVENDER_DESKTOP_PLASMA*" \
+            'cmake(KF6CoreAddons)' 'cmake(KF6Config)' 'cmake(KF6ColorScheme)'
       - name: Build the native session RPMs
         shell: bash
         env:

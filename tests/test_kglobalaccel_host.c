@@ -205,7 +205,77 @@ static void test_key_mapping(void) {
     CHECK(kglobalaccel_qt_combined(0xfd00, 0) == 0);
 }
 
+static int internal_runs;
+static void internal_action(void *data) {
+    (*(int *)data)++;
+}
+
+// Actions the compositor answers itself, like KWin's "KDE Keyboard Layout Switcher" component (tracker #1017 A).
+static void test_internal_actions(void) {
+    int pair[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+    sd_id128_t id;
+    REQUIRE(sd_id128_randomize(&id) >= 0);
+    sd_bus *server_side = NULL, *client_side = NULL;
+    REQUIRE(sd_bus_new(&server_side) >= 0 && sd_bus_set_fd(server_side, pair[0], pair[0]) >= 0);
+    REQUIRE(sd_bus_set_server(server_side, 1, id) >= 0);
+    REQUIRE(sd_bus_new(&client_side) >= 0 && sd_bus_set_fd(client_side, pair[1], pair[1]) >= 0);
+    REQUIRE(sd_bus_start(server_side) >= 0 && sd_bus_start(client_side) >= 0);
+    struct wl_event_loop *own_loop = wl_event_loop_create();
+    REQUIRE(own_loop);
+    struct kglobalaccel_host *host = kglobalaccel_host_create_on_bus(own_loop, server_side, NULL);
+    REQUIRE(host);
+    const int meta_alt_k = KGLOBALACCEL_QT_META | KGLOBALACCEL_QT_ALT | 'K';
+    CHECK(!kglobalaccel_host_add_internal(host, "KDE Keyboard Layout Switcher", "Keyboard Layout Switcher",
+        "Switch to Next Keyboard Layout", "Switch to Next Keyboard Layout", &meta_alt_k, 1, NULL, NULL));
+    CHECK(kglobalaccel_host_add_internal(host, "KDE Keyboard Layout Switcher", "Keyboard Layout Switcher",
+        "Switch to Next Keyboard Layout", "Switch to Next Keyboard Layout", &meta_alt_k, 1, internal_action,
+        &internal_runs));
+    CHECK(kglobalaccel_host_active(host));
+    CHECK(kglobalaccel_host_key(host, 10, 37, 'k', KGLOBALACCEL_MOD_LOGO | KGLOBALACCEL_MOD_ALT, true));
+    CHECK(internal_runs == 1);
+    CHECK(kglobalaccel_host_key(host, 20, 37, 'k', 0, false)); // its release is swallowed too
+    CHECK(!kglobalaccel_host_key(host, 30, 37, 'k', KGLOBALACCEL_MOD_LOGO, true));
+    CHECK(internal_runs == 1);
+
+    // Modifier-only shortcuts (kglobalacceld keyEvent): Meta pressed and released alone fires the action whose
+    // key is Meta, written either as Key_Meta or as Meta+Key_Meta; the modifier itself still reaches the window.
+    int launcher_runs = 0;
+    const int meta_alone = 0x10000000 | 0x01000022;
+    CHECK(!kglobalaccel_host_holds_modifier_only(host, KGLOBALACCEL_MOD_LOGO));
+    CHECK(kglobalaccel_host_add_internal(host, "plasmashell", "Plasma", "activate application launcher",
+        "Activate Application Launcher", &meta_alone, 1, internal_action, &launcher_runs));
+    CHECK(kglobalaccel_host_holds_modifier_only(host, KGLOBALACCEL_MOD_LOGO));
+    CHECK(!kglobalaccel_host_holds_modifier_only(host, KGLOBALACCEL_MOD_SHIFT));
+    CHECK(!kglobalaccel_host_key(host, 100, 125, 0xffeb, 0, true));
+    CHECK(!kglobalaccel_host_key(host, 110, 125, 0xffeb, KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(launcher_runs == 1);
+    // Meta with another key, a click or a scroll in between is not a tap.
+    CHECK(!kglobalaccel_host_key(host, 120, 125, 0xffeb, 0, true));
+    CHECK(!kglobalaccel_host_key(host, 130, 30, 'a', KGLOBALACCEL_MOD_LOGO, true));
+    CHECK(!kglobalaccel_host_key(host, 140, 30, 'a', KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(!kglobalaccel_host_key(host, 150, 125, 0xffeb, KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(!kglobalaccel_host_key(host, 160, 125, 0xffeb, 0, true));
+    kglobalaccel_host_cancel_modifier_only(host);
+    CHECK(!kglobalaccel_host_key(host, 170, 125, 0xffeb, KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(launcher_runs == 1);
+    // Meta then Shift, both released: fires for Meta+Shift, which nothing holds, not for Meta.
+    CHECK(!kglobalaccel_host_key(host, 180, 125, 0xffeb, 0, true));
+    CHECK(!kglobalaccel_host_key(host, 190, 42, 0xffe1, KGLOBALACCEL_MOD_LOGO, true));
+    CHECK(!kglobalaccel_host_key(host, 200, 42, 0xffe1, KGLOBALACCEL_MOD_LOGO | KGLOBALACCEL_MOD_SHIFT, false));
+    CHECK(!kglobalaccel_host_key(host, 210, 125, 0xffeb, KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(launcher_runs == 1);
+    CHECK(!kglobalaccel_host_key(host, 220, 126, 0xffec, 0, true)); // Super_R too
+    CHECK(!kglobalaccel_host_key(host, 230, 126, 0xffec, KGLOBALACCEL_MOD_LOGO, false));
+    CHECK(launcher_runs == 2);
+    kglobalaccel_host_destroy(host);
+    sd_bus_flush_close_unref(server_side);
+    sd_bus_flush_close_unref(client_side);
+    wl_event_loop_destroy(own_loop);
+}
+
 int main(void) {
+    test_internal_actions();
     test_key_mapping();
 
     int pair[2];

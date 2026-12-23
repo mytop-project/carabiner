@@ -243,7 +243,7 @@ void effects_config_parse(struct effects_config *config, const char *kwinrc, con
     read_int(kwinrc, "Effect-blur", "Saturation", &config->blur_saturation, 0, 300);
 }
 
-static char *read_small_file(const char *name) {
+char *effects_config_text(const char *name) {
     char path[4096];
     if (!kconfig_config_path(name, path, sizeof(path))) return NULL;
     FILE *file = fopen(path, "re");
@@ -266,8 +266,8 @@ static char *read_small_file(const char *name) {
 }
 
 void effects_config_load(struct effects_config *config) {
-    char *kwinrc = read_small_file("kwinrc");
-    char *kdeglobals = read_small_file("kdeglobals");
+    char *kwinrc = effects_config_text("kwinrc");
+    char *kdeglobals = effects_config_text("kdeglobals");
     effects_config_parse(config, kwinrc, kdeglobals);
     free(kwinrc);
     free(kdeglobals);
@@ -347,4 +347,65 @@ double effects_timeline_value(const struct effects_timeline *timeline, int64_t n
 
 bool effects_timeline_done(const struct effects_timeline *timeline, int64_t now_ms) {
     return effects_timeline_raw(timeline, now_ms) >= 1.0;
+}
+
+void effects_blur_params(int strength, struct effects_blur_params *params) {
+    // {minOffset, maxOffset, expandSize} per downsample level, spread over 15 strength steps.
+    static const struct {
+        float min, max;
+        int expand;
+    } levels[4] = {{1.0f, 2.0f, 10}, {2.0f, 3.0f, 20}, {2.0f, 5.0f, 50}, {3.0f, 8.0f, 150}};
+    const int steps = 15;
+    if (strength < 1) strength = 1;
+    if (strength > steps) strength = steps;
+    float sum = 0;
+    for (int i = 0; i < 4; i++) sum += levels[i].max - levels[i].min;
+    int remaining = steps, index = 0;
+    for (int i = 0; i < 4; i++) {
+        int count = (int)ceil((levels[i].max - levels[i].min) / sum * steps);
+        remaining -= count;
+        if (remaining < 0) count += remaining;
+        const float difference = levels[i].max - levels[i].min;
+        for (int j = 1; j <= count; j++) {
+            if (++index == strength) {
+                params->iterations = i + 1;
+                params->offset = levels[i].min + difference / (float)count * (float)j;
+                params->expand = levels[i].expand;
+                return;
+            }
+        }
+    }
+    params->iterations = 4;
+    params->offset = 8.0f;
+    params->expand = 150;
+}
+
+static void saturation_rows(double saturation, double m[9]) {
+    const double weights[3] = {0.2126, 0.7152, 0.0722};
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            m[i * 3 + j] = (1.0 - saturation) * weights[j] + (i == j ? saturation : 0.0);
+        }
+    }
+}
+
+void effects_saturation_matrix(double saturation, float matrix[9]) {
+    double m[9];
+    saturation_rows(saturation, m);
+    for (int i = 0; i < 9; i++) matrix[i] = (float)m[i];
+}
+
+void effects_contrast_matrix(double contrast, double intensity, double saturation, float matrix[9], float offset[3]) {
+    // KWin applies contrast (c * rgb + (1 - c) / 2), then saturation, then intensity.
+    double m[9];
+    saturation_rows(saturation, m);
+    const double shift = (1.0 - contrast) / 2.0;
+    for (int i = 0; i < 3; i++) {
+        double row_sum = 0;
+        for (int j = 0; j < 3; j++) {
+            row_sum += m[i * 3 + j];
+            matrix[i * 3 + j] = (float)(intensity * contrast * m[i * 3 + j]);
+        }
+        offset[i] = (float)(intensity * shift * row_sum);
+    }
 }
