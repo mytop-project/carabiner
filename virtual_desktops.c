@@ -284,10 +284,16 @@ int virtual_desktops_insert(struct virtual_desktops *desktops, unsigned position
     struct desktop *desktop = &desktops->desktops[position];
     memset(desktop, 0, sizeof(*desktop));
     set_name(desktop, position + 1, name);
+    desktops->count++;
+    // A repeated id would make two desktops one.
+    bool repeated;
     do {
         generate_id(desktop->id);
-    } while (virtual_desktops_find(desktops, desktop->id) != (int)position);
-    desktops->count++;
+        repeated = false;
+        for (unsigned i = 0; i < desktops->count && !repeated; i++) {
+            repeated = i != position && !strcmp(desktops->desktops[i].id, desktop->id);
+        }
+    } while (repeated);
     const bool current_moved = desktops->current >= position && desktops->count > 1;
     if (current_moved) desktops->current++;
     clamp_rows(desktops);
