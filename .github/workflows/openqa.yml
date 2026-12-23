@@ -119,7 +119,7 @@ jobs:
       - name: openQA on Lavender
         id: lavender
         continue-on-error: true
-        run: openqa/run-desktop.sh lavender "$RUNNER_TEMP/image" "$RUNNER_TEMP/results/lavender" SETTINGS_LIMIT="${{ inputs.settings_limit || (startsWith(github.ref, 'refs/heads/codetest-') && '6' || '0') }}" WAYLAND_DEBUG="${{ inputs.wayland_debug == false && '0' || '1' }}"
+        run: openqa/run-desktop.sh lavender "$RUNNER_TEMP/image" "$RUNNER_TEMP/results/lavender" SETTINGS_LIMIT="${{ inputs.settings_limit || (startsWith(github.ref, 'refs/heads/codetest-') && '6' || '0') }}" WAYLAND_DEBUG="${{ (github.event_name == 'workflow_dispatch' && !inputs.wayland_debug) && '0' || '1' }}"
       - name: Report
         if: always()
         run: |

@@ -236,6 +236,12 @@ plasma_shell_header = custom_target(
   output: 'plasma-shell-server-protocol.h',
   command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
 )
+plasma_shell_client_header = custom_target(
+  'plasma-shell-client-header',
+  input: plasma_shell_xml,
+  output: 'plasma-shell-client-protocol.h',
+  command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
 plasma_shell_code = custom_target(
   'plasma-shell-code',
   input: plasma_shell_xml,
@@ -295,7 +301,7 @@ libm = cc.find_library('m', required: false)
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
-window_policy_sources = files('tiling.c', 'window_options.c')
+window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c')
 
 executable(
   'mytop-compositor',
@@ -307,8 +313,9 @@ executable(
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    'lock_logind.c',
    'kwin_input_devices.c',
+   'screenshot_policy.c', 'kwin_screenshot.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c',
    'input_method_launch.c',
-   'input_method_v1.c', input_method_server_header, input_method_code,
+   'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
    'effects.c', 'effects_scene.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
@@ -348,7 +355,7 @@ cairo_dep = dependency('cairo')
 executable(
   'mytop-screenshot',
   ['tools/mytop-screenshot.c'] + screenshot_client_headers,
-  dependencies: [wayland_client, cairo_dep],
+  dependencies: [wayland_client, cairo_dep, libm],
   install: true,
   install_dir: get_option('libexecdir'),
 )
@@ -388,7 +395,7 @@ window_thumbnails_test = executable(
 test('window-thumbnails-geometry', window_thumbnails_test, timeout: 30)
 plasma_shell_test = executable(
   'test-plasma-shell',
-  ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_code],
+  ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_client_header, plasma_shell_code],
   dependencies: [wayland_server, wayland_client, wlroots],
   c_args: test_c_args,
   include_directories: include_directories('.'),
@@ -623,6 +630,16 @@ input_method_launch_test = executable(
 )
 test('input-method-launch', input_method_launch_test, timeout: 30)
 
+input_panel_test = executable(
+  'test-input-panel',
+  ['tests/test_input_panel.c', 'input_panel.c', input_method_server_header, input_method_client_header,
+   input_method_code],
+  dependencies: [wayland_server, wayland_client, wlroots],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-panel', input_panel_test, timeout: 30)
+
 if systemd.found()
   screensaver_host_test = executable(
     'test-screensaver-host',
@@ -696,3 +713,33 @@ effects_test = executable(
   include_directories: include_directories('.'),
 )
 test('effects', effects_test, timeout: 30)
+
+# Piece H (tracker #1017): who may take a screenshot and how the picture is laid out; KWin's /Effects, /Compositor
+# and /Session objects.
+screenshot_policy_test = executable(
+  'test-screenshot-policy',
+  ['tests/test_screenshot_policy.c', 'screenshot_policy.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('screenshot-policy', screenshot_policy_test, timeout: 30)
+if systemd.found()
+  kwin_dbus_objects_test = executable(
+    'test-kwin-dbus-objects',
+    ['tests/test_kwin_dbus_objects.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c'],
+    dependencies: [wlroots, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-dbus-objects', kwin_dbus_objects_test, timeout: 60)
+endif
+
+screen_edges_test = executable(
+  'test-screen-edges',
+  ['tests/test_screen_edges.c', 'screen_edges.c', 'kconfig_file.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('screen-edges', screen_edges_test, timeout: 30)
