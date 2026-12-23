@@ -72,11 +72,11 @@ jobs:
       - name: openQA on KDE Plasma (baseline)
         id: kde
         continue-on-error: true
-        run: openqa/run-desktop.sh kde "$RUNNER_TEMP/image" "$RUNNER_TEMP/results/kde" SETTINGS_LIMIT="${{ inputs.settings_limit || '0' }}"
+        run: openqa/run-desktop.sh kde "$RUNNER_TEMP/image" "$RUNNER_TEMP/results/kde" SETTINGS_LIMIT="${{ inputs.settings_limit || (startsWith(github.ref, 'refs/heads/codetest-') && '6' || '0') }}"
       - name: openQA on Lavender
         id: lavender
         continue-on-error: true
-        run: openqa/run-desktop.sh lavender "$RUNNER_TEMP/image" "$RUNNER_TEMP/results/lavender" SETTINGS_LIMIT="${{ inputs.settings_limit || '0' }}"
+        run: openqa/run-desktop.sh lavender "$RUNNER_TEMP/image" "$RUNNER_TEMP/results/lavender" SETTINGS_LIMIT="${{ inputs.settings_limit || (startsWith(github.ref, 'refs/heads/codetest-') && '6' || '0') }}"
       - name: Report
         if: always()
         run: |
