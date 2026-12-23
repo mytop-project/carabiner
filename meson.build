@@ -266,16 +266,24 @@ activation_feedback_code = custom_target(
 libm = cc.find_library('m', required: false)
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 
+# Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
+window_policy_sources = files('tiling.c')
+
 executable(
   'mytop-compositor',
   ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
-   'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'kwin_input_devices.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
+   'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
+   'lock_logind.c',
+   'kwin_input_devices.c',
+   'input_method_launch.c',
+   'input_method_v1.c', input_method_server_header, input_method_code,
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
+   + window_policy_sources
    + kde_output_server_headers + kde_output_code + private_server_headers + private_code,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
@@ -531,6 +539,14 @@ kconfig_file_test = executable(
 )
 test('kconfig-file', kconfig_file_test, timeout: 30)
 
+input_method_launch_test = executable(
+  'test-input-method-launch',
+  ['tests/test_input_method_launch.c', 'input_method_launch.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-method-launch', input_method_launch_test, timeout: 30)
+
 if systemd.found()
   screensaver_host_test = executable(
     'test-screensaver-host',
@@ -540,6 +556,17 @@ if systemd.found()
     include_directories: include_directories('.'),
   )
   test('screensaver-host', screensaver_host_test, timeout: 60)
+endif
+
+if systemd.found()
+  lock_logind_test = executable(
+    'test-lock-logind',
+    ['tests/test_lock_logind.c', 'lock_logind.c'],
+    dependencies: [wayland_server, wlroots, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('lock-logind', lock_logind_test, timeout: 60)
 endif
 
 launch_feedback_test = executable(
@@ -559,3 +586,11 @@ activation_feedback_test = executable(
   include_directories: include_directories('.'),
 )
 test('activation-feedback', activation_feedback_test, timeout: 30)
+
+tiling_test = executable(
+  'test-tiling',
+  ['tests/test_tiling.c', 'tiling.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('tiling', tiling_test, timeout: 30)

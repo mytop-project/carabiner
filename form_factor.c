@@ -19,21 +19,19 @@ struct form_factor {
 
 void form_factor_compute(const struct form_factor_inputs *inputs, uint32_t override_mode,
         bool *available, bool *engaged) {
+    // KWin's TabletModeManager: "available" is what the hardware can do (a
+    // tablet-mode switch, or any touchscreen), and the Touch Mode setting only
+    // changes whether tablet mode is on, never whether it is available.
+    *available = inputs->has_tablet_switch || inputs->touch_devices > 0;
     if (override_mode == MYTOP_FORM_FACTOR_V1_OVERRIDE_ON) {
-        *available = *engaged = true;
-        return;
-    }
-    if (override_mode == MYTOP_FORM_FACTOR_V1_OVERRIDE_OFF) {
-        *available = *engaged = false;
-        return;
-    }
-    if (inputs->has_tablet_switch) {
-        *available = true;
+        *engaged = true;
+    } else if (override_mode == MYTOP_FORM_FACTOR_V1_OVERRIDE_OFF) {
+        *engaged = false;
+    } else if (inputs->has_tablet_switch) {
         *engaged = inputs->tablet_switch_on;
-        return;
+    } else {
+        *engaged = inputs->touch_devices > 0 && inputs->pointer_devices == 0;
     }
-    *available = inputs->touch_devices > 0 && inputs->pointer_devices == 0;
-    *engaged = *available;
 }
 
 static enum form_factor_profile effective_profile(const struct form_factor *form_factor) {
