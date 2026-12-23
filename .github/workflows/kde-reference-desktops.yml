@@ -1,0 +1,45 @@
+name: KDE reference sources (virtual desktops)
+# Prints the KDE 6.8 source files that Lavender's virtual desktops follow (tracker #1017, piece D) from
+# Fedora 45's own source packages, so the design is checked against the shipped KDE, not from memory.
+# Read-only: it builds nothing and publishes nothing; the files are printed in the job log.
+on:
+  push:
+    branches: [develop]
+    paths: ['.github/workflows/kde-reference-desktops.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 30
+    steps:
+      - name: Download and unpack source packages
+        run: |
+          dnf -y install dnf-plugins-core rpm-build cpio xz tar findutils
+          mkdir -p /srpm /src
+          cd /srpm
+          for pkg in kwin plasma-workspace plasma-desktop plasma-wayland-protocols; do
+            dnf -y --enablerepo='*-source' download --source "$pkg" || echo "no source package for $pkg"
+          done
+          cd /src
+          for srpm in /srpm/*.src.rpm; do rpm2cpio "$srpm" | cpio -idm --quiet; done
+          for tarball in *.tar.xz *.tar.gz *.tar.bz2; do
+            [ -f "$tarball" ] && { tar -xf "$tarball" || echo "could not unpack $tarball"; }
+          done
+          ls
+      - name: Print the files
+        run: |
+          cd /src
+          find . -type f \( -path '*/kcms/virtualdesktops/*' -o -name 'org.kde.KWin.VirtualDesktopManager.xml' \
+            -o -name 'virtualdesktops.cpp' -o -name 'virtualdesktops.h' -o -name 'virtualdesktopsdbustypes.*' \
+            -o -name 'dbusinterface.cpp' -o -name 'dbusinterface.h' -o -name 'plasma-virtual-desktop.xml' \
+            -o -name 'plasmavirtualdesktop.cpp' -o -name 'plasmavirtualdesktop.h' \
+            -o -name 'virtualdesktopinfo.cpp' -o -name 'virtualdesktopinfo.h' \
+            -o -path '*/applets/pager/*' -o -name 'kwin.kcfg' \) \
+            -not -path '*/po/*' -not -name '*.png' -not -name '*.svg' | sort > /tmp/files.txt
+          cat /tmp/files.txt
+          for f in $(cat /tmp/files.txt); do echo "===== FILE $f"; cat "$f"; echo; done
