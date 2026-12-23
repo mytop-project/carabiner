@@ -126,6 +126,7 @@
 #include "screen_edges.h"
 #include "window_rules.h"
 #include "window_menu.h"
+#include "kwin_window_info.h"
 #include "effects_scene.h"
 #include "a11y_effects.h"
 #include "a11y_render.h"
@@ -396,6 +397,10 @@ struct server {
     struct window *window_menu_window;
     struct wlr_scene_buffer *window_menu_surfaces[WINDOW_MENU_PANEL_COUNT];
     uint32_t window_menu_key, window_menu_button;
+    // org.kde.KWin getWindowInfo/queryWindowInfo for the Window Rules page (kwin_window_info.h); `picking_window`
+    // while the person picks a window for it.
+    struct kwin_window_info *kwin_window_info;
+    bool picking_window;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -661,6 +666,8 @@ struct window {
     bool keep_above, keep_below;
     // Set by window rules: kept off the task manager, or not closed by the window manager's own close actions.
     bool skip_taskbar, not_closeable;
+    // KWin's internal id for the window, as the Window Rules page names it ("{...}"), made when it first maps.
+    char uuid[40];
     bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
@@ -1025,6 +1032,7 @@ static bool prompt_key(struct server *server, struct wlr_keyboard *keyboard, con
 static bool window_menu_handle_key(struct server *server, struct wlr_keyboard *keyboard,
     const struct wlr_keyboard_key_event *event);
 static void window_menu_hide(struct server *server);
+static void finish_window_pick(struct server *server, bool pick);
 static void prompt_press(struct server *server, double lx, double ly);
 static int prompt_timer_tick(void *data);
 
@@ -4953,6 +4961,22 @@ static bool session_capture(void *data, void *toplevel, struct session_window_st
     return false;
 }
 
+// A random id in KWin's format (QUuid::toString: braces, lower-case hex), for getWindowInfo.
+static void make_window_uuid(struct window *window) {
+    unsigned char bytes[16] = {0};
+    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (read(fd, bytes, sizeof(bytes)) != (ssize_t)sizeof(bytes)) memset(bytes, 0, sizeof(bytes));
+        close(fd);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant
+    snprintf(window->uuid, sizeof(window->uuid),
+        "{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+}
+
 // Window rules (piece E of tracker #1017): what kwinrulesrc decides for this window, applied when it first maps
 // (`initial`) and again when the rules are reloaded, where only Force, ApplyNow and ForceTemporarily act.
 // Desktops wait for piece D's desktop ids, no-titlebar for piece I's decorations, opacity for piece F.
@@ -5068,6 +5092,7 @@ static void map_window(struct window *window, struct window *parent_window,
         wl_list_insert(&server->mapped_windows, &window->mapped_link);
     }
     update_window_suspension(window);
+    if (!window->uuid[0]) make_window_uuid(window);
     apply_window_rules(window, true);
 }
 
@@ -5163,6 +5188,7 @@ static void unmap_window(struct window *window) {
     window->tile_mode = TILE_NONE;
     window->keep_above = window->keep_below = false;
     window->skip_taskbar = window->not_closeable = false;
+    window->uuid[0] = '\0';
     bool active = next_workspace_window(server, &server->mapped_windows) == window;
     drop_taskbar_window(window);
     wl_list_remove(&window->mapped_link);
@@ -8242,6 +8268,12 @@ static void finish_window_menu(struct server *server, struct window_menu_result 
 }
 
 static bool window_menu_pointer_moved(struct server *server) {
+    if (server->picking_window) {
+        // Picking a window for the Window Rules page: no client sees the pointer until the click.
+        wlr_seat_pointer_notify_clear_focus(server->seat);
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "crosshair");
+        return true;
+    }
     if (!server->window_menu_open) return false;
     if (server->locked) {
         window_menu_hide(server);
@@ -8277,6 +8309,11 @@ static bool window_menu_handle_key(struct server *server, struct wlr_keyboard *k
     }
     const uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard)
         & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL);
+    if (server->picking_window && event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode == KEY_ESC) {
+        finish_window_pick(server, false);
+        server->window_menu_key = event->keycode;
+        return true;
+    }
     if (!server->window_menu_open) {
         if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED || event->keycode != KEY_F3 || modifiers != WLR_MODIFIER_ALT
                 || server->locked || server->focused_layer) {
@@ -8856,6 +8893,11 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         cancel_switcher(server);
     }
     if (window_menu_button(server, event)) {
+        return;
+    }
+    if (server->picking_window && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        finish_window_pick(server, event->button == BTN_LEFT);
+        server->policy_button = event->button;
         return;
     }
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && server->menu_grab && server->grabbed_window) {
@@ -10897,6 +10939,110 @@ static enum kglobalaccel_access accel_access(void *data, const struct caller_ide
     return KGLOBALACCEL_ASK;
 }
 
+// getWindowInfo and queryWindowInfo for KDE's Window Rules page (kwin_window_info.h): only the settings program
+// the compositor started may ask, and a queried window is the one the person clicks next.
+static void fill_window_info(struct window *window, struct kwin_window_info_data *out) {
+    memset(out, 0, sizeof(*out));
+    const struct window_identity identity = window->ops->get_identity(window);
+    const struct wlr_box box = window_layout_box(window);
+    snprintf(out->uuid, sizeof(out->uuid), "%s", window->uuid);
+    snprintf(out->resource_class, sizeof(out->resource_class), "%s", identity.app_id ? identity.app_id : "");
+    snprintf(out->resource_name, sizeof(out->resource_name), "%s", identity.app_id ? identity.app_id : "");
+    snprintf(out->desktop_file, sizeof(out->desktop_file), "%s", identity.app_id ? identity.app_id : "");
+    snprintf(out->caption, sizeof(out->caption), "%s", identity.title ? identity.title : "");
+    out->has_transient_parent = window->handle && window->handle->parent;
+    out->type = out->has_transient_parent ? 5 : 0; // KWin's WindowType: Dialog, Normal
+    out->x = box.x;
+    out->y = box.y;
+    out->width = box.width;
+    out->height = box.height;
+    out->minimized = window->minimized;
+    out->fullscreen = window->fullscreen;
+    out->keep_above = window->keep_above;
+    out->keep_below = window->keep_below;
+    out->skip_taskbar = window->skip_taskbar;
+    out->maximize_horizontal = out->maximize_vertical = window->maximized;
+    if (window->surface && window->surface->resource) {
+        pid_t pid = 0;
+        wl_client_get_credentials(wl_resource_get_client(window->surface->resource), &pid, NULL, NULL);
+        out->pid = (int)pid;
+    }
+}
+
+static bool facade_displays_authorized(void *data, int pid);
+
+static bool window_info_sender_allowed(void *data, void *message) {
+#ifdef MYTOP_HAVE_LOGIND
+    struct caller_identity caller;
+    if (!caller_identity_from_message(message, &caller)
+            || !caller_identity_is_trustworthy(&caller, (uint32_t)geteuid())) {
+        return false;
+    }
+    return facade_displays_authorized(data, (int)caller.pid);
+#else
+    (void)data;
+    (void)message;
+    return false;
+#endif
+}
+
+static bool window_info_lookup(void *data, const char *uuid, struct kwin_window_info_data *out) {
+    struct server *server = data;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->uuid[0] && !strcmp(window->uuid, uuid) && window->surface->mapped) {
+            fill_window_info(window, out);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool window_info_start_pick(void *data) {
+    struct server *server = data;
+    if (server->locked || prompt_up(server)) return false;
+    if (server->window_menu_open) window_menu_hide(server);
+    server->picking_window = true;
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "crosshair");
+    return true;
+}
+
+static void finish_window_pick(struct server *server, bool pick) {
+    server->picking_window = false;
+    struct window *window = NULL;
+    if (pick && !server->locked) {
+        struct wlr_surface *surface = NULL;
+        double sx, sy;
+        struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+        window = target ? target->window : NULL;
+        if (window && (!window->surface->mapped || !window->uuid[0])) window = NULL;
+    }
+    if (window) {
+        struct kwin_window_info_data data;
+        fill_window_info(window, &data);
+        kwin_window_info_pick_finished(server->kwin_window_info, &data);
+    } else {
+        kwin_window_info_pick_finished(server->kwin_window_info, NULL);
+    }
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+}
+
+static void attach_window_info(struct server *server, void *bus) {
+    if (server->picking_window) finish_window_pick(server, false);
+    kwin_window_info_destroy(server->kwin_window_info);
+    server->kwin_window_info = NULL;
+    if (bus) {
+        const struct kwin_window_info_callbacks callbacks = {
+            .data = server,
+            .sender_allowed = window_info_sender_allowed,
+            .lookup = window_info_lookup,
+            .start_pick = window_info_start_pick,
+        };
+        server->kwin_window_info = kwin_window_info_create(bus, &callbacks);
+    }
+}
+
 // The KWin input device objects (kwin_input_devices.h) live on the facade's bus.
 static const char *renderer_name(struct wlr_renderer *renderer) {
     // Carabiner renders with GLES2 or, without a GPU, pixman; a Vulkan renderer would also be reported as "gles".
@@ -10906,6 +11052,7 @@ static const char *renderer_name(struct wlr_renderer *renderer) {
 
 static void facade_bus_attached(void *data, void *bus) {
     struct server *server = data;
+    attach_window_info(server, bus);
     kwin_virtual_keyboard_dbus_destroy(server->kwin_virtual_keyboard);
     server->kwin_virtual_keyboard = NULL;
     if (bus) {
@@ -12207,6 +12354,8 @@ cleanup:
     if (server.focus_timer) {
         wl_event_source_remove(server.focus_timer);
     }
+    kwin_window_info_destroy(server.kwin_window_info);
+    server.kwin_window_info = NULL;
     window_rules_free(&server.window_rules);
     if (server.raise_timer) {
         wl_event_source_remove(server.raise_timer);

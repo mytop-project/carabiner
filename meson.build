@@ -306,7 +306,7 @@ launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rai
 decoration_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-decoration'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
-window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c')
+window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c', 'kwin_window_info.c')
 
 executable(
   'mytop-compositor',
@@ -836,3 +836,14 @@ window_menu_test = executable(
   include_directories: include_directories('.'),
 )
 test('window-menu', window_menu_test, timeout: 30)
+
+if systemd.found()
+  kwin_window_info_test = executable(
+    'test-kwin-window-info',
+    ['tests/test_kwin_window_info.c', 'kwin_window_info.c'],
+    dependencies: [systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-window-info', kwin_window_info_test, timeout: 60)
+endif
