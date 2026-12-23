@@ -18,6 +18,8 @@ struct wlr_scene_tree;
 struct decoration;
 struct decoration_manager;
 
+enum { DECORATION_SECTION_TITLEBAR = 9 };  // rdp_section's titlebar, for double_click
+
 enum decoration_request {
     DECORATION_REQUEST_CLOSE = 1,
     DECORATION_REQUEST_MINIMIZE,
@@ -52,6 +54,13 @@ struct decoration_host {
     void (*begin_grab)(void *window_data, uint32_t edges);
     // The cursor shape for where the pointer is on the frame changed (an xcursor name).
     void (*cursor_changed)(void *window_data, const char *name);
+    // A left double click the decoration didn't take, on section (an rdp_section). Unset: the helper's
+    // TitlebarDoubleClickCommand.
+    void (*double_click)(void *window_data, uint32_t section);
+    // A press the decoration didn't take: run the titlebar mouse command for button (0 left, 1 middle, 2 right).
+    // Return true when no move or resize may start from a drag after it (it started one, or opened a menu).
+    // Unset: a right press on the titlebar asks for the window menu.
+    bool (*press_command)(void *window_data, uint32_t button);
 };
 
 struct decoration_manager *decoration_manager_create(const struct decoration_host *host);
@@ -97,6 +106,8 @@ void decoration_pointer_button(struct decoration *decoration, uint32_t button, b
     uint32_t modifiers);
 // delta: wlroots' axis value (15 per wheel step, positive down/right).
 void decoration_pointer_axis(struct decoration *decoration, bool horizontal, double delta, uint32_t time_msec);
+// Something else took the pointer mid-press (a menu opened): release every held button in the decoration.
+void decoration_pointer_cancel(struct decoration *decoration);
 // A move or resize the decoration started has ended (the button came up during the grab).
 void decoration_grab_ended(struct decoration *decoration);
 // The xcursor name for the pointer's place on the frame.

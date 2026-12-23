@@ -674,6 +674,8 @@ struct window {
     // Server-side decoration: the frame, which protocol asked for it, and the outer frame size last asked for
     // (0: the client's choice) so a change of borders keeps the frame the same size.
     struct decoration *decoration;
+    bool decoration_press_active;  // the window was active when the press on its frame began
+    bool no_border;                // "No Titlebar and Frame" (window menu, kwinrulesrc noborder)
     struct window_decoration *xdg_decoration;
     struct kde_decoration *kde_decoration;
     int frame_request_width, frame_request_height;
@@ -866,6 +868,12 @@ static void maximize_window(struct window *window, bool maximize);
 static void sync_decoration(struct window *window);
 static void forget_decoration_pointer(struct window *window);
 static void adopt_kde_decoration(struct window *window);
+static void cancel_decoration_press(struct server *server);
+static void set_window_no_border(struct window *window, bool no_border);
+static bool window_server_side(const struct window *window);
+static void show_window_menu(struct server *server, struct window *window, int x, int y);
+static bool run_mouse_command(struct server *server, struct window *window, enum window_mouse_command command);
+static bool run_window_operation(struct window *window, enum window_operation operation);
 static struct decoration_extents frame_extents(const struct window *window);
 static void position_window(struct window *window, int x, int y);
 static void xdg_window_request_size(struct window *window, int width, int height);
@@ -5011,6 +5019,9 @@ static void apply_window_rules(struct window *window, bool initial) {
     if (d.above.set) {
         set_window_keep_above(window, d.above.value);
     }
+    if (d.no_border.set) {
+        set_window_no_border(window, d.no_border.value);
+    }
     if (d.below.set) {
         set_window_keep_below(window, d.below.value);
     }
@@ -5300,18 +5311,25 @@ static void place_window_contents(struct window *window) {
     wlr_scene_node_set_position(&contents->node, extents.left, extents.top);
 }
 
+// Whether the window asked for, and gets, a server-side decoration (it may still have none: no_border).
+static bool window_server_side(const struct window *window) {
+    if (!window->decoration || !decoration_manager_ready(window->server->decorations)) return false;
+    if (window->xdg_decoration) {
+        return window->xdg_decoration->handle->requested_mode != WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+    }
+    return window->kde_decoration && window->kde_decoration->handle->mode == WLR_SERVER_DECORATION_MANAGER_MODE_SERVER;
+}
+
 static void update_window_decoration(struct window *window) {
     if (!window->decoration) return;
-    struct server *server = window->server;
-    bool wanted = false;
-    if (decoration_manager_ready(server->decorations)) {
-        if (window->xdg_decoration) {
-            wanted = window->xdg_decoration->handle->requested_mode != WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
-        } else if (window->kde_decoration) {
-            wanted = window->kde_decoration->handle->mode == WLR_SERVER_DECORATION_MANAGER_MODE_SERVER;
-        }
-    }
-    decoration_set_wanted(window->decoration, wanted);
+    decoration_set_wanted(window->decoration, window_server_side(window) && !window->no_border);
+}
+
+// KWin's noBorder: a server-side window without its frame (the client still doesn't draw one).
+static void set_window_no_border(struct window *window, bool no_border) {
+    if (window->no_border == no_border) return;
+    window->no_border = no_border;
+    update_window_decoration(window);
 }
 
 static void choose_decoration_mode(struct window_decoration *decoration) {
@@ -5321,7 +5339,7 @@ static void choose_decoration_mode(struct window_decoration *decoration) {
         update_window_decoration(window);
     }
     if (decoration->handle->toplevel->base->initialized) {
-        const bool server_side = window && decoration_wanted(window->decoration);
+        const bool server_side = window && window_server_side(window);
         wlr_xdg_toplevel_decoration_v1_set_mode(decoration->handle, server_side
             ? WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
@@ -5481,7 +5499,7 @@ static void sync_decoration(struct window *window) {
         .active = window->ops->is_activated(window),
         .maximized = window->maximized,
         .fullscreen = window->fullscreen,
-        .closeable = true,
+        .closeable = !window->not_closeable,
         .maximizable = !fixed,
         .minimizable = true,
         .movable = true,
@@ -5523,11 +5541,22 @@ static void decoration_window_request(void *data, enum decoration_request reques
     case DECORATION_REQUEST_MINIMIZE:
         minimize_window(window);
         break;
-    case DECORATION_REQUEST_TOGGLE_MAXIMIZE:
-        // KWin's maximise button: left maximises both ways; the middle and right buttons' one-way maximise
-        // waits for one-way maximise in the window code (#1017 piece E), so they maximise both ways too.
-        if (!window_fixed_size(window)) maximize_window(window, !window->maximized);
+    case DECORATION_REQUEST_TOGGLE_MAXIMIZE: {
+        // KWin's maximise button: kwinrc MaximizeButton{Left,Middle,Right}ClickCommand (Qt button bits 1, 4, 2).
+        const int index = buttons & 0x4 ? 1 : buttons & 0x2 ? 2 : 0;
+        if (!window_fixed_size(window)) {
+            run_window_operation(window, window->server->window_options.maximize_button[index]);
+        }
         break;
+    }
+    case DECORATION_REQUEST_SHOW_WINDOW_MENU: {
+        // DecoratedWindowImpl::requestShowWindowMenu: the menu under the button that asked.
+        int frame_x = 0, frame_y = 0;
+        wlr_scene_node_coords(&window->tree->node, &frame_x, &frame_y);
+        show_window_menu(window->server, window, frame_x + x, frame_y + y + height);
+        if (window->server->window_menu_open) cancel_decoration_press(window->server);
+        break;
+    }
     case DECORATION_REQUEST_TOGGLE_KEEP_ABOVE:
         set_window_keep_above(window, !window->keep_above);
         break;
@@ -5539,6 +5568,29 @@ static void decoration_window_request(void *data, enum decoration_request reques
         wlr_log(WLR_DEBUG, "Decorations: request %d isn't available yet", (int)request);
         break;
     }
+}
+
+// Window::processDecorationButtonPress's double click: the titlebar's TitlebarDoubleClickCommand. KWin's
+// DoubleClickBorderToMaximize maximises one way, which waits for one-way maximise (#1017 piece E).
+static void decoration_window_double_click(void *data, uint32_t section) {
+    struct window *window = data;
+    if (window->server->locked || section != DECORATION_SECTION_TITLEBAR) return;
+    run_window_operation(window, window->server->window_options.titlebar_double_click);
+}
+
+// The titlebar mouse command for a press the decoration didn't take ([MouseBindings] CommandActiveTitlebar1-3,
+// CommandInactiveTitlebar1-3). KWin starts no delayed move after the window menu or a minimise.
+static bool decoration_window_press_command(void *data, uint32_t button) {
+    struct window *window = data;
+    struct server *server = window->server;
+    if (server->locked || button >= WINDOW_BUTTON_COUNT) return true;
+    const enum window_mouse_command command = window->decoration_press_active
+        ? server->window_options.command_active_titlebar[button]
+        : server->window_options.command_inactive_titlebar[button];
+    run_mouse_command(server, window, command);
+    if (server->window_menu_open) cancel_decoration_press(server);
+    return server->grabbed_window == window || command == WINDOW_MOUSE_OPERATIONS_MENU
+        || command == WINDOW_MOUSE_MINIMIZE;
 }
 
 // A press on the titlebar or an edge was dragged past the drag distance (Window::processDecorationMove).
@@ -5604,6 +5656,15 @@ static struct window *decoration_at(struct server *server, double lx, double ly,
 static uint32_t seat_modifiers(struct server *server) {
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
     return keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0;
+}
+
+// A menu took the pointer in the middle of a press on a frame; its release won't come here.
+static void cancel_decoration_press(struct server *server) {
+    struct window *window = server->decoration_press_window;
+    if (!window) return;
+    server->decoration_press_window = NULL;
+    server->decoration_buttons = 0;
+    decoration_pointer_cancel(window->decoration);
 }
 
 static void forget_decoration_pointer(struct window *window) {
@@ -8162,6 +8223,7 @@ static void show_window_menu(struct server *server, struct window *window, int x
         .keep_above = window->keep_above, .keep_below = window->keep_below,
         .fullscreenable = window->ops->set_fullscreen != NULL, .fullscreen = window->fullscreen,
         .rules_supported = server->settings_app != NULL,
+        .no_border_supported = window_server_side(window), .no_border = window->no_border,
     };
     const struct wlr_box box = window_layout_box(window);
     struct output *current = usable_window_output(server, box.x + box.width / 2.0, box.y + box.height / 2.0);
@@ -8278,6 +8340,9 @@ static void run_window_menu_command(struct server *server, struct window *window
         break;
     case WINDOW_MENU_CLOSE:
         if (!window->not_closeable) window->ops->request_close(window);
+        break;
+    case WINDOW_MENU_NO_BORDER:
+        set_window_no_border(window, !window->no_border);
         break;
     default:
         break;
@@ -8953,7 +9018,10 @@ static void cursor_button(struct wl_listener *listener, void *data) {
             double fx, fy;
             pointer_motion(server, event->time_msec);
             window = decoration_at(server, server->cursor->x, server->cursor->y, &fx, &fy);
-            if (window) focus_window(server, window);
+            if (window) {
+                window->decoration_press_active = keyboard_focused_window(server) == window;
+                focus_window(server, window);
+            }
         }
         if (window && window->decoration) {
             server->decoration_press_window = window;
@@ -12092,6 +12160,8 @@ int main(int argc, char *argv[]) {
             .request = decoration_window_request,
             .begin_grab = decoration_window_begin_grab,
             .cursor_changed = decoration_window_cursor,
+            .double_click = decoration_window_double_click,
+            .press_command = decoration_window_press_command,
         };
         // Optional: without the helper every client draws its own decorations.
         server.decorations = decoration_manager_create(&decoration_host);
