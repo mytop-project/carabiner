@@ -130,7 +130,7 @@ void keyboard_settings_rule_names(const struct keyboard_settings *settings, stru
 
 // Splits a KConfig list into fixed slots; returns how many entries it had.
 static size_t split_list(const char *list, char out[][64], size_t max) {
-    for (size_t i = 0; i < max; i++) out[i][0] = '\0';
+    memset(out, 0, max * sizeof(out[0])); // whole slots: lists are compared with memcmp
     if (empty(list)) return 0;
     size_t count = 0;
     const char *start = list;
