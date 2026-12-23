@@ -144,6 +144,47 @@ def main():
         w(f"**Settings modules that work on KDE and not on Lavender ({len(gaps)}):** " + (", ".join(gaps) or "none"))
         w("")
 
+    # Launch feedback: did the area next to the pointer change while the app started?
+    w("## Launch feedback (bouncing icon by the pointer)\n")
+    w("Pointer at 400,300. Share of pixels changed in the 64x64 area right of and below the pointer, compared with the screen before launching.\n")
+    w("| Frame | KDE Plasma | Lavender |")
+    w("|---|---|---|")
+    frames = {}
+    for d, r in runs.items():
+        shots = {}
+        last_png = None
+        for det in r["details"].get("launch_feedback", []):
+            if det.get("screenshot"):
+                last_png = results / d / "testresults" / det["screenshot"]
+            elif det.get("title", "").startswith("pointer:") and last_png is not None:
+                shots[det["title"][8:]] = last_png
+        frames[d] = shots
+    names = []
+    for d in DESKTOPS:
+        for n in frames.get(d, {}):
+            if n not in names:
+                names.append(n)
+    for n in names:
+        cells = []
+        for d in DESKTOPS:
+            shot = frames.get(d, {}).get(n)
+            before = frames.get(d, {}).get("before")
+            if shot is None:
+                cells.append("not taken")
+                continue
+            name = f"{d}-launch-{n}.png"
+            shutil.copy(shot, report / "screens" / name)
+            frac = None
+            if Image is not None and before is not None and n != "before":
+                box = (400 + 8, 300 + 8, 400 + 72, 300 + 72)
+                a = Image.open(before).convert("RGB").crop(box)
+                b = Image.open(shot).convert("RGB").crop(box)
+                diff = ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > 24 else 0)
+                frac = diff.histogram()[255] / (64 * 64)
+            cells.append((f"{frac:.0%} changed" if frac is not None else "") + f" ([shot](screens/{name}))")
+        w(f"| {n} | {cells[0]} | {cells[1]} |")
+    w("")
+
     # Inventory.
     if all(d in runs for d in DESKTOPS):
         w("## What each session offers (inventory diff)\n")

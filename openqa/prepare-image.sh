@@ -1,12 +1,15 @@
 #!/bin/bash
-# prepare-image.sh WORKDIR REPO_FILE
+# prepare-image.sh WORKDIR REPO_FILE [TEST_REPO_DIR]
 # Build the openQA test image on a GitHub-hosted runner with KVM: Fedora Cloud Base Generic 45, then in the
 # guest (cloud-init, first boot) the whole stock KDE Plasma environment group, onii-lavender-desktop from the
 # Onii Rainbow unstable repository and Plasma Login, so KDE and Lavender share one install like on the X13.
-# Leaves WORKDIR/disk.qcow2 and WORKDIR/prep-serial.log. Fails if the guest did not report success.
+# With TEST_REPO_DIR (the Fedora 45 repository of a Fedora Unstable packages run, e.g. a develop test build),
+# that repository is served to the guest and preferred over the public one, so a build is tested before it is
+# promoted. Leaves WORKDIR/disk.qcow2 and WORKDIR/prep-serial.log. Fails if the guest did not report success.
 set -euo pipefail
 work=$1
 repo_file=$(realpath "$2")
+test_repo=${3:+$(realpath "$3")}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$work"
 cd "$work"
@@ -24,6 +27,16 @@ mv "$image" disk.qcow2
 qemu-img resize disk.qcow2 40G
 
 b64() { base64 -w0 "$1"; }
+http_pid=
+if [ -n "$test_repo" ]; then
+  test -f "$test_repo/repodata/repomd.xml" || { echo "No repository metadata in $test_repo" >&2; exit 1; }
+  python3 -m http.server 8080 --bind 127.0.0.1 --directory "$test_repo" >/dev/null 2>&1 &
+  http_pid=$!
+  trap '[ -n "$http_pid" ] && kill "$http_pid" 2>/dev/null' EXIT
+  test_repo_def=$(printf '%s\n' '[onii-rainbow-test]' 'name=Onii Rainbow build under test' \
+    'baseurl=http://10.0.2.2:8080/' 'enabled=1' 'gpgcheck=0' 'repo_gpgcheck=0' 'priority=1')
+  echo "Testing the repository in $test_repo"
+fi
 repo_enabled=$(sed 's/^enabled=0$/enabled=1/' "$repo_file")
 cat > user-data <<YAML
 #cloud-config
@@ -43,6 +56,7 @@ write_files:
   - path: /etc/yum.repos.d/onii-rainbow-unstable.repo
     encoding: b64
     content: $(printf '%s\n' "$repo_enabled" | base64 -w0)
+$( [ -n "$test_repo" ] && printf '  - path: /etc/yum.repos.d/onii-rainbow-test.repo\n    encoding: b64\n    content: %s\n' "$(printf '%s\n' "$test_repo_def" | base64 -w0)" )
   - path: /usr/local/bin/oqa-user-run
     permissions: '0755'
     encoding: b64
