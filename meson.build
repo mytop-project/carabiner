@@ -271,7 +271,7 @@ window_policy_sources = files('tiling.c')
 
 executable(
   'mytop-compositor',
-  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'overview.c', 'overview_layout.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
@@ -356,6 +356,23 @@ window_thumbnails_test = executable(
   include_directories: include_directories('.'),
 )
 test('window-thumbnails-geometry', window_thumbnails_test, timeout: 30)
+overview_layout_test = executable(
+  'test-overview-layout',
+  ['tests/test_overview_layout.c', 'overview_layout.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('overview-expo-layout', overview_layout_test, timeout: 30)
+overview_test = executable(
+  'test-overview',
+  ['tests/test_overview.c', 'overview.c', 'overview_layout.c', 'window_switcher.c', 'window_thumbnails.c',
+   'kconfig_file.c'],
+  dependencies: [wayland_server, wlroots, libdrm, pangocairo, xkbcommon, libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('overview-modes-and-input', overview_test, timeout: 30)
 plasma_shell_test = executable(
   'test-plasma-shell',
   ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_code],
