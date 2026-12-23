@@ -127,11 +127,16 @@
 #include "screen_edges.h"
 #include "window_rules.h"
 #include "window_menu.h"
+#include "kwin_window_info.h"
 #include "effects_scene.h"
 #include "a11y_effects.h"
 #include "a11y_render.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
+#include "keyboard_layouts.h"
+#include "kde_keyboard_dbus.h"
+#include "kde_keystate.h"
+#include "keyboard_a11y.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
 #include "mytop-form-factor-v1-server-protocol.h"
 #include "mytop-global-shortcuts-v1-server-protocol.h"
@@ -366,6 +371,11 @@ struct server {
     struct kwin_session_dbus *kwin_session;
     struct kwin_screenshot *kwin_screenshot;
     struct screensaver_host *screensaver;
+    struct keyboard_layouts *keyboard_layouts; // kxkbrc layouts, one keymap and layout for every keyboard (#1017 K2)
+    struct kde_keyboard_dbus *kde_keyboard;     // org.kde.keyboard and System Settings' save notices
+    bool syncing_keyboards;
+    struct kde_keystate *keystate;              // org_kde_kwin_keystate for the keyboard indicator
+    struct keyboard_a11y *keyboard_a11y;        // sticky and bounce keys from kaccessrc (#1017 K19)
     struct lock_logind *lock_logind;
     bool screensaver_inhibited;
     uint64_t last_activity_ms;
@@ -397,6 +407,10 @@ struct server {
     struct window *window_menu_window;
     struct wlr_scene_buffer *window_menu_surfaces[WINDOW_MENU_PANEL_COUNT];
     uint32_t window_menu_key, window_menu_button;
+    // org.kde.KWin getWindowInfo/queryWindowInfo for the Window Rules page (kwin_window_info.h); `picking_window`
+    // while the person picks a window for it.
+    struct kwin_window_info *kwin_window_info;
+    bool picking_window;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -663,6 +677,8 @@ struct window {
     bool keep_above, keep_below;
     // Set by window rules: kept off the task manager, or not closed by the window manager's own close actions.
     bool skip_taskbar, not_closeable;
+    // KWin's internal id for the window, as the Window Rules page names it ("{...}"), made when it first maps.
+    char uuid[40];
     bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
@@ -1037,6 +1053,7 @@ static bool prompt_key(struct server *server, struct wlr_keyboard *keyboard, con
 static bool window_menu_handle_key(struct server *server, struct wlr_keyboard *keyboard,
     const struct wlr_keyboard_key_event *event);
 static void window_menu_hide(struct server *server);
+static void finish_window_pick(struct server *server, bool pick);
 static void prompt_press(struct server *server, double lx, double ly);
 static int prompt_timer_tick(void *data);
 
@@ -4965,6 +4982,22 @@ static bool session_capture(void *data, void *toplevel, struct session_window_st
     return false;
 }
 
+// A random id in KWin's format (QUuid::toString: braces, lower-case hex), for getWindowInfo.
+static void make_window_uuid(struct window *window) {
+    unsigned char bytes[16] = {0};
+    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (read(fd, bytes, sizeof(bytes)) != (ssize_t)sizeof(bytes)) memset(bytes, 0, sizeof(bytes));
+        close(fd);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant
+    snprintf(window->uuid, sizeof(window->uuid),
+        "{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+}
+
 // Window rules (piece E of tracker #1017): what kwinrulesrc decides for this window, applied when it first maps
 // (`initial`) and again when the rules are reloaded, where only Force, ApplyNow and ForceTemporarily act.
 // Desktops wait for piece D's desktop ids, no-titlebar for piece I's decorations, opacity for piece F.
@@ -5083,6 +5116,7 @@ static void map_window(struct window *window, struct window *parent_window,
         wl_list_insert(&server->mapped_windows, &window->mapped_link);
     }
     update_window_suspension(window);
+    if (!window->uuid[0]) make_window_uuid(window);
     apply_window_rules(window, true);
 }
 
@@ -5178,6 +5212,7 @@ static void unmap_window(struct window *window) {
     window->tile_mode = TILE_NONE;
     window->keep_above = window->keep_below = false;
     window->skip_taskbar = window->not_closeable = false;
+    window->uuid[0] = '\0';
     bool active = next_workspace_window(server, &server->mapped_windows) == window;
     drop_taskbar_window(window);
     wl_list_remove(&window->mapped_link);
@@ -5250,6 +5285,7 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
     cancel_switcher_for_window(window);
+    keyboard_layouts_window_gone(window->server->keyboard_layouts, window);
     overview_forget(window->server->overview, window);
     struct window_share *share = share_for_window(window->server, window);
     if (share) {
@@ -6119,6 +6155,7 @@ static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
     cancel_switcher_for_window(window);
+    keyboard_layouts_window_gone(window->server->keyboard_layouts, window);
     overview_forget(window->server->overview, window);
     xwayland_detach(window);
     window->xsurface->data = NULL;
@@ -6579,6 +6616,10 @@ static void keyboard_focus_changed(struct wl_listener *listener, void *data) {
         text_input_focus(server, entry, event->new_surface);
     }
     update_text_input_support(server);
+    // SwitchMode Window, WinClass and Desktop follow the active window (KWin's windowActivated).
+    struct window *focused = keyboard_focused_window(server);
+    keyboard_layouts_focus(server->keyboard_layouts, focused,
+        focused ? focused->ops->get_identity(focused).app_id : NULL, (int)server->workspace);
 }
 
 static void new_text_input(struct wl_listener *listener, void *data) {
@@ -7218,6 +7259,11 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
 static bool super_launcher_released(struct device *device, const struct wlr_keyboard_key_event *event) {
     struct server *server = device->server;
     if (!server->super_launcher_shortcut || !server->launcher || server->locked) return false;
+    // A registered modifier-only shortcut on Meta (plasmashell's launcher) answers the tap instead.
+    if (kglobalaccel_host_holds_modifier_only(server->kglobalaccel, KGLOBALACCEL_MOD_LOGO)) {
+        server->super_tap_device = NULL;
+        return false;
+    }
 
     if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
         const bool tapped = server->super_tap_device == device && server->super_tap_key == event->keycode;
@@ -7273,8 +7319,22 @@ static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyb
     const xkb_layout_index_t layout = xkb_state_key_get_layout(keyboard->xkb_state, code);
     const xkb_keysym_t *symbols = NULL;
     const int count = xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, layout, 0, &symbols);
-    const uint32_t keysym = count > 0 ? symbols[0] : 0;
+    uint32_t keysym = count > 0 ? symbols[0] : 0;
     const uint32_t held = wlr_keyboard_get_modifiers(keyboard);
+    // QXkbCommon::lookupLatinKeysym: with Ctrl, Alt or Meta held on a non-latin layout, the first other layout
+    // with a latin symbol on this key names the shortcut, so Meta+Alt+K still switches from a Cyrillic layout.
+    if (keysym > 0xff && !kglobalaccel_qt_key_from_keysym(keysym)
+            && (held & (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO))) {
+        const xkb_layout_index_t layouts = xkb_keymap_num_layouts_for_key(keyboard->keymap, code);
+        for (xkb_layout_index_t other = 0; other < layouts; other++) {
+            const xkb_keysym_t *latin = NULL;
+            if (other != layout && xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, other, 0, &latin) == 1
+                    && latin[0] <= 0xff) {
+                keysym = latin[0];
+                break;
+            }
+        }
+    }
     uint32_t modifiers = 0;
     if (held & WLR_MODIFIER_SHIFT) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_SHIFT;
     if (held & WLR_MODIFIER_CTRL) modifiers |= MYTOP_GLOBAL_SHORTCUTS_V1_MODIFIER_CTRL;
@@ -7290,7 +7350,7 @@ static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyb
         modifiers, pressed);
 }
 
-static void keyboard_key(struct wl_listener *listener, void *data) {
+static void keyboard_key_deliver(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, key);
     note_input_activity(device->server);
     device->server->last_input_touch = false;
@@ -7304,6 +7364,13 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     // Shortcuts can change focus, so the new client needs this keyboard's state.
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     struct server *server = device->server;
+    if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_LEFTMETA
+            && event->keycode != KEY_RIGHTMETA && event->keycode != KEY_LEFTSHIFT && event->keycode != KEY_RIGHTSHIFT
+            && event->keycode != KEY_LEFTCTRL && event->keycode != KEY_RIGHTCTRL && event->keycode != KEY_LEFTALT
+            && event->keycode != KEY_RIGHTALT) {
+        // Any other key, even one the compositor keeps (Meta+Left), means Meta was not tapped alone.
+        kglobalaccel_host_cancel_modifier_only(server->kglobalaccel);
+    }
     if (prompt_key(server, keyboard, event)) return;
     if (window_menu_handle_key(server, keyboard, event)) return;
     if (overview_key_event(device, keyboard, event)) return;
@@ -7328,12 +7395,197 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     if (launch) start_child(device->server, device->server->launcher, LAUNCHER_CHILD);
 }
 
+// Lock and modifier state for Plasma's keyboard indicator, from the seat's keyboard.
+static void update_keystate(struct server *server) {
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    if (!server->keystate || !keyboard || !keyboard->keymap) return;
+    struct kde_keystate_masks masks;
+    kde_keystate_masks_from_keymap(&masks, keyboard->keymap);
+    struct kde_keystate_state state;
+    kde_keystate_from_mods(&state, &masks, keyboard->modifiers.depressed, keyboard->modifiers.latched,
+        keyboard->modifiers.locked, keyboard->leds & WLR_LED_SCROLL_LOCK);
+    kde_keystate_update(server->keystate, &state);
+}
+
+static bool keystate_may_see_pressed(void *data, const struct wl_client *client) {
+    return client && private_shell_client(data) == client;
+}
+
+// KWin has one keyboard state for the seat: every keyboard carries the current layout and the lock keys.
+static void sync_keyboards(struct server *server, struct wlr_keyboard *source) {
+    const uint32_t locked = keyboard_layouts_locked(server->keyboard_layouts);
+    const uint32_t group = keyboard_layouts_current(server->keyboard_layouts);
+    server->syncing_keyboards = true;
+    struct device *device;
+    wl_list_for_each(device, &server->devices, link) {
+        if (device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+        struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+        if (keyboard == source || (keyboard->modifiers.locked == locked && keyboard->modifiers.group == group)) {
+            continue;
+        }
+        wlr_keyboard_notify_modifiers(keyboard, keyboard->modifiers.depressed, keyboard->modifiers.latched,
+            locked, group);
+    }
+    server->syncing_keyboards = false;
+    struct wlr_keyboard *seat_keyboard = wlr_seat_get_keyboard(server->seat);
+    if (seat_keyboard) wlr_seat_keyboard_notify_modifiers(server->seat, &seat_keyboard->modifiers);
+    update_keystate(server);
+}
+
+static void keyboard_layout_changed(void *data, uint32_t index, bool announce) {
+    struct server *server = data;
+    sync_keyboards(server, NULL);
+    kde_keyboard_dbus_layout_changed(server->kde_keyboard, index, announce);
+}
+
+static void apply_keyboard_a11y(struct server *server);
+static void update_keyboard_a11y_masks(struct server *server);
+
+// System Settings saved kxkbrc or kcminputrc: a new keymap, layout list or repeat rate, as KWin's reconfigure.
+static void keyboard_config_changed(void *data, const char *file) {
+    struct server *server = data;
+    if (!strcmp(file, "kaccessrc")) {
+        if (keyboard_a11y_reload(server->keyboard_a11y)) apply_keyboard_a11y(server);
+        return;
+    }
+    if (strcmp(file, "kxkbrc") && strcmp(file, "kcminputrc")) return;
+    const unsigned changed = keyboard_layouts_reload(server->keyboard_layouts);
+    struct xkb_keymap *keymap = keyboard_layouts_keymap(server->keyboard_layouts);
+    const struct keyboard_settings *settings = keyboard_layouts_settings(server->keyboard_layouts);
+    if ((changed & (KEYBOARD_RELOAD_KEYMAP | KEYBOARD_RELOAD_REPEAT)) && keymap && settings) {
+        server->syncing_keyboards = true;
+        struct device *device;
+        wl_list_for_each(device, &server->devices, link) {
+            if (device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+            struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+            if (changed & KEYBOARD_RELOAD_KEYMAP) wlr_keyboard_set_keymap(keyboard, keymap);
+            wlr_keyboard_set_repeat_info(keyboard, settings->repeat_rate, settings->repeat_delay);
+        }
+        server->syncing_keyboards = false;
+        sync_keyboards(server, NULL);
+    }
+    if (changed & KEYBOARD_RELOAD_LIST) kde_keyboard_dbus_layout_list_changed(server->kde_keyboard);
+    if (changed & KEYBOARD_RELOAD_KEYMAP) update_keyboard_a11y_masks(server);
+}
+
+static void next_layout_shortcut(void *data) {
+    keyboard_layouts_switch_next(((struct server *)data)->keyboard_layouts);
+}
+
+static void last_used_layout_shortcut(void *data) {
+    keyboard_layouts_switch_last_used(((struct server *)data)->keyboard_layouts);
+}
+
+// KeyboardLayout::init: KWin's own component, listed in System Settings > Shortcuts.
+static void register_layout_shortcuts(struct server *server) {
+    static const char component[] = "KDE Keyboard Layout Switcher";
+    static const char friendly[] = "Keyboard Layout Switcher";
+    const int next[] = {KGLOBALACCEL_QT_META | KGLOBALACCEL_QT_ALT | 'K'};
+    const int last_used[] = {KGLOBALACCEL_QT_META | KGLOBALACCEL_QT_ALT | 'L'};
+    if (!kglobalaccel_host_add_internal(server->kglobalaccel, component, friendly, "Switch to Next Keyboard Layout",
+            "Switch to Next Keyboard Layout", next, 1, next_layout_shortcut, server)
+            || !kglobalaccel_host_add_internal(server->kglobalaccel, component, friendly,
+                "Switch to Last-Used Keyboard Layout", "Switch to Last-Used Keyboard Layout", last_used, 1,
+                last_used_layout_shortcut, server)) {
+        wlr_log(WLR_INFO, "Keyboard layout shortcuts unavailable without the shortcut service");
+    }
+}
+
+// The xkb bits sticky keys manages: Shift, Control, Mod1, Mod4 and Mod5 of the seat's keymap.
+static void update_keyboard_a11y_masks(struct server *server) {
+    struct xkb_keymap *keymap = keyboard_layouts_keymap(server->keyboard_layouts);
+    static const char *const names[KEYBOARD_A11Y_MODIFIERS] = {
+        XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_CTRL, XKB_MOD_NAME_ALT, XKB_MOD_NAME_LOGO, "Mod5"};
+    uint32_t masks[KEYBOARD_A11Y_MODIFIERS] = {0};
+    for (int m = 0; keymap && m < KEYBOARD_A11Y_MODIFIERS; m++) {
+        const xkb_mod_index_t index = xkb_keymap_mod_get_index(keymap, names[m]);
+        if (index != XKB_MOD_INVALID && index < 32) masks[m] = 1u << index;
+    }
+    keyboard_a11y_set_masks(server->keyboard_a11y, masks);
+}
+
+// Gives every keyboard the modifiers sticky keys latched or locked.
+static void apply_keyboard_a11y(struct server *server) {
+    const uint32_t managed = keyboard_a11y_managed(server->keyboard_a11y);
+    const uint32_t latched = keyboard_a11y_latched(server->keyboard_a11y);
+    const uint32_t locked = keyboard_a11y_locked(server->keyboard_a11y);
+    server->syncing_keyboards = true;
+    struct device *device;
+    wl_list_for_each(device, &server->devices, link) {
+        if (device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+        struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+        const uint32_t new_latched = (keyboard->modifiers.latched & ~managed) | latched;
+        const uint32_t new_locked = (keyboard->modifiers.locked & ~managed) | locked;
+        if (new_latched == keyboard->modifiers.latched && new_locked == keyboard->modifiers.locked) continue;
+        wlr_keyboard_notify_modifiers(keyboard, keyboard->modifiers.depressed, new_latched, new_locked,
+            keyboard->modifiers.group);
+    }
+    server->syncing_keyboards = false;
+    struct wlr_keyboard *seat_keyboard = wlr_seat_get_keyboard(server->seat);
+    if (seat_keyboard) {
+        keyboard_layouts_keyboard_state(server->keyboard_layouts, seat_keyboard->modifiers.locked,
+            seat_keyboard->modifiers.group);
+        wlr_seat_keyboard_notify_modifiers(server->seat, &seat_keyboard->modifiers);
+    }
+    update_keystate(server);
+}
+
+// After a click: the client has had the button with the latched modifiers, now they are used up.
+static void keyboard_a11y_idle(void *data) {
+    apply_keyboard_a11y(data);
+}
+
+// Which modifier a key is for sticky keys, from its symbol (StickyKeysFilter's Qt keys).
+static int a11y_modifier_for_key(struct wlr_keyboard *keyboard, uint32_t keycode) {
+    if (!keyboard->keymap || !keyboard->xkb_state) return KEYBOARD_A11Y_NOT_MODIFIER;
+    const xkb_keycode_t code = keycode + 8;
+    const xkb_layout_index_t layout = xkb_state_key_get_layout(keyboard->xkb_state, code);
+    const xkb_keysym_t *symbols = NULL;
+    if (layout == XKB_LAYOUT_INVALID
+            || xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, layout, 0, &symbols) < 1) {
+        return KEYBOARD_A11Y_NOT_MODIFIER;
+    }
+    switch (symbols[0]) {
+    case XKB_KEY_Shift_L: case XKB_KEY_Shift_R: return KEYBOARD_A11Y_SHIFT;
+    case XKB_KEY_Control_L: case XKB_KEY_Control_R: return KEYBOARD_A11Y_CONTROL;
+    case XKB_KEY_Alt_L: case XKB_KEY_Alt_R: return KEYBOARD_A11Y_ALT;
+    case XKB_KEY_Super_L: case XKB_KEY_Super_R: case XKB_KEY_Meta_L: case XKB_KEY_Meta_R: return KEYBOARD_A11Y_META;
+    case XKB_KEY_ISO_Level3_Shift: return KEYBOARD_A11Y_ALTGR;
+    default: return KEYBOARD_A11Y_NOT_MODIFIER;
+    }
+}
+
+// Accessibility keys come first, as KWin's input filters: bounce keys can drop a key, sticky keys latch and lock.
+static void keyboard_key(struct wl_listener *listener, void *data) {
+    struct device *device = wl_container_of(listener, device, key);
+    struct wlr_keyboard_key_event *event = data;
+    struct server *server = device->server;
+    struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+    const unsigned a11y = keyboard_a11y_key(server->keyboard_a11y, event->keycode,
+        a11y_modifier_for_key(keyboard, event->keycode), event->state == WL_KEYBOARD_KEY_STATE_PRESSED,
+        event->time_msec);
+    if (a11y & KEYBOARD_A11Y_REJECT) {
+        // wlroots applies the key to the keyboard's state after this listener; a dropped key must not count.
+        event->update_state = false;
+        return;
+    }
+    keyboard_key_deliver(listener, data);
+    if (a11y & KEYBOARD_A11Y_CHANGED) apply_keyboard_a11y(server);
+}
+
 static void keyboard_modifiers(struct wl_listener *listener, void *data) {
     (void)data;
     struct device *device = wl_container_of(listener, device, modifiers);
+    if (device->server->syncing_keyboards) return;
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+    // A group toggle option or a lock key on this keyboard counts for all of them.
+    if (keyboard_layouts_keyboard_state(device->server->keyboard_layouts, keyboard->modifiers.locked,
+            keyboard->modifiers.group)) {
+        sync_keyboards(device->server, keyboard);
+    }
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     wlr_seat_keyboard_notify_modifiers(device->server->seat, &keyboard->modifiers);
+    update_keystate(device->server);
     // Releasing the key that opened the switcher (Alt or Meta) picks the selected window.
     const uint32_t held = device->server->switcher_modifier ? device->server->switcher_modifier : WLR_MODIFIER_ALT;
     if (device->server->switcher_device == device && !(wlr_keyboard_get_modifiers(keyboard) & held)) {
@@ -7509,8 +7761,10 @@ static void new_input(struct wl_listener *listener, void *data) {
         attach_touch_device(device);
     } else {
         struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(handle);
-        struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-        struct xkb_keymap *keymap = context
+        // The seat's keymap from kxkbrc (keyboard_layouts.c); the code below is the fallback without it.
+        struct xkb_keymap *seat_keymap = keyboard_layouts_keymap(server->keyboard_layouts);
+        struct xkb_context *context = seat_keymap ? NULL : xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        struct xkb_keymap *keymap = seat_keymap ? xkb_keymap_ref(seat_keymap) : context
             ? xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
         if (context && !keymap) {
             const struct xkb_rule_names fallback = {
@@ -7529,7 +7783,14 @@ static void new_input(struct wl_listener *listener, void *data) {
             free(device);
             return;
         }
-        wlr_keyboard_set_repeat_info(keyboard, server->keyboard_repeat_rate, server->keyboard_repeat_delay);
+        const struct keyboard_settings *keyboard_settings = keyboard_layouts_settings(server->keyboard_layouts);
+        if (keyboard_settings) {
+            wlr_keyboard_set_repeat_info(keyboard, keyboard_settings->repeat_rate, keyboard_settings->repeat_delay);
+            wlr_keyboard_notify_modifiers(keyboard, 0, 0, keyboard_layouts_locked(server->keyboard_layouts),
+                keyboard_layouts_current(server->keyboard_layouts));
+        } else {
+            wlr_keyboard_set_repeat_info(keyboard, server->keyboard_repeat_rate, server->keyboard_repeat_delay);
+        }
         listen_wayland(&keyboard->events.key, &device->key, keyboard_key);
         listen_wayland(&keyboard->events.modifiers, &device->modifiers, keyboard_modifiers);
     }
@@ -8360,6 +8621,12 @@ static void finish_window_menu(struct server *server, struct window_menu_result 
 }
 
 static bool window_menu_pointer_moved(struct server *server) {
+    if (server->picking_window) {
+        // Picking a window for the Window Rules page: no client sees the pointer until the click.
+        wlr_seat_pointer_notify_clear_focus(server->seat);
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "crosshair");
+        return true;
+    }
     if (!server->window_menu_open) return false;
     if (server->locked) {
         window_menu_hide(server);
@@ -8395,6 +8662,11 @@ static bool window_menu_handle_key(struct server *server, struct wlr_keyboard *k
     }
     const uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard)
         & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL);
+    if (server->picking_window && event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode == KEY_ESC) {
+        finish_window_pick(server, false);
+        server->window_menu_key = event->keycode;
+        return true;
+    }
     if (!server->window_menu_open) {
         if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED || event->keycode != KEY_F3 || modifiers != WLR_MODIFIER_ALT
                 || server->locked || server->focused_layer) {
@@ -8946,6 +9218,10 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     note_input_activity(server);
     server->last_input_touch = false;
     struct wlr_pointer_button_event *event = data;
+    kglobalaccel_host_cancel_modifier_only(server->kglobalaccel); // Meta+click is not a Meta tap
+    if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && keyboard_a11y_pointer_released(server->keyboard_a11y)) {
+        wl_event_loop_add_idle(wl_display_get_event_loop(server->display), keyboard_a11y_idle, server);
+    }
     if (prompt_up(server)) {
         if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && event->button == BTN_LEFT) {
             prompt_press(server, server->cursor->x, server->cursor->y);
@@ -8974,6 +9250,11 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         cancel_switcher(server);
     }
     if (window_menu_button(server, event)) {
+        return;
+    }
+    if (server->picking_window && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        finish_window_pick(server, event->button == BTN_LEFT);
+        server->policy_button = event->button;
         return;
     }
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && server->menu_grab && server->grabbed_window) {
@@ -9082,6 +9363,7 @@ static void cursor_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, axis);
     note_input_activity(server);
     struct wlr_pointer_axis_event *event = data;
+    kglobalaccel_host_cancel_modifier_only(server->kglobalaccel);
     if (prompt_up(server) || overview_current_mode(server->overview) != OVERVIEW_CLOSED) return;
     // Workspace switches clear pointer focus even if the cursor stays still.
     if (!server->seat->pointer_state.focused_surface &&
@@ -11018,6 +11300,110 @@ static enum kglobalaccel_access accel_access(void *data, const struct caller_ide
     return KGLOBALACCEL_ASK;
 }
 
+// getWindowInfo and queryWindowInfo for KDE's Window Rules page (kwin_window_info.h): only the settings program
+// the compositor started may ask, and a queried window is the one the person clicks next.
+static void fill_window_info(struct window *window, struct kwin_window_info_data *out) {
+    memset(out, 0, sizeof(*out));
+    const struct window_identity identity = window->ops->get_identity(window);
+    const struct wlr_box box = window_layout_box(window);
+    snprintf(out->uuid, sizeof(out->uuid), "%s", window->uuid);
+    snprintf(out->resource_class, sizeof(out->resource_class), "%s", identity.app_id ? identity.app_id : "");
+    snprintf(out->resource_name, sizeof(out->resource_name), "%s", identity.app_id ? identity.app_id : "");
+    snprintf(out->desktop_file, sizeof(out->desktop_file), "%s", identity.app_id ? identity.app_id : "");
+    snprintf(out->caption, sizeof(out->caption), "%s", identity.title ? identity.title : "");
+    out->has_transient_parent = window->handle && window->handle->parent;
+    out->type = out->has_transient_parent ? 5 : 0; // KWin's WindowType: Dialog, Normal
+    out->x = box.x;
+    out->y = box.y;
+    out->width = box.width;
+    out->height = box.height;
+    out->minimized = window->minimized;
+    out->fullscreen = window->fullscreen;
+    out->keep_above = window->keep_above;
+    out->keep_below = window->keep_below;
+    out->skip_taskbar = window->skip_taskbar;
+    out->maximize_horizontal = out->maximize_vertical = window->maximized;
+    if (window->surface && window->surface->resource) {
+        pid_t pid = 0;
+        wl_client_get_credentials(wl_resource_get_client(window->surface->resource), &pid, NULL, NULL);
+        out->pid = (int)pid;
+    }
+}
+
+static bool facade_displays_authorized(void *data, int pid);
+
+static bool window_info_sender_allowed(void *data, void *message) {
+#ifdef MYTOP_HAVE_LOGIND
+    struct caller_identity caller;
+    if (!caller_identity_from_message(message, &caller)
+            || !caller_identity_is_trustworthy(&caller, (uint32_t)geteuid())) {
+        return false;
+    }
+    return facade_displays_authorized(data, (int)caller.pid);
+#else
+    (void)data;
+    (void)message;
+    return false;
+#endif
+}
+
+static bool window_info_lookup(void *data, const char *uuid, struct kwin_window_info_data *out) {
+    struct server *server = data;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->uuid[0] && !strcmp(window->uuid, uuid) && window->surface->mapped) {
+            fill_window_info(window, out);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool window_info_start_pick(void *data) {
+    struct server *server = data;
+    if (server->locked || prompt_up(server)) return false;
+    if (server->window_menu_open) window_menu_hide(server);
+    server->picking_window = true;
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "crosshair");
+    return true;
+}
+
+static void finish_window_pick(struct server *server, bool pick) {
+    server->picking_window = false;
+    struct window *window = NULL;
+    if (pick && !server->locked) {
+        struct wlr_surface *surface = NULL;
+        double sx, sy;
+        struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+        window = target ? target->window : NULL;
+        if (window && (!window->surface->mapped || !window->uuid[0])) window = NULL;
+    }
+    if (window) {
+        struct kwin_window_info_data data;
+        fill_window_info(window, &data);
+        kwin_window_info_pick_finished(server->kwin_window_info, &data);
+    } else {
+        kwin_window_info_pick_finished(server->kwin_window_info, NULL);
+    }
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+}
+
+static void attach_window_info(struct server *server, void *bus) {
+    if (server->picking_window) finish_window_pick(server, false);
+    kwin_window_info_destroy(server->kwin_window_info);
+    server->kwin_window_info = NULL;
+    if (bus) {
+        const struct kwin_window_info_callbacks callbacks = {
+            .data = server,
+            .sender_allowed = window_info_sender_allowed,
+            .lookup = window_info_lookup,
+            .start_pick = window_info_start_pick,
+        };
+        server->kwin_window_info = kwin_window_info_create(bus, &callbacks);
+    }
+}
+
 // The KWin input device objects (kwin_input_devices.h) live on the facade's bus.
 static const char *renderer_name(struct wlr_renderer *renderer) {
     // Carabiner renders with GLES2 or, without a GPU, pixman; a Vulkan renderer would also be reported as "gles".
@@ -11027,6 +11413,7 @@ static const char *renderer_name(struct wlr_renderer *renderer) {
 
 static void facade_bus_attached(void *data, void *bus) {
     struct server *server = data;
+    attach_window_info(server, bus);
     kwin_virtual_keyboard_dbus_destroy(server->kwin_virtual_keyboard);
     server->kwin_virtual_keyboard = NULL;
     if (bus) {
@@ -11625,6 +12012,13 @@ int main(int argc, char *argv[]) {
     server.input_devices = kwin_input_devices_create(&input_devices_callbacks, &server.input_config, NULL);
     server.keyboard_repeat_rate = integer_setting("MYTOP_KEYBOARD_REPEAT_RATE", 25, 0, 100);
     server.keyboard_repeat_delay = integer_setting("MYTOP_KEYBOARD_REPEAT_DELAY_MS", 600, 0, 5000);
+    const struct keyboard_layouts_events keyboard_layout_events = {.data = &server,
+        .layout_changed = keyboard_layout_changed};
+    server.keyboard_layouts = keyboard_layouts_create(&keyboard_layout_events, server.keyboard_repeat_rate,
+        server.keyboard_repeat_delay);
+    server.keyboard_a11y = keyboard_a11y_create();
+    keyboard_a11y_reload(server.keyboard_a11y);
+    update_keyboard_a11y_masks(&server);
     int status = EXIT_FAILURE;
     struct sleep_logind *sleep = NULL;
     bool listening = false;
@@ -11819,6 +12213,8 @@ int main(int argc, char *argv[]) {
         };
         server.activation_feedback = activation_feedback_create(server.display, &feedback_host);
         if (!server.activation_feedback) goto cleanup;
+        const struct kde_keystate_host keystate_host = {.data = &server, .may_see_pressed = keystate_may_see_pressed};
+        server.keystate = kde_keystate_create(server.display, &keystate_host);
         const struct session_management_host session_host = {
             .data = &server,
             .owner = session_owner,
@@ -11859,6 +12255,7 @@ int main(int argc, char *argv[]) {
         }
         server.kglobalaccel = kglobalaccel_host_create(wl_display_get_event_loop(server.display), &accel_callbacks);
         kglobalaccel_host_set_trace(server.kglobalaccel, key_trace_enabled());
+        register_layout_shortcuts(&server);
         struct wlr_data_control_manager_v1 *data_control = wlr_data_control_manager_v1_create(server.display);
         struct wlr_ext_data_control_manager_v1 *ext_data_control =
             wlr_ext_data_control_manager_v1_create(server.display, 1);
@@ -11983,6 +12380,11 @@ int main(int argc, char *argv[]) {
         };
         server.screensaver = screensaver_host_create(wl_display_get_event_loop(server.display),
             &screensaver_callbacks);
+        // Optional too: org.kde.keyboard for the layout widget, and rereading kxkbrc when Settings saves it.
+        const struct kde_keyboard_dbus_callbacks kde_keyboard_callbacks = {.data = &server,
+            .config_changed = keyboard_config_changed};
+        server.kde_keyboard = kde_keyboard_dbus_create(wl_display_get_event_loop(server.display),
+            server.keyboard_layouts, &kde_keyboard_callbacks);
     }
     for (size_t i = 0; i < server.share_count; i++) {
         struct window_share *share = &server.shares[i];
@@ -12332,6 +12734,8 @@ cleanup:
     if (server.focus_timer) {
         wl_event_source_remove(server.focus_timer);
     }
+    kwin_window_info_destroy(server.kwin_window_info);
+    server.kwin_window_info = NULL;
     window_rules_free(&server.window_rules);
     if (server.raise_timer) {
         wl_event_source_remove(server.raise_timer);
@@ -12353,6 +12757,8 @@ cleanup:
     server.desktops = NULL;
     screensaver_host_destroy(server.screensaver);
     server.screensaver = NULL;
+    kde_keyboard_dbus_destroy(server.kde_keyboard);
+    server.kde_keyboard = NULL;
     // Input devices are destroyed later and still call into the form factor.
     auto_rotate_destroy(server.auto_rotate);
     server.auto_rotate = NULL;
@@ -12373,6 +12779,8 @@ cleanup:
     activation_feedback_destroy(server.activation_feedback);
     session_management_destroy(server.session_management);
     server.activation_feedback = NULL;
+    kde_keystate_destroy(server.keystate);
+    server.keystate = NULL;
     plasma_shell_destroy(server.plasma_shell);
     server.plasma_shell = NULL;
     output_management_destroy(server.output_management);
@@ -12415,5 +12823,7 @@ cleanup:
     }
     wl_display_destroy(server.display);
     kwin_input_devices_destroy(server.input_devices);
+    keyboard_layouts_destroy(server.keyboard_layouts);
+    keyboard_a11y_destroy(server.keyboard_a11y);
     return status;
 }
