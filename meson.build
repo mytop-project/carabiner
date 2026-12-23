@@ -263,6 +263,13 @@ activation_feedback_code = custom_target(
   output: 'plasma-activation-feedback-protocol.c',
   command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
+keystate_xml = files('protocols/keystate.xml')
+keystate_header = custom_target('keystate-server-header', input: keystate_xml,
+  output: 'keystate-server-protocol.h', command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
+keystate_client_header = custom_target('keystate-client-header', input: keystate_xml,
+  output: 'keystate-client-protocol.h', command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+keystate_code = custom_target('keystate-code', input: keystate_xml,
+  output: 'keystate-protocol.c', command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
 libm = cc.find_library('m', required: false)
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 
@@ -275,7 +282,7 @@ executable(
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
-   'keyboard_layouts.c', 'kde_keyboard_dbus.c',
+   'keyboard_layouts.c', 'kde_keyboard_dbus.c', 'kde_keystate.c', keystate_header, keystate_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    'lock_logind.c',
    'kwin_input_devices.c',
@@ -514,6 +521,14 @@ if systemd.found()
   )
   test('kde-keyboard-dbus', kde_keyboard_dbus_test, timeout: 60)
 endif
+kde_keystate_test = executable(
+  'test-kde-keystate',
+  ['tests/test_kde_keystate.c', 'kde_keystate.c', keystate_header, keystate_client_header, keystate_code],
+  dependencies: [wayland_server, wayland_client, xkbcommon],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('kde-keystate', kde_keystate_test, timeout: 30)
 
 nightlight_test = executable(
   'test-nightlight',

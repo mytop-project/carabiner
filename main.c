@@ -110,6 +110,7 @@
 #include "virtual_keyboard.h"
 #include "keyboard_layouts.h"
 #include "kde_keyboard_dbus.h"
+#include "kde_keystate.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
 #include "mytop-form-factor-v1-server-protocol.h"
 #include "mytop-global-shortcuts-v1-server-protocol.h"
@@ -317,6 +318,7 @@ struct server {
     struct keyboard_layouts *keyboard_layouts; // kxkbrc layouts, one keymap and layout for every keyboard (#1017 K2)
     struct kde_keyboard_dbus *kde_keyboard;     // org.kde.keyboard and System Settings' save notices
     bool syncing_keyboards;
+    struct kde_keystate *keystate;              // org_kde_kwin_keystate for the keyboard indicator
     struct lock_logind *lock_logind;
     bool screensaver_inhibited;
     uint64_t last_activity_ms;
@@ -6132,6 +6134,22 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     if (launch) start_child(device->server, device->server->launcher, LAUNCHER_CHILD);
 }
 
+// Lock and modifier state for Plasma's keyboard indicator, from the seat's keyboard.
+static void update_keystate(struct server *server) {
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    if (!server->keystate || !keyboard || !keyboard->keymap) return;
+    struct kde_keystate_masks masks;
+    kde_keystate_masks_from_keymap(&masks, keyboard->keymap);
+    struct kde_keystate_state state;
+    kde_keystate_from_mods(&state, &masks, keyboard->modifiers.depressed, keyboard->modifiers.latched,
+        keyboard->modifiers.locked, keyboard->leds & WLR_LED_SCROLL_LOCK);
+    kde_keystate_update(server->keystate, &state);
+}
+
+static bool keystate_may_see_pressed(void *data, const struct wl_client *client) {
+    return client && private_shell_client(data) == client;
+}
+
 // KWin has one keyboard state for the seat: every keyboard carries the current layout and the lock keys.
 static void sync_keyboards(struct server *server, struct wlr_keyboard *source) {
     const uint32_t locked = keyboard_layouts_locked(server->keyboard_layouts);
@@ -6150,6 +6168,7 @@ static void sync_keyboards(struct server *server, struct wlr_keyboard *source) {
     server->syncing_keyboards = false;
     struct wlr_keyboard *seat_keyboard = wlr_seat_get_keyboard(server->seat);
     if (seat_keyboard) wlr_seat_keyboard_notify_modifiers(server->seat, &seat_keyboard->modifiers);
+    update_keystate(server);
 }
 
 static void keyboard_layout_changed(void *data, uint32_t index, bool announce) {
@@ -6215,6 +6234,7 @@ static void keyboard_modifiers(struct wl_listener *listener, void *data) {
     }
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     wlr_seat_keyboard_notify_modifiers(device->server->seat, &keyboard->modifiers);
+    update_keystate(device->server);
     // Releasing the key that opened the switcher (Alt or Meta) picks the selected window.
     const uint32_t held = device->server->switcher_modifier ? device->server->switcher_modifier : WLR_MODIFIER_ALT;
     if (device->server->switcher_device == device && !(wlr_keyboard_get_modifiers(keyboard) & held)) {
@@ -9607,6 +9627,8 @@ int main(int argc, char *argv[]) {
         };
         server.activation_feedback = activation_feedback_create(server.display, &feedback_host);
         if (!server.activation_feedback) goto cleanup;
+        const struct kde_keystate_host keystate_host = {.data = &server, .may_see_pressed = keystate_may_see_pressed};
+        server.keystate = kde_keystate_create(server.display, &keystate_host);
         server.global_shortcuts = global_shortcuts_create(server.display, &shortcuts_host);
         if (!server.global_shortcuts) {
             goto cleanup;
@@ -10073,6 +10095,8 @@ cleanup:
     server.launch = NULL;
     activation_feedback_destroy(server.activation_feedback);
     server.activation_feedback = NULL;
+    kde_keystate_destroy(server.keystate);
+    server.keystate = NULL;
     plasma_shell_destroy(server.plasma_shell);
     server.plasma_shell = NULL;
     output_management_destroy(server.output_management);
