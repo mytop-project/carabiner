@@ -1802,6 +1802,8 @@ static void output_management_applied(void *data, struct wlr_output *handle) {
     setups_schedule(server, false, true);
 }
 
+static uint32_t switching_key_bit(uint32_t keycode);
+
 static void keyboard_enter(struct server *server, struct wlr_surface *surface) {
     if (server->locked && !wlr_session_lock_surface_v1_try_from_wlr_surface(surface)) {
         return;
@@ -1809,18 +1811,26 @@ static void keyboard_enter(struct server *server, struct wlr_surface *surface) {
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
     if (keyboard) {
         uint32_t swallowed = 0;
+        const struct device *owner = NULL;
         struct device *device;
         wl_list_for_each(device, &server->devices, link) {
             if (device->handle == &keyboard->base) {
                 swallowed = device->swallowed_shortcuts;
+                owner = device;
                 break;
             }
         }
         uint32_t keycodes[WLR_KEYBOARD_KEYS_CAP];
         size_t count = 0;
         for (size_t i = 0; i < keyboard->num_keycodes; i++) {
-            if (!(swallowed & shortcut_for_key(keyboard->keycodes[i]))) {
-                keycodes[count++] = keyboard->keycodes[i];
+            const uint32_t code = keyboard->keycodes[i];
+            // Keys the overview or the switching shortcuts took stay with the compositor (piece C).
+            if (owner && ((code < 256 && (owner->overview_keys[code / 8] & (1u << (code % 8))))
+                    || (owner->switching_swallowed & switching_key_bit(code)))) {
+                continue;
+            }
+            if (!(swallowed & shortcut_for_key(code))) {
+                keycodes[count++] = code;
             }
         }
         wlr_seat_keyboard_notify_enter(server->seat, surface,
