@@ -377,6 +377,43 @@ jobs:
             >> repository/source-revisions.txt
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
+      - name: Include the verified droidtop-agent RPM
+        # The agent's own CI builds this RPM; its packaging job must have passed for the pinned commit, whatever
+        # unrelated jobs did (a macOS runner that never starts leaves that run unfinished).
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          api=https://api.github.com/repos/mytop-project/droidtop-agent/actions
+          get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          get "runs/$LAVENDER_AGENT_RUN" | jq -e --arg sha "$LAVENDER_AGENT_SOURCE" '
+            .head_sha == $sha and .path == ".github/workflows/ci.yml" and
+            .head_repository.full_name == "mytop-project/droidtop-agent"'
+          get "runs/$LAVENDER_AGENT_RUN/jobs?per_page=100" | jq -e --arg job "$LAVENDER_AGENT_JOB" '
+            [.jobs[] | select(.name == $job and .conclusion == "success")] | length == 1'
+          get "artifacts/$LAVENDER_AGENT_ARTIFACT" | jq -e \
+            --arg sha "$LAVENDER_AGENT_SOURCE" --argjson run "$LAVENDER_AGENT_RUN" \
+            --arg digest "sha256:$LAVENDER_AGENT_ARCHIVE_SHA256" '
+            (.expired | not) and .name == "droidtop-agent-linux-packages-x86_64" and
+            .digest == $digest and .workflow_run.id == $run and .workflow_run.head_sha == $sha'
+          get "artifacts/$LAVENDER_AGENT_ARTIFACT/zip" > "$tmp/agent.zip"
+          printf '%s  %s\n' "$LAVENDER_AGENT_ARCHIVE_SHA256" "$tmp/agent.zip" | sha256sum -c
+          mkdir "$tmp/rpms"
+          unzip -jq "$tmp/agent.zip" '*.rpm' -d "$tmp/rpms"
+          set -- "$tmp"/rpms/droidtop-agent-*.x86_64.rpm
+          test "$#" = 1 && test -f "$1"
+          test "$(rpm -qp --qf '%{NAME} %{ARCH}' "$1")" = "droidtop-agent x86_64"
+          cp "$1" repository/
+          printf 'droidtop-agent %s\ndroidtop-agent-run %s\ndroidtop-agent-artifact %s\ndroidtop-agent-archive-sha256 %s\n' \
+            "$LAVENDER_AGENT_SOURCE" "$LAVENDER_AGENT_RUN" "$LAVENDER_AGENT_ARTIFACT" "$LAVENDER_AGENT_ARCHIVE_SHA256" \
+            >> repository/source-revisions.txt
+          (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
+          createrepo_c --update repository
       - name: Include the verified Fedora 45 Lavender Settings RPM
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
         shell: bash

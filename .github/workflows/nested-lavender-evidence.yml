@@ -19,7 +19,7 @@ jobs:
     continue-on-error: true
     container:
       image: registry.fedoraproject.org/fedora:45
-      options: --cap-add=SYS_NICE
+      options: --cap-add=SYS_NICE --init
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

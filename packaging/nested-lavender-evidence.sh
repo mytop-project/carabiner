@@ -12,6 +12,12 @@ finish() {
     set +e
     if (( status )); then row "$stage" fail "see user.log"; fi
     ps -u "$UID" -o pid,ppid,stat,comm > processes.txt
+    echo "== processes and threads by name (top 15)"
+    ps -L -u "$UID" -o comm= | sort | uniq -c | sort -rn | head -n 15
+    echo "== user process limit: $(ulimit -u)"
+    echo "== parents of defunct processes"
+    ps -u "$UID" -o ppid=,stat= | awk '$2 ~ /^Z/ {print $1}' | sort | uniq -c | sort -rn | head -n 5 |
+        while read -r count parent; do printf '%s defunct under %s: %s\n' "$count" "$parent" "$(ps -o args= -p "$parent" | cut -c1-160)"; done
     for tool in diagnose power-check; do
         timeout 90 env -i "${nested[@]}" "/usr/share/mytop-session/mytop-lavender-$tool" > "$tool.txt" 2>&1
         row "$tool" info "exit $? (see $tool.txt)"
@@ -160,6 +166,7 @@ row manager pass "live with visible change"
 kill -- "-$manager"
 sleep 5
 stage=crash
+set -x
 shot before-foot
 "${client[@]}" foot /usr/bin/sleep 120 > foot.log 2>&1 &
 victim=$!
