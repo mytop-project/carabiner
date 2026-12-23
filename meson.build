@@ -305,7 +305,7 @@ gles_args = egl.found() and glesv2.found() ? ['-DMYTOP_HAVE_GLES'] : []
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
-window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c')
+window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c')
 
 executable(
   'mytop-compositor',
@@ -789,3 +789,12 @@ window_rules_test = executable(
   include_directories: include_directories('.'),
 )
 test('window-rules', window_rules_test, timeout: 30)
+
+window_menu_test = executable(
+  'test-window-menu',
+  ['tests/test_window_menu.c', 'window_menu.c'],
+  dependencies: [wayland_server, wlroots, libdrm, pangocairo],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('window-menu', window_menu_test, timeout: 30)
