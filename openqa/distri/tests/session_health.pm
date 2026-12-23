@@ -29,6 +29,8 @@ sub run ($self) {
     script_run 'ps -u tester -o pid,comm,args --no-headers | cut -c1-300 > /var/tmp/oqa/processes.txt';
     script_run q{journalctl -b -o short-monotonic --no-pager _UID=$(id -u tester) | grep -iE 'segfault|dumped core|abort|fatal|crash|exited, code|Failed to start|Main process exited' | tail -n 80 > /var/tmp/oqa/session-errors.txt}, timeout => 60;
     script_run q{journalctl -b -o short-monotonic --no-pager | grep -iE 'mytop|carabiner|lavender|plasmalogin' | tail -n 120 > /var/tmp/oqa/session-journal-tail.txt}, timeout => 60;
+    # The desktop's own session logs: Lavender's (under its XDG_STATE_HOME) and Plasma Login's.
+    script_run q{for f in $(find /home/tester -name 'lavender-session.log*' -o -name 'wayland-session.log' 2>/dev/null); do echo "== $f"; tail -n 150 "$f"; done > /var/tmp/oqa/session-logs.txt 2>&1}, timeout => 60;
 }
 
 sub test_flags ($self) { {fatal => 0} }
