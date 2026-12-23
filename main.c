@@ -120,6 +120,7 @@
 #include "input_method_v1.h"
 #include "input_panel.h"
 #include "kwin_virtual_keyboard_dbus.h"
+#include "touch_edges.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
@@ -440,6 +441,7 @@ struct server {
     bool input_panel_forced;                  // forceActivate (the tray button) asked for it
     bool input_panel_visible;
     struct kwin_virtual_keyboard_dbus *kwin_virtual_keyboard;   // org.kde.KWin /VirtualKeyboard
+    struct touch_edges touch_edges;           // KDE's touchscreen edge swipes (tracker #1018, 3.5)
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
@@ -769,6 +771,8 @@ static void apply_auto_rotation(struct server *server);
 static void update_form_factor_inputs(struct server *server);
 static void start_input_method(struct server *server);
 static void update_input_panel(struct server *server);
+static void run_screen_edge_action(struct server *server, enum screen_edge_action action);
+static char *read_config_text(const char *name);
 static bool input_panel_should_show(struct server *server);
 static bool input_method_exited(struct server *server, pid_t pid, bool crashed);
 static void nightlight_apply(struct server *server, bool force);
@@ -7706,12 +7710,11 @@ static void focus_input_target(struct server *server, struct focus_target *targe
     }
 }
 
-/* Like KWin's touch-edge TabBox activation, this is compositor policy.
- * Reserve the middle of the left edge only in tablet posture. A reserved
- * contact never reaches a client, including on cancellation or a missed swipe. */
+/* Taps and swipes inside a window chooser opened by touch (a touch edge bound
+ * to the window switcher opens it, touch_edges.c). A contact the chooser takes
+ * never reaches a client, including on cancellation. */
 static bool switcher_touch_allowed(struct server *server) {
-    return server->form_factor && form_factor_engaged(server->form_factor)
-        && !server->locked && !server->sleep_veil && !exclusive_layer(server);
+    return !server->locked && !server->sleep_veil && !exclusive_layer(server);
 }
 
 static bool switcher_touch_begin(struct device *device, int32_t id, uint32_t time,
@@ -7729,14 +7732,8 @@ static bool switcher_touch_begin(struct device *device, int32_t id, uint32_t tim
     if (contested) return true;
     if (!switcher_touch_allowed(server)) return false;
     const bool picking = server->switcher_touch_output != NULL;
-    if (picking && server->switcher_device != device) return true;
-    struct wlr_output *output = wlr_output_layout_output_at(server->layout, x, y);
-    struct wlr_box box;
-    if (!picking) {
-        if (server->switcher_device || !wl_list_empty(&server->touch_contacts) || !output) return false;
-        wlr_output_layout_get_box(server->layout, output, &box);
-        if (!switcher_edge_start(x - box.x, y - box.y, box.height)) return false;
-    }
+    if (!picking) return false;
+    if (server->switcher_device != device) return true;
     device->switcher_touch_active = true;
     device->switcher_touch_invalid = false;
     device->switcher_touch_moved = false;
@@ -7757,14 +7754,6 @@ static void switcher_touch_finish(struct device *device, uint32_t time) {
     double x = device->switcher_touch_last_x, y = device->switcher_touch_last_y;
     double dx = x - device->switcher_touch_x, dy = y - device->switcher_touch_y;
     const uint32_t elapsed = time - device->switcher_touch_time;
-    if (!device->switcher_touch_picking) {
-        struct wlr_output *from = wlr_output_layout_output_at(server->layout,
-            device->switcher_touch_x, device->switcher_touch_y);
-        if (from && from == wlr_output_layout_output_at(server->layout, x, y)
-                && switcher_edge_finish(dx, dy, elapsed))
-            step_switcher_on_output(device, false, from);
-        return;
-    }
     if (!server->switcher_touch_output || server->switcher_device != device) return;
     if (fabs(dx) <= 24 && fabs(dy) >= 48) {
         /* Swipe to advance the highlight, scrolling the list when needed. */
@@ -7782,6 +7771,52 @@ static void switcher_touch_finish(struct device *device, uint32_t time) {
         commit_switcher(server);
     } else {
         cancel_switcher(server);
+    }
+}
+
+// KDE's touchscreen edges (touch_edges.c): any time, as in KWin, but never
+// while locked, under the sleep veil, over an exclusive layer or while a window
+// chooser is open.
+static void touch_edges_reload(struct server *server) {
+    char *kwinrc = read_config_text("kwinrc");
+    struct touch_edges_config config;
+    touch_edges_config_from_kwinrc(kwinrc, &config);
+    free(kwinrc);
+    for (int edge = 0; edge < TOUCH_EDGE_COUNT; edge++) {
+        if (config.edges[edge].action == SCREEN_EDGE_ACTION_ACTIVITY_MANAGER) {
+            config.edges[edge].action = SCREEN_EDGE_ACTION_NONE;   // Lavender has no activities
+        }
+    }
+    touch_edges_init(&server->touch_edges, &config);
+}
+
+static bool touch_edge_begin(struct device *device, int32_t id, double lx, double ly) {
+    struct server *server = device->server;
+    struct wlr_output *output = wlr_output_layout_output_at(server->layout, lx, ly);
+    const bool allowed = output && !server->locked && !server->sleep_veil && !exclusive_layer(server)
+        && !server->switcher_device;
+    struct touch_edges_display display = {0};
+    if (allowed) {
+        struct wlr_box box;
+        wlr_output_layout_get_box(server->layout, output, &box);
+        display = (struct touch_edges_display){box.x, box.y, box.width, box.height};
+    }
+    return touch_edges_down(&server->touch_edges, device, id, lx, ly, allowed ? &display : NULL);
+}
+
+static void run_touch_edge(struct device *device, const struct touch_edge_binding *fired) {
+    struct server *server = device->server;
+    if (server->locked) {
+        return;
+    }
+    if (fired->window_switcher) {
+        struct wlr_output *output = wlr_output_layout_output_at(server->layout,
+            server->touch_edges.start_x, server->touch_edges.start_y);
+        if (output) {
+            step_switcher_on_output(device, false, output);
+        }
+    } else if (fired->action != SCREEN_EDGE_ACTION_NONE) {
+        run_screen_edge_action(server, fired->action);
     }
 }
 
@@ -7803,6 +7838,7 @@ static void touch_down(struct wl_listener *listener, void *data) {
         prompt_press(server, lx, ly);
         return;
     }
+    if (touch_edge_begin(device, event->touch_id, lx, ly)) return;
     if (switcher_touch_begin(device, event->touch_id, event->time_msec, lx, ly)) return;
     struct wlr_surface *surface = NULL;
     struct wlr_scene_node *node = NULL;
@@ -7847,6 +7883,11 @@ static void touch_up(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_up);
     const struct wlr_touch_up_event *event = data;
     note_input_activity(device->server);
+    struct touch_edge_binding fired;
+    if (touch_edges_up(&device->server->touch_edges, device, event->touch_id, &fired)) {
+        run_touch_edge(device, &fired);
+        return;
+    }
     if (device->switcher_touch_active && device->switcher_touch_id == event->touch_id) {
         switcher_touch_finish(device, event->time_msec);
         return;
@@ -7869,6 +7910,14 @@ static void touch_motion(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_motion);
     const struct wlr_touch_motion_event *event = data;
     note_input_activity(device->server);
+    if (device->server->touch_edges.tracking) {
+        // Every finger belongs to the edge swipe while it runs.
+        double edge_x, edge_y;
+        if (touch_layout_coordinates(device, event->x, event->y, &edge_x, &edge_y)) {
+            touch_edges_motion(&device->server->touch_edges, device, event->touch_id, edge_x, edge_y);
+        }
+        return;
+    }
     if (device->switcher_touch_active && device->switcher_touch_id == event->touch_id) {
         if (!touch_layout_coordinates(device, event->x, event->y,
                 &device->switcher_touch_last_x, &device->switcher_touch_last_y))
@@ -7918,6 +7967,10 @@ static void cancel_device_touches(struct device *device) {
 static void touch_cancel(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_cancel);
     const struct wlr_touch_cancel_event *event = data;
+    if (device->server->touch_edges.tracking) {
+        touch_edges_cancel(&device->server->touch_edges);
+        return;
+    }
     if (device->switcher_touch_active && device->switcher_touch_id == event->touch_id) {
         device->switcher_touch_active = false;
         if (device->server->switcher_device == device) cancel_switcher(device->server);
@@ -11335,6 +11388,7 @@ static void facade_reconfigure(void *data) {
     if (server->form_factor) {
         form_factor_load_override(server->form_factor, saved_tablet_mode_override());
     }
+    touch_edges_reload(server);
     char input_method[PATH_MAX];
     configured_input_method(input_method, sizeof(input_method));
     if (strcmp(input_method, server->input_method_desktop) != 0) {
@@ -12140,6 +12194,7 @@ int main(int argc, char *argv[]) {
         reset_idle_lock(&server);
     }
     start_input_method(&server);
+    touch_edges_reload(&server);
     wlr_log(WLR_INFO, "Mytop compositor listening on %s", server.display_socket);
     printf("WAYLAND_DISPLAY=%s\n", server.display_socket);
     if (server.x11_display) {
