@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: "Test the Fedora 45 repository of this Fedora Unstable packages run (e.g. a develop test build); empty: the public unstable repository"
+        description: "Test the Fedora 45 repository of this Fedora Unstable packages run (e.g. a develop test build); empty: the newest unstable build"
         required: false
         default: ""
       settings_limit:
@@ -62,25 +62,41 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils python3-pil >/dev/null
           docker pull -q registry.opensuse.org/devel/openqa/containers/isotovideo:qemu-kvm
+      # Which build: the run given by hand, else the unstable build that triggered this run, else the newest
+      # successful unstable build. Its own Fedora 45 repository is served to the VM, so the test sees exactly that
+      # build and never a half-updated public repository.
+      - name: Which Fedora Unstable packages run
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          TRIGGER_RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          run="${RUN_ID:-$TRIGGER_RUN}"
+          if [ -z "$run" ]; then
+            for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/fedora-unstable.yml/runs?branch=unstable&status=success&per_page=10" --jq '.workflow_runs[].id'); do
+              if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?per_page=100" \
+                  --jq '.artifacts[] | select(.name == "mytop-fedora-45-x86_64-unstable" and (.expired | not)) | .id' | grep -q .; then
+                run=$id
+                break
+              fi
+            done
+          fi
+          test -n "$run" || { echo "No Fedora Unstable packages run with an unexpired Fedora 45 repository" >&2; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
+            --jq '"Testing the Fedora 45 repository of Fedora Unstable packages run \(.id) (#\(.run_number), \(.head_branch) \(.head_sha[0:7]), \(.html_url))"' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - name: The build under test
-        if: inputs.run_id != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: mytop-fedora-45-x86_64-unstable
           path: ${{ runner.temp }}/testrepo
-          run-id: ${{ inputs.run_id }}
+          run-id: ${{ steps.build.outputs.run }}
           github-token: ${{ github.token }}
       - name: Build the test image (Fedora 45 + KDE + Lavender)
-        env:
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          if [ -n "$RUN_ID" ]; then
-            echo "Testing Fedora Unstable packages run $RUN_ID" >> "$GITHUB_STEP_SUMMARY"
-            openqa/prepare-image.sh "$RUNNER_TEMP/image" packaging/onii-rainbow-unstable.repo "$RUNNER_TEMP/testrepo"
-          else
-            echo "Testing the public onii-rainbow-unstable repository" >> "$GITHUB_STEP_SUMMARY"
-            openqa/prepare-image.sh "$RUNNER_TEMP/image" packaging/onii-rainbow-unstable.repo
-          fi
+        run: openqa/prepare-image.sh "$RUNNER_TEMP/image" packaging/onii-rainbow-unstable.repo "$RUNNER_TEMP/testrepo"
       - name: Image contents
         if: always()
         run: |
