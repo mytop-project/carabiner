@@ -34,7 +34,7 @@ jobs:
       - name: Print the files
         run: |
           cd /src
-          find . -type f \( -path '*/kcms/virtualdesktops/*' -o -name 'org.kde.KWin.VirtualDesktopManager.xml' \
+          find . -type f \( -path '*/kcms/desktop/*' -o -path '*/kcms/virtualdesktops/*' -o -name 'org.kde.KWin.VirtualDesktopManager.xml' \
             -o -name 'virtualdesktops.cpp' -o -name 'virtualdesktops.h' -o -name 'virtualdesktopsdbustypes.*' \
             -o -name 'dbusinterface.cpp' -o -name 'dbusinterface.h' -o -name 'plasma-virtual-desktop.xml' \
             -o -name 'plasmavirtualdesktop.cpp' -o -name 'plasmavirtualdesktop.h' \
@@ -43,3 +43,5 @@ jobs:
             -not -path '*/po/*' -not -name '*.png' -not -name '*.svg' | sort > /tmp/files.txt
           cat /tmp/files.txt
           for f in $(cat /tmp/files.txt); do echo "===== FILE $f"; cat "$f"; echo; done
+          echo "===== GREP reloadConfig and RollOverDesktops in kwin"
+          grep -rn "reloadConfig\|RollOverDesktops\|rollOverDesktops" kwin-*/src --include=*.cpp --include=*.h | grep -v '/autotests/' || true
