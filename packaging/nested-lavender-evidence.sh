@@ -160,6 +160,7 @@ row manager pass "live with visible change"
 kill -- "-$manager"
 sleep 5
 stage=crash
+set -x
 shot before-foot
 "${client[@]}" foot /usr/bin/sleep 120 > foot.log 2>&1 &
 victim=$!
