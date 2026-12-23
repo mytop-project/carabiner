@@ -131,6 +131,9 @@ jobs:
             'java-devel >= 21' systemd-rpm-macros unzip \
             'pkgconfig(libdrm)' 'pkgconfig(libsystemd)' 'pkgconfig(pixman-1)' 'pkgconfig(pangocairo)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
             'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xcb-icccm)' 'pkgconfig(xcb-ewmh)' 'pkgconfig(xkbcommon)'
+      - name: Install Qt for the launch feedback icon helper (Fedora 45 gets the pinned Qt series with the manager)
+        if: matrix.fedora != 45
+        run: dnf -y install gcc-c++ 'pkgconfig(Qt6Gui)'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}
