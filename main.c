@@ -100,6 +100,7 @@
 #include "auto_rotate.h"
 #include "form_factor.h"
 #include "input_transform.h"
+#include "kconfig_file.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -8391,8 +8392,13 @@ static void facade_nightlight_schedule(void *data, const struct nightlight_sched
     nightlight_apply(server, false);
 }
 
+static uint32_t saved_tablet_mode_override(void);
+
 static void facade_reconfigure(void *data) {
     struct server *server = data;
+    if (server->form_factor) {
+        form_factor_load_override(server->form_factor, saved_tablet_mode_override());
+    }
     nightlight_reload(server);
     nightlight_apply(server, false);
 }
@@ -8441,25 +8447,45 @@ static bool facade_tablet_mode(void *data) {
     return server->form_factor && form_factor_engaged(server->form_factor);
 }
 
-// ~/.config/mytop/tablet-mode holds auto, on or off. The shell's settings page
-// changes it through mytop_form_factor_v1.set_override and Carabiner keeps it.
+// Touch Mode, kept where KDE keeps it: kwinrc [Input] TabletMode (auto, on or
+// off), which the stock General Behaviour settings page writes before calling
+// org.kde.KWin.reconfigure. The shell can also change it through
+// mytop_form_factor_v1.set_override; Carabiner then writes the same key.
+static const char *const tablet_mode_names[] = {"auto", "on", "off"};
+
+static uint32_t tablet_mode_from_word(const char *word) {
+    return !strcmp(word, "on") ? 1 : !strcmp(word, "off") ? 2 : 0;
+}
+
 static uint32_t saved_tablet_mode_override(void) {
+    char path[PATH_MAX], word[16];
+    const bool have_path = kconfig_config_path("kwinrc", path, sizeof(path));
+    if (have_path && kconfig_file_value(path, "Input", "TabletMode", word, sizeof(word))) {
+        return tablet_mode_from_word(word);
+    }
+    // Lavender kept this in ~/.config/mytop/tablet-mode before; move a saved
+    // choice into kwinrc once and leave the old file alone.
     FILE *file = mytop_config_open("tablet-mode");
     if (!file) {
         return 0;
     }
-    char word[16] = "";
+    word[0] = '\0';
     if (fscanf(file, "%15s", word) != 1) {
         word[0] = '\0';
     }
     fclose(file);
-    return !strcmp(word, "on") ? 1 : !strcmp(word, "off") ? 2 : 0;
+    const uint32_t mode = tablet_mode_from_word(word);
+    if (word[0] && have_path && !kconfig_file_set_value(path, "Input", "TabletMode", tablet_mode_names[mode])) {
+        wlr_log(WLR_ERROR, "Could not move the tablet mode setting into kwinrc");
+    }
+    return mode;
 }
 
 static void form_factor_override_changed(void *data, uint32_t mode) {
     (void)data;
-    static const char *const names[] = {"auto\n", "on\n", "off\n"};
-    if (mode < 3 && !mytop_config_write("tablet-mode", names[mode])) {
+    char path[PATH_MAX];
+    if (mode < 3 && !(kconfig_config_path("kwinrc", path, sizeof(path))
+            && kconfig_file_set_value(path, "Input", "TabletMode", tablet_mode_names[mode]))) {
         wlr_log(WLR_ERROR, "Could not save the tablet mode setting");
     }
 }
