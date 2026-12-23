@@ -6,6 +6,7 @@
 // compositor: reading KDE's klaunchrc, finding the app's .desktop file, and the size and bounce maths.
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define LAUNCH_FEEDBACK_ICON_NAME_MAX 256
