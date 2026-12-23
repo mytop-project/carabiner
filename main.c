@@ -99,6 +99,7 @@
 #include "screensaver_host.h"
 #include "auto_rotate.h"
 #include "form_factor.h"
+#include "input_transform.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -6075,6 +6076,54 @@ static void touch_surface_unmapped(struct wl_listener *listener, void *data) {
     cancel_touch(contact);
 }
 
+// The display a touchscreen belongs to: the one udev names, the --touch-output
+// choice, or, as KWin does, the display whose size matches or the built-in
+// panel for a built-in touchscreen. NULL means the whole layout.
+static struct output *touch_device_output(struct device *device, const char **wanted_name) {
+    struct server *server = device->server;
+    const char *name = wlr_touch_from_input_device(device->handle)->output_name;
+    if (!name || !*name) {
+        name = server->touch_output;
+    }
+    *wanted_name = name && *name ? name : NULL;
+    struct output *output;
+    if (*wanted_name) {
+        wl_list_for_each(output, &server->outputs, link) {
+            if (output->handle->enabled && strcmp(output->handle->name, name) == 0) {
+                return output;
+            }
+        }
+        return NULL;
+    }
+    bool external = false, has_size = false;
+    double width_mm = 0, height_mm = 0;
+#ifdef MYTOP_HAVE_LIBINPUT
+    if (wlr_input_device_is_libinput(device->handle)) {
+        struct libinput_device *native = wlr_libinput_get_device_handle(device->handle);
+        if (native) {
+            const unsigned bus = libinput_device_get_id_bustype(native);
+            external = bus == 0x03 /* BUS_USB */ || bus == 0x05 /* BUS_BLUETOOTH */;
+            has_size = libinput_device_get_size(native, &width_mm, &height_mm) == 0;
+        }
+    }
+#endif
+    struct input_output_candidate candidates[16];
+    struct output *by_index[16];
+    size_t count = 0;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (count == sizeof(candidates) / sizeof(candidates[0])) break;
+        candidates[count] = (struct input_output_candidate){
+            .enabled = output->handle->enabled,
+            .internal = output_is_internal_panel(output->handle),
+            .phys_width_mm = output->handle->phys_width,
+            .phys_height_mm = output->handle->phys_height,
+        };
+        by_index[count++] = output;
+    }
+    const int picked = input_touch_output_pick(candidates, count, external, has_size, width_mm, height_mm);
+    return picked >= 0 ? by_index[picked] : NULL;
+}
+
 static bool touch_layout_coordinates(struct device *device, double x, double y,
         double *lx, double *ly) {
     if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) {
@@ -6087,22 +6136,21 @@ static bool touch_layout_coordinates(struct device *device, double x, double y,
             return false;
         }
     } else {
-        const char *name = wlr_touch_from_input_device(device->handle)->output_name;
-        if (!name || !*name) {
-            name = server->touch_output;
+        const char *name = NULL;
+        struct output *output = touch_device_output(device, &name);
+        if (output) {
+            device->touch_output_unavailable = false;
+            // The touchscreen reports points in the panel's own orientation; turn
+            // them with the display's rotation, as KWin does.
+            double u, v;
+            input_transform_point(output->handle->transform, x, y, &u, &v);
+            struct wlr_box box;
+            wlr_output_layout_get_box(server->layout, output->handle, &box);
+            *lx = box.x + (u >= 1 ? box.width - 0.5 : u * box.width);
+            *ly = box.y + (v >= 1 ? box.height - 0.5 : v * box.height);
+            return box.width > 0 && box.height > 0;
         }
-        if (name && *name) {
-            struct output *output;
-            wl_list_for_each(output, &server->outputs, link) {
-                if (output->handle->enabled && strcmp(output->handle->name, name) == 0) {
-                    device->touch_output_unavailable = false;
-                    struct wlr_box box;
-                    wlr_output_layout_get_box(server->layout, output->handle, &box);
-                    *lx = box.x + (x == 1 ? box.width - 0.5 : x * box.width);
-                    *ly = box.y + (y == 1 ? box.height - 0.5 : y * box.height);
-                    return box.width > 0 && box.height > 0;
-                }
-            }
+        if (name) {
             if (!device->touch_output_unavailable) {
                 device->touch_output_unavailable = true;
                 wlr_log(WLR_INFO, "Touch input is waiting for enabled display %s", name);
