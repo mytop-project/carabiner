@@ -6,7 +6,7 @@
 # Leaves WORKDIR/disk.qcow2 and WORKDIR/prep-serial.log. Fails if the guest did not report success.
 set -euo pipefail
 work=$1
-repo_file=$2
+repo_file=$(realpath "$2")
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$work"
 cd "$work"
