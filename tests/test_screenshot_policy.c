@@ -80,7 +80,7 @@ static void test_allows(void) {
     char root[] = "/tmp/screenshot-policy-XXXXXX";
     REQUIRE(mkdtemp(root));
     REQUIRE(chmod(root, 0755) == 0);
-    char apps[PATH_MAX], bin[PATH_MAX], tool[PATH_MAX], other[PATH_MAX], desktop[PATH_MAX];
+    char apps[PATH_MAX], bin[PATH_MAX], tool[PATH_MAX + 64], other[PATH_MAX + 64], desktop[PATH_MAX + 64];
     snprintf(apps, sizeof(apps), "%s/applications", root);
     snprintf(bin, sizeof(bin), "%s/bin", root);
     snprintf(tool, sizeof(tool), "%s/tool", bin);
@@ -132,10 +132,10 @@ static void test_allows(void) {
     REQUIRE(chmod(apps, 0755) == 0);
 
     // A symbolic link named like a desktop file is not followed.
-    char link_path[PATH_MAX];
+    char link_path[PATH_MAX + 64];
     snprintf(link_path, sizeof(link_path), "%s/link.desktop", apps);
     REQUIRE(unlink(desktop) == 0);
-    char elsewhere[PATH_MAX];
+    char elsewhere[PATH_MAX + 64];
     snprintf(elsewhere, sizeof(elsewhere), "%s/elsewhere.desktop", root);
     write_file(elsewhere, "[Desktop Entry]\nExec=tool\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n",
         0644);
@@ -143,7 +143,7 @@ static void test_allows(void) {
     CHECK(!screenshot_policy_allows(&config, real_tool, "org.kde.KWin.ScreenShot2", why, sizeof(why)));
 
     // An absolute Exec path works too.
-    char absolute[PATH_MAX + 128];
+    char absolute[PATH_MAX + 256];
     snprintf(absolute, sizeof(absolute), "[Desktop Entry]\nExec=%s\n"
         "X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n", tool);
     write_file(desktop, absolute, 0644);
