@@ -97,6 +97,7 @@
 #include "input_config.h"
 #include "kwin_facade.h"
 #include "screensaver_host.h"
+#include "lock_logind.h"
 #include "auto_rotate.h"
 #include "form_factor.h"
 #include "input_transform.h"
@@ -298,6 +299,7 @@ struct server {
     char caller_rules_path[4096]; // where "Allow always" answers are kept between sessions; empty when unknown
     struct kwin_facade *kwin_facade;
     struct screensaver_host *screensaver;
+    struct lock_logind *lock_logind;
     bool screensaver_inhibited;
     uint64_t last_activity_ms;
     struct form_factor *form_factor;
@@ -2359,6 +2361,7 @@ static void set_locked(struct server *server, bool locked) {
     server->locked = locked;
     if (lock_changed) {
         screensaver_host_set_active(server->screensaver, locked);
+        lock_logind_set_locked(server->lock_logind, locked);
         global_shortcuts_lock_changed(server->global_shortcuts);
         struct wl_resource *resource;
         wl_resource_for_each(resource, &server->shell_lock_resources) {
@@ -9259,6 +9262,11 @@ int main(int argc, char *argv[]) {
         if (!sleep) {
             wlr_log(WLR_ERROR, "Mytop suspend delay is unavailable; use the manual locker before sleep");
         }
+        if (server.locker) {
+            // logind's LockedHint and `loginctl lock-session`, as kscreenlocker does (tracker #1020).
+            const struct lock_logind_callbacks lock_logind_callbacks = {.data = &server, .lock = screensaver_lock};
+            server.lock_logind = lock_logind_create(loop, server.locked, &lock_logind_callbacks);
+        }
     }
     if (server.idle_lock_delay_ms) {
         server.idle_lock_timer = wl_event_loop_add_timer(loop, lock_on_idle, &server);
@@ -9315,6 +9323,8 @@ cleanup:
     server.compartment_socket = -1;
     if (server.compartment_socket_path[0]) unlink(server.compartment_socket_path);
     sleep_logind_destroy(sleep);
+    lock_logind_destroy(server.lock_logind);
+    server.lock_logind = NULL;
     stop_volume_repeat(&server);
     if (server.audio_timer) {
         wl_event_source_remove(server.audio_timer);

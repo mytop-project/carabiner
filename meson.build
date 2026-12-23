@@ -276,6 +276,8 @@ executable(
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
+   'lock_logind.c',
+   'input_method_launch.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
@@ -523,6 +525,14 @@ kconfig_file_test = executable(
 )
 test('kconfig-file', kconfig_file_test, timeout: 30)
 
+input_method_launch_test = executable(
+  'test-input-method-launch',
+  ['tests/test_input_method_launch.c', 'input_method_launch.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-method-launch', input_method_launch_test, timeout: 30)
+
 if systemd.found()
   screensaver_host_test = executable(
     'test-screensaver-host',
@@ -532,6 +542,17 @@ if systemd.found()
     include_directories: include_directories('.'),
   )
   test('screensaver-host', screensaver_host_test, timeout: 60)
+endif
+
+if systemd.found()
+  lock_logind_test = executable(
+    'test-lock-logind',
+    ['tests/test_lock_logind.c', 'lock_logind.c'],
+    dependencies: [wayland_server, wlroots, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('lock-logind', lock_logind_test, timeout: 60)
 endif
 
 launch_feedback_test = executable(
