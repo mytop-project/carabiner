@@ -66,6 +66,9 @@ jobs:
           show 'workspaceoptions.*\.kcfg$'
           show 'org\.kde\.plasma\.keyboard\.desktop'
           show '/inputpanelv1window\.cpp$'
+          show 'kwin-[^/]*/src/inputmethod\.h$'
+          show 'virtualkeyboard_dbus\.(cpp|h)$'
+          grep -rn 'VirtualKeyboardMode\|VirtualKeyboardVisibility\|virtualKeyboardMode' /src/kwin-*/src /src/plasma-*/ 2>/dev/null | head -60 || true
           echo "===== grep: touch edges, touchscreen gestures, auto rotation, virtual keyboard"
           grep -n -B2 -A12 "TouchBorderActivate\|registerTouchscreenSwipeShortcut\|touchEdge\|TouchEdges\|autoRotat\|AutoRotation\|X-KDE-Wayland-VirtualKeyboard\|devicePointToGlobalPosition\|applyScreenToDevice" \
             $(grep -E '/(screenedge|tabbox|tabboxconfig|virtualdesktops|overvieweffect|windowvieweffect|outputconfigurationstore|connection|device|gestures|globalshortcuts|placement)\.(cpp|h)$|\.kcfg$' /out/files.txt) || true
