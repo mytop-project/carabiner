@@ -123,6 +123,7 @@
 #include "keyboard_layouts.h"
 #include "kde_keyboard_dbus.h"
 #include "kde_keystate.h"
+#include "keyboard_a11y.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
 #include "mytop-form-factor-v1-server-protocol.h"
 #include "mytop-global-shortcuts-v1-server-protocol.h"
@@ -338,6 +339,7 @@ struct server {
     struct kde_keyboard_dbus *kde_keyboard;     // org.kde.keyboard and System Settings' save notices
     bool syncing_keyboards;
     struct kde_keystate *keystate;              // org_kde_kwin_keystate for the keyboard indicator
+    struct keyboard_a11y *keyboard_a11y;        // sticky and bounce keys from kaccessrc (#1017 K19)
     struct lock_logind *lock_logind;
     bool screensaver_inhibited;
     uint64_t last_activity_ms;
@@ -6437,7 +6439,7 @@ static bool global_shortcut_key(struct device *device, struct wlr_keyboard *keyb
         modifiers, pressed);
 }
 
-static void keyboard_key(struct wl_listener *listener, void *data) {
+static void keyboard_key_deliver(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, key);
     note_input_activity(device->server);
     device->server->last_input_touch = false;
@@ -6523,9 +6525,16 @@ static void keyboard_layout_changed(void *data, uint32_t index, bool announce) {
     kde_keyboard_dbus_layout_changed(server->kde_keyboard, index, announce);
 }
 
+static void apply_keyboard_a11y(struct server *server);
+static void update_keyboard_a11y_masks(struct server *server);
+
 // System Settings saved kxkbrc or kcminputrc: a new keymap, layout list or repeat rate, as KWin's reconfigure.
 static void keyboard_config_changed(void *data, const char *file) {
     struct server *server = data;
+    if (!strcmp(file, "kaccessrc")) {
+        if (keyboard_a11y_reload(server->keyboard_a11y)) apply_keyboard_a11y(server);
+        return;
+    }
     if (strcmp(file, "kxkbrc") && strcmp(file, "kcminputrc")) return;
     const unsigned changed = keyboard_layouts_reload(server->keyboard_layouts);
     struct xkb_keymap *keymap = keyboard_layouts_keymap(server->keyboard_layouts);
@@ -6543,6 +6552,7 @@ static void keyboard_config_changed(void *data, const char *file) {
         sync_keyboards(server, NULL);
     }
     if (changed & KEYBOARD_RELOAD_LIST) kde_keyboard_dbus_layout_list_changed(server->kde_keyboard);
+    if (changed & KEYBOARD_RELOAD_KEYMAP) update_keyboard_a11y_masks(server);
 }
 
 static void next_layout_shortcut(void *data) {
@@ -6566,6 +6576,88 @@ static void register_layout_shortcuts(struct server *server) {
                 last_used_layout_shortcut, server)) {
         wlr_log(WLR_INFO, "Keyboard layout shortcuts unavailable without the shortcut service");
     }
+}
+
+// The xkb bits sticky keys manages: Shift, Control, Mod1, Mod4 and Mod5 of the seat's keymap.
+static void update_keyboard_a11y_masks(struct server *server) {
+    struct xkb_keymap *keymap = keyboard_layouts_keymap(server->keyboard_layouts);
+    static const char *const names[KEYBOARD_A11Y_MODIFIERS] = {
+        XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_CTRL, XKB_MOD_NAME_ALT, XKB_MOD_NAME_LOGO, "Mod5"};
+    uint32_t masks[KEYBOARD_A11Y_MODIFIERS] = {0};
+    for (int m = 0; keymap && m < KEYBOARD_A11Y_MODIFIERS; m++) {
+        const xkb_mod_index_t index = xkb_keymap_mod_get_index(keymap, names[m]);
+        if (index != XKB_MOD_INVALID && index < 32) masks[m] = 1u << index;
+    }
+    keyboard_a11y_set_masks(server->keyboard_a11y, masks);
+}
+
+// Gives every keyboard the modifiers sticky keys latched or locked.
+static void apply_keyboard_a11y(struct server *server) {
+    const uint32_t managed = keyboard_a11y_managed(server->keyboard_a11y);
+    const uint32_t latched = keyboard_a11y_latched(server->keyboard_a11y);
+    const uint32_t locked = keyboard_a11y_locked(server->keyboard_a11y);
+    server->syncing_keyboards = true;
+    struct device *device;
+    wl_list_for_each(device, &server->devices, link) {
+        if (device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+        struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+        const uint32_t new_latched = (keyboard->modifiers.latched & ~managed) | latched;
+        const uint32_t new_locked = (keyboard->modifiers.locked & ~managed) | locked;
+        if (new_latched == keyboard->modifiers.latched && new_locked == keyboard->modifiers.locked) continue;
+        wlr_keyboard_notify_modifiers(keyboard, keyboard->modifiers.depressed, new_latched, new_locked,
+            keyboard->modifiers.group);
+    }
+    server->syncing_keyboards = false;
+    struct wlr_keyboard *seat_keyboard = wlr_seat_get_keyboard(server->seat);
+    if (seat_keyboard) {
+        keyboard_layouts_keyboard_state(server->keyboard_layouts, seat_keyboard->modifiers.locked,
+            seat_keyboard->modifiers.group);
+        wlr_seat_keyboard_notify_modifiers(server->seat, &seat_keyboard->modifiers);
+    }
+    update_keystate(server);
+}
+
+// After a click: the client has had the button with the latched modifiers, now they are used up.
+static void keyboard_a11y_idle(void *data) {
+    apply_keyboard_a11y(data);
+}
+
+// Which modifier a key is for sticky keys, from its symbol (StickyKeysFilter's Qt keys).
+static int a11y_modifier_for_key(struct wlr_keyboard *keyboard, uint32_t keycode) {
+    if (!keyboard->keymap || !keyboard->xkb_state) return KEYBOARD_A11Y_NOT_MODIFIER;
+    const xkb_keycode_t code = keycode + 8;
+    const xkb_layout_index_t layout = xkb_state_key_get_layout(keyboard->xkb_state, code);
+    const xkb_keysym_t *symbols = NULL;
+    if (layout == XKB_LAYOUT_INVALID
+            || xkb_keymap_key_get_syms_by_level(keyboard->keymap, code, layout, 0, &symbols) < 1) {
+        return KEYBOARD_A11Y_NOT_MODIFIER;
+    }
+    switch (symbols[0]) {
+    case XKB_KEY_Shift_L: case XKB_KEY_Shift_R: return KEYBOARD_A11Y_SHIFT;
+    case XKB_KEY_Control_L: case XKB_KEY_Control_R: return KEYBOARD_A11Y_CONTROL;
+    case XKB_KEY_Alt_L: case XKB_KEY_Alt_R: return KEYBOARD_A11Y_ALT;
+    case XKB_KEY_Super_L: case XKB_KEY_Super_R: case XKB_KEY_Meta_L: case XKB_KEY_Meta_R: return KEYBOARD_A11Y_META;
+    case XKB_KEY_ISO_Level3_Shift: return KEYBOARD_A11Y_ALTGR;
+    default: return KEYBOARD_A11Y_NOT_MODIFIER;
+    }
+}
+
+// Accessibility keys come first, as KWin's input filters: bounce keys can drop a key, sticky keys latch and lock.
+static void keyboard_key(struct wl_listener *listener, void *data) {
+    struct device *device = wl_container_of(listener, device, key);
+    struct wlr_keyboard_key_event *event = data;
+    struct server *server = device->server;
+    struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+    const unsigned a11y = keyboard_a11y_key(server->keyboard_a11y, event->keycode,
+        a11y_modifier_for_key(keyboard, event->keycode), event->state == WL_KEYBOARD_KEY_STATE_PRESSED,
+        event->time_msec);
+    if (a11y & KEYBOARD_A11Y_REJECT) {
+        // wlroots applies the key to the keyboard's state after this listener; a dropped key must not count.
+        event->update_state = false;
+        return;
+    }
+    keyboard_key_deliver(listener, data);
+    if (a11y & KEYBOARD_A11Y_CHANGED) apply_keyboard_a11y(server);
 }
 
 static void keyboard_modifiers(struct wl_listener *listener, void *data) {
@@ -7836,6 +7928,9 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     server->last_input_touch = false;
     struct wlr_pointer_button_event *event = data;
     kglobalaccel_host_cancel_modifier_only(server->kglobalaccel); // Meta+click is not a Meta tap
+    if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && keyboard_a11y_pointer_released(server->keyboard_a11y)) {
+        wl_event_loop_add_idle(wl_display_get_event_loop(server->display), keyboard_a11y_idle, server);
+    }
     if (prompt_up(server)) {
         if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && event->button == BTN_LEFT) {
             prompt_press(server, server->cursor->x, server->cursor->y);
@@ -10350,6 +10445,9 @@ int main(int argc, char *argv[]) {
         .layout_changed = keyboard_layout_changed};
     server.keyboard_layouts = keyboard_layouts_create(&keyboard_layout_events, server.keyboard_repeat_rate,
         server.keyboard_repeat_delay);
+    server.keyboard_a11y = keyboard_a11y_create();
+    keyboard_a11y_reload(server.keyboard_a11y);
+    update_keyboard_a11y_masks(&server);
     int status = EXIT_FAILURE;
     struct sleep_logind *sleep = NULL;
     bool listening = false;
@@ -11085,5 +11183,6 @@ cleanup:
     wl_display_destroy(server.display);
     kwin_input_devices_destroy(server.input_devices);
     keyboard_layouts_destroy(server.keyboard_layouts);
+    keyboard_a11y_destroy(server.keyboard_a11y);
     return status;
 }

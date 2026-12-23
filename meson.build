@@ -310,7 +310,7 @@ executable(
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
-   'keyboard_layouts.c', 'kde_keyboard_dbus.c', 'kde_keystate.c', keystate_header, keystate_code,
+   'keyboard_layouts.c', 'kde_keyboard_dbus.c', 'kde_keystate.c', keystate_header, keystate_code, 'keyboard_a11y.c',
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    'lock_logind.c',
    'kwin_input_devices.c',
@@ -560,6 +560,13 @@ kde_keystate_test = executable(
   include_directories: include_directories('.'),
 )
 test('kde-keystate', kde_keystate_test, timeout: 30)
+keyboard_a11y_test = executable(
+  'test-keyboard-a11y',
+  ['tests/test_keyboard_a11y.c', 'keyboard_a11y.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('keyboard-a11y', keyboard_a11y_test, timeout: 30)
 
 nightlight_test = executable(
   'test-nightlight',
