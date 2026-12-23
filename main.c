@@ -6352,6 +6352,7 @@ static void attach_popup(struct server *server, struct wlr_xdg_popup *handle, st
     }
     popup->server = server;
     popup->handle = handle;
+    effects_scene_popup_created(server->effects, handle, handle->base->data);
     listen_wayland(&handle->base->surface->events.commit, &popup->commit, popup_commit);
     listen_wayland(&handle->events.reposition, &popup->reposition, popup_reposition);
     listen_wayland(&handle->events.destroy, &popup->destroy, popup_destroy);
