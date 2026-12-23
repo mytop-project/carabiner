@@ -5,7 +5,8 @@ on:
   push:
     branches: [develop]
     paths: ['*.c', '*.h', '*.xml', 'meson.build', 'meson_options.txt', 'protocols/**', 'tests/*.c', 'tests/*.h',
-      '.github/workflows/compositor-tests.yml']
+      '.github/workflows/compositor-tests.yml',
+      'tools/rainbow-decoration.cpp']
   workflow_dispatch:
 
 permissions:
@@ -28,6 +29,8 @@ jobs:
             'pkgconfig(wayland-client)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
             'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xcb-icccm)' 'pkgconfig(xcb-ewmh)' \
             'pkgconfig(xkbcommon)' 'pkgconfig(libinput)' 'pkgconfig(Qt6Gui)' gcc-c++ dejavu-sans-fonts
+      - name: Install the decoration helper's build dependencies (tracker #1017 K21)
+        run: dnf -y install cmake 'cmake(KDecoration3)' 'cmake(KF6CoreAddons)' 'cmake(KF6Config)' 'cmake(KF6ColorScheme)'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
@@ -39,7 +42,7 @@ jobs:
             -o wlroots/protocol/wlr-layer-shell-unstable-v1.xml
       - name: Build
         run: |
-          meson setup build -Dwlroots_source_dir="$PWD/wlroots"
+          meson setup build -Dwlroots_source_dir="$PWD/wlroots" -Ddecoration_helper=enabled
           meson compile -C build
       - name: Test
         run: meson test -C build --print-errorlogs

@@ -66,6 +66,7 @@
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_activation_v1.h>
+#include <wlr/types/wlr_server_decoration.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_foreign_registry.h>
 #include <wlr/types/wlr_xdg_foreign_v2.h>
@@ -84,6 +85,11 @@
 #include "plasma_shell.h"
 #include "activation_feedback.h"
 #include "launch_session.h"
+#include "decoration.h"
+
+#ifndef DECORATION_HELPER
+#define DECORATION_HELPER "/usr/libexec/rainbow-decoration"
+#endif
 
 #ifndef LAUNCH_ICON_HELPER
 #define LAUNCH_ICON_HELPER "/usr/libexec/rainbow-launch-icon"
@@ -279,6 +285,14 @@ struct server {
     struct plasma_shell *plasma_shell;
     struct activation_feedback *activation_feedback;
     struct launch_session *launch;
+    // Server-side decorations (decoration.h, tracker #1017 K21): the helper, both decoration protocols,
+    // and the window whose frame the pointer is on or pressed.
+    struct decoration_manager *decorations;
+    struct wlr_server_decoration_manager *kde_decorations;
+    struct wl_list xdg_decorations;  // window_decoration
+    struct wl_listener new_kde_decoration;
+    struct window *decoration_pointer_window, *decoration_press_window;
+    uint32_t decoration_buttons;
     struct kglobalaccel_host *kglobalaccel;
     // What the person has allowed programs to do over the bus (see caller_rules.h); lives as long as the session.
     struct caller_rules *caller_rules;
@@ -537,6 +551,12 @@ struct window {
     struct wl_listener request_minimize;
     struct wl_listener title_changed, app_id_changed;
     struct wl_listener task_activate, task_minimize, task_maximize, task_close, task_destroy;
+    // Server-side decoration: the frame, which protocol asked for it, and the outer frame size last asked for
+    // (0: the client's choice) so a change of borders keeps the frame the same size.
+    struct decoration *decoration;
+    struct window_decoration *xdg_decoration;
+    struct kde_decoration *kde_decoration;
+    int frame_request_width, frame_request_height;
 #if WLR_HAS_XWAYLAND
     struct wlr_xwayland_surface *xsurface;
     struct window *xwayland_popup_parent;
@@ -562,8 +582,17 @@ struct popup {
 };
 
 struct window_decoration {
+    struct server *server;
     struct wlr_xdg_toplevel_decoration_v1 *handle;
+    struct wl_list link;
     struct wl_listener request_mode, commit, destroy;
+};
+
+// org_kde_kwin_server_decoration, which GTK3 uses instead of xdg-decoration.
+struct kde_decoration {
+    struct server *server;
+    struct wlr_server_decoration *handle;
+    struct wl_listener mode, destroy;
 };
 
 struct idle_inhibitor_watch {
@@ -708,7 +737,11 @@ static void check_capture_output(struct server *server) {
     }
 }
 static void maximize_window(struct window *window, bool maximize);
+static void sync_decoration(struct window *window);
+static void forget_decoration_pointer(struct window *window);
+static struct decoration_extents frame_extents(const struct window *window);
 static void position_window(struct window *window, int x, int y);
+static void xdg_window_request_size(struct window *window, int width, int height);
 
 static struct wlr_surface *popup_root_surface(struct wlr_surface *surface) {
     while (surface) {
@@ -3098,7 +3131,7 @@ static bool size_capture_edges(struct wlr_scene_rect *const edges[4], struct wlr
 }
 
 static bool size_capture_indicator(struct window_share *share, struct window *window) {
-    return size_capture_edges(share->edges, window->handle->base->geometry);
+    return size_capture_edges(share->edges, window->ops->get_geometry(window));
 }
 
 static bool place_portal_indicator(struct output *output) {
@@ -3659,12 +3692,14 @@ static void window_title_changed(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, title_changed);
     sync_taskbar_identity(window);
+    decoration_set_title(window->decoration, window->ops->get_identity(window).title);
 }
 
 static void window_app_id_changed(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, app_id_changed);
     sync_taskbar_identity(window);
+    decoration_set_app_id(window->decoration, window->ops->get_identity(window).app_id);
 }
 
 static void sync_taskbar_output(struct window *window) {
@@ -3699,6 +3734,7 @@ static void sync_taskbar_output(struct window *window) {
 
 static void position_window(struct window *window, int x, int y) {
     wlr_scene_node_set_position(&window->tree->node, x, y);
+    sync_decoration(window);
     if (window->ops->set_position) {
         window->ops->set_position(window, x, y);
     }
@@ -4095,7 +4131,11 @@ static void configure_unmapped_toplevel(struct window *window) {
 
     wlr_xdg_toplevel_set_fullscreen(toplevel, requested->fullscreen);
     wlr_xdg_toplevel_set_maximized(toplevel, requested->maximized && !requested->fullscreen);
-    wlr_xdg_toplevel_set_size(toplevel, area.width, area.height);
+    if (requested->fullscreen) {
+        wlr_xdg_toplevel_set_size(toplevel, area.width, area.height);
+    } else {
+        xdg_window_request_size(window, area.width, area.height);
+    }
     if (output && !toplevel->parent && !requested->fullscreen && !requested->maximized) {
         wlr_xdg_toplevel_set_bounds(toplevel, output->usable.width, output->usable.height);
     }
@@ -4161,14 +4201,25 @@ static void request_fullscreen(struct wl_listener *listener, void *data) {
     }
 }
 
+static bool grab_window(struct window *window);
+
 static bool begin_window_grab(struct window *window, struct wlr_seat_client *seat, uint32_t serial) {
     struct server *server = window->server;
     struct wlr_surface *origin = server->seat->pointer_state.focused_surface;
-    if (server->locked || server->focused_layer || server->grabbed_window
-            || window->fullscreen || window->maximized || window->workspace != server->workspace
-            || !window->surface->mapped || seat->seat != server->seat
+    if (seat->seat != server->seat
             || !origin || wlr_surface_get_root_surface(origin) != window->surface
             || !wlr_seat_validate_pointer_grab_serial(server->seat, origin, serial)) {
+        return false;
+    }
+    return grab_window(window);
+}
+
+// The move both a client's request and a press on the window's own titlebar start.
+static bool grab_window(struct window *window) {
+    struct server *server = window->server;
+    if (server->locked || server->focused_layer || server->grabbed_window
+            || window->fullscreen || window->maximized || window->workspace != server->workspace
+            || !window->surface->mapped) {
         return false;
     }
     server->grabbed_window = window;
@@ -4341,6 +4392,7 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
 static void unmap_window(struct window *window) {
     struct server *server = window->server;
     cancel_switcher_for_window(window);
+    forget_decoration_pointer(window);
     struct window_share *share = share_for_window(server, window);
     if (share) {
         stop_capture(share);
@@ -4381,6 +4433,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
         stop_capture(share);
     }
     if (window->handle->base->initial_commit) {
+        adopt_kde_decoration(window);
         wlr_xdg_toplevel_set_wm_capabilities(window->handle,
             WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
                 | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE);
@@ -4388,7 +4441,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
     }
     if (window->resize_anchor_edges && window->surface->mapped) {
         const struct wlr_box anchor = window->resize_anchor;
-        const struct wlr_box geometry = window->handle->base->geometry;
+        const struct wlr_box geometry = window->ops->get_geometry(window);
         struct wlr_scene_node *node = &window->tree->node;
         position_window(window,
             window->resize_anchor_edges & WLR_EDGE_LEFT
@@ -4404,6 +4457,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
     if (share && share->window) {
         check_capture_output(window->server);
     }
+    sync_decoration(window);
     sync_taskbar_output(window);
 }
 
@@ -4418,6 +4472,9 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     if (window->compartment_view) {
         window->compartment_view->window = NULL;
     }
+    forget_decoration_pointer(window);
+    decoration_destroy(window->decoration);
+    window->decoration = NULL;
     drop_taskbar_window(window);
     if (window->server->grabbed_window == window) {
         window->server->grabbed_window = NULL;
@@ -4443,20 +4500,64 @@ static void window_destroy(struct wl_listener *listener, void *data) {
     free(window);
 }
 
+// --- Server-side decorations (decoration.h, tracker #1017 K21) --------------------------------------------------
+// As KWin: server-side when a decoration plug-in is loaded and the client didn't ask for client-side; a window
+// that asked through neither protocol draws its own.
+
+static struct window *window_for_xdg_toplevel(struct wlr_xdg_toplevel *toplevel) {
+    struct wlr_scene_tree *contents = toplevel && toplevel->base ? toplevel->base->data : NULL;
+    if (!contents || !contents->node.parent) return NULL;
+    const struct focus_target *target = contents->node.parent->node.data;
+    return target ? target->window : NULL;
+}
+
+static struct decoration_extents frame_extents(const struct window *window) {
+    if (!window->decoration || window->fullscreen) return (struct decoration_extents){0};
+    return decoration_extents(window->decoration);
+}
+
+// The client surface sits inside the frame, the left and top borders in from the window's corner.
+static void place_window_contents(struct window *window) {
+    if (!window->handle || !window->handle->base->data) return;
+    struct wlr_scene_tree *contents = window->handle->base->data;
+    const struct decoration_extents extents = frame_extents(window);
+    wlr_scene_node_set_position(&contents->node, extents.left, extents.top);
+}
+
+static void update_window_decoration(struct window *window) {
+    if (!window->decoration) return;
+    struct server *server = window->server;
+    bool wanted = false;
+    if (decoration_manager_ready(server->decorations)) {
+        if (window->xdg_decoration) {
+            wanted = window->xdg_decoration->handle->requested_mode != WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+        } else if (window->kde_decoration) {
+            wanted = window->kde_decoration->handle->mode == WLR_SERVER_DECORATION_MANAGER_MODE_SERVER;
+        }
+    }
+    decoration_set_wanted(window->decoration, wanted);
+}
+
 static void choose_decoration_mode(struct window_decoration *decoration) {
+    struct window *window = window_for_xdg_toplevel(decoration->handle->toplevel);
+    if (window) {
+        window->xdg_decoration = decoration;
+        update_window_decoration(window);
+    }
     if (decoration->handle->toplevel->base->initialized) {
-        wlr_xdg_toplevel_decoration_v1_set_mode(
-            decoration->handle, WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+        const bool server_side = window && decoration_wanted(window->decoration);
+        wlr_xdg_toplevel_decoration_v1_set_mode(decoration->handle, server_side
+            ? WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
 }
 
-static void decoration_request_mode(struct wl_listener *listener, void *data) {
+static void xdg_decoration_request_mode(struct wl_listener *listener, void *data) {
     (void)data;
     struct window_decoration *decoration = wl_container_of(listener, decoration, request_mode);
     choose_decoration_mode(decoration);
 }
 
-static void decoration_commit(struct wl_listener *listener, void *data) {
+static void xdg_decoration_commit(struct wl_listener *listener, void *data) {
     (void)data;
     struct window_decoration *decoration = wl_container_of(listener, decoration, commit);
     if (decoration->handle->toplevel->base->initial_commit) {
@@ -4464,45 +4565,319 @@ static void decoration_commit(struct wl_listener *listener, void *data) {
     }
 }
 
-static void decoration_destroy(struct wl_listener *listener, void *data) {
+static void xdg_decoration_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window_decoration *decoration = wl_container_of(listener, decoration, destroy);
+    struct window *window = window_for_xdg_toplevel(decoration->handle->toplevel);
+    if (window && window->xdg_decoration == decoration) {
+        window->xdg_decoration = NULL;
+        update_window_decoration(window);
+    }
     wl_list_remove(&decoration->request_mode.link);
     wl_list_remove(&decoration->commit.link);
     wl_list_remove(&decoration->destroy.link);
+    wl_list_remove(&decoration->link);
     free(decoration);
 }
 
 static void new_decoration(struct wl_listener *listener, void *data) {
-    (void)listener;
+    struct server *server = wl_container_of(listener, server, new_decoration);
     struct wlr_xdg_toplevel_decoration_v1 *handle = data;
     struct window_decoration *decoration = calloc(1, sizeof(*decoration));
     if (!decoration) {
         wl_resource_post_no_memory(handle->resource);
         return;
     }
+    decoration->server = server;
     decoration->handle = handle;
-    listen_wayland(&handle->events.request_mode, &decoration->request_mode, decoration_request_mode);
-    listen_wayland(&handle->toplevel->base->surface->events.commit, &decoration->commit, decoration_commit);
-    listen_wayland(&handle->events.destroy, &decoration->destroy, decoration_destroy);
+    wl_list_insert(&server->xdg_decorations, &decoration->link);
+    listen_wayland(&handle->events.request_mode, &decoration->request_mode, xdg_decoration_request_mode);
+    listen_wayland(&handle->toplevel->base->surface->events.commit, &decoration->commit, xdg_decoration_commit);
+    listen_wayland(&handle->events.destroy, &decoration->destroy, xdg_decoration_destroy);
     choose_decoration_mode(decoration);
 }
 
+static struct window *window_for_kde_decoration(const struct kde_decoration *decoration) {
+    struct wlr_xdg_toplevel *toplevel = decoration->handle->surface
+        ? wlr_xdg_toplevel_try_from_wlr_surface(decoration->handle->surface) : NULL;
+    return toplevel ? window_for_xdg_toplevel(toplevel) : NULL;
+}
+
+static void kde_decoration_mode(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct kde_decoration *decoration = wl_container_of(listener, decoration, mode);
+    struct window *window = window_for_kde_decoration(decoration);
+    if (window) {
+        window->kde_decoration = decoration;
+        update_window_decoration(window);
+    }
+}
+
+static void kde_decoration_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct kde_decoration *decoration = wl_container_of(listener, decoration, destroy);
+    struct window *window = window_for_kde_decoration(decoration);
+    if (window && window->kde_decoration == decoration) {
+        window->kde_decoration = NULL;
+        update_window_decoration(window);
+    }
+    wl_list_remove(&decoration->mode.link);
+    wl_list_remove(&decoration->destroy.link);
+    free(decoration);
+}
+
+static void new_kde_decoration(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_kde_decoration);
+    struct wlr_server_decoration *handle = data;
+    struct kde_decoration *decoration = calloc(1, sizeof(*decoration));
+    if (!decoration) return;
+    decoration->server = server;
+    decoration->handle = handle;
+    handle->data = decoration;
+    listen_wayland(&handle->events.mode, &decoration->mode, kde_decoration_mode);
+    listen_wayland(&handle->events.destroy, &decoration->destroy, kde_decoration_destroy);
+    kde_decoration_mode(&decoration->mode, NULL);
+}
+
+// A KDE decoration made before the surface became a toplevel finds its window at the first commit.
+static void adopt_kde_decoration(struct window *window) {
+    struct server *server = window->server;
+    if (window->kde_decoration || !server->kde_decorations) return;
+    struct wlr_server_decoration *handle;
+    wl_list_for_each(handle, &server->kde_decorations->decorations, link) {
+        if (handle->surface == window->surface && handle->data) {
+            window->kde_decoration = handle->data;
+            update_window_decoration(window);
+            return;
+        }
+    }
+}
+
+// The decoration plug-in came or went: every window chooses again.
+static void decorations_ready_changed(void *data, bool ready) {
+    struct server *server = data;
+    if (server->kde_decorations) {
+        wlr_server_decoration_manager_set_default_mode(server->kde_decorations,
+            ready ? WLR_SERVER_DECORATION_MANAGER_MODE_SERVER : WLR_SERVER_DECORATION_MANAGER_MODE_CLIENT);
+    }
+    struct window_decoration *decoration;
+    wl_list_for_each(decoration, &server->xdg_decorations, link) {
+        choose_decoration_mode(decoration);
+    }
+    if (server->kde_decorations) {
+        struct wlr_server_decoration *handle;
+        wl_list_for_each(handle, &server->kde_decorations->decorations, link) {
+            if (handle->data) kde_decoration_mode(&((struct kde_decoration *)handle->data)->mode, NULL);
+        }
+    }
+}
+
+// What the decoration shows comes from the window's own state.
+static void sync_decoration(struct window *window) {
+    if (!window->decoration) return;
+    place_window_contents(window);
+    const struct wlr_box geometry = window->handle->base->geometry;
+    const struct wlr_xdg_toplevel_state *limits = &window->handle->current;
+    const bool fixed = limits->min_width > 0 && limits->min_width == limits->max_width
+        && limits->min_height > 0 && limits->min_height == limits->max_height;
+    float scale = 1.0f;
+    const struct wlr_box frame = window_layout_box(window);
+    struct output *output = window_output(window->server, frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+    if (output && output->handle) scale = output->handle->scale;
+    const struct decoration_state state = {
+        .width = geometry.width,
+        .height = geometry.height,
+        .scale = scale,
+        .active = window->ops->is_activated(window),
+        .maximized = window->maximized,
+        .fullscreen = window->fullscreen,
+        .closeable = true,
+        .maximizable = !fixed,
+        .minimizable = true,
+        .movable = true,
+        .resizable = !fixed,
+        .modal = false,
+        .adjacent_edges = window->tiled < 0 ? WLR_EDGE_LEFT | WLR_EDGE_TOP | WLR_EDGE_BOTTOM
+            : window->tiled > 0 ? WLR_EDGE_RIGHT | WLR_EDGE_TOP | WLR_EDGE_BOTTOM : WLR_EDGE_NONE,
+    };
+    decoration_set_state(window->decoration, &state);
+}
+
+// The borders changed (a new theme, or Breeze dropping its side borders when maximised): the client gets the
+// space that is left inside the same outer frame, as KWin keeps the frame geometry.
+static void decoration_window_extents_changed(void *data) {
+    struct window *window = data;
+    place_window_contents(window);
+    if (!window->handle->base->initialized || window->fullscreen) return;
+    if (window->frame_request_width > 0 || window->frame_request_height > 0) {
+        xdg_window_request_size(window, window->frame_request_width, window->frame_request_height);
+    }
+}
+
+static bool window_fixed_size(const struct window *window) {
+    const struct window_size_limits limits = window->ops->get_limits(window);
+    return limits.min_width > 0 && limits.min_width == limits.max_width
+        && limits.min_height > 0 && limits.min_height == limits.max_height;
+}
+
+static void decoration_window_request(void *data, enum decoration_request request, uint32_t buttons,
+        int x, int y, int width, int height) {
+    (void)buttons, (void)x, (void)y, (void)width, (void)height;
+    struct window *window = data;
+    if (window->server->locked) return;
+    switch (request) {
+    case DECORATION_REQUEST_CLOSE:
+        window->ops->request_close(window);
+        break;
+    case DECORATION_REQUEST_MINIMIZE:
+        minimize_window(window);
+        break;
+    case DECORATION_REQUEST_TOGGLE_MAXIMIZE:
+        // KWin's maximise button: left maximises both ways; the middle and right buttons' one-way maximise
+        // waits for one-way maximise in the window code (#1017 piece E), so they maximise both ways too.
+        if (!window_fixed_size(window)) maximize_window(window, !window->maximized);
+        break;
+    default:
+        // The window menu, keep above/below, on all desktops and the others come with #1017 pieces D and E.
+        wlr_log(WLR_DEBUG, "Decorations: request %d isn't available yet", (int)request);
+        break;
+    }
+}
+
+// A press on the titlebar or an edge was dragged past the drag distance (Window::processDecorationMove).
+static void decoration_window_begin_grab(void *data, uint32_t edges) {
+    struct window *window = data;
+    struct server *server = window->server;
+    if (server->grabbed_window || server->locked || window->fullscreen) return;
+    if (edges) {
+        if (window->maximized || window_fixed_size(window) || !grab_window(window)) return;
+        start_window_resize(window, edges);
+        wlr_xdg_toplevel_set_resizing(window->handle, true);
+        return;
+    }
+    if (window->maximized) {
+        // As KWin does by default: dragging a maximised window's titlebar restores it under the pointer.
+        const struct wlr_box frame = window_layout_box(window);
+        const double fraction = frame.width > 0 ? (server->cursor->x - frame.x) / frame.width : 0.5;
+        const double offset_y = server->cursor->y - frame.y;
+        maximize_window(window, false);
+        const int width = window->restored.width > 0 ? window->restored.width : frame.width;
+        position_window(window, layout_coordinate(server->cursor->x - fraction * width),
+            layout_coordinate(server->cursor->y - offset_y));
+    }
+    grab_window(window);
+}
+
+static void decoration_window_cursor(void *data, const char *name) {
+    struct window *window = data;
+    struct server *server = window->server;
+    if (server->decoration_pointer_window == window && !server->grabbed_window) {
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, name);
+    }
+}
+
+// The window whose decoration frame is at lx, ly (shadows take no input), and the point in frame coordinates.
+static struct window *decoration_at(struct server *server, double lx, double ly, double *fx, double *fy) {
+    if (server->locked) return NULL;
+    struct wlr_scene_node *node = NULL;
+    double sx, sy;
+    for (int layer = OVERLAY; layer >= BACKGROUND && !node; layer--) {
+        node = wlr_scene_node_at(&server->layers[layer]->node, lx, ly, &sx, &sy);
+    }
+    if (!node) return NULL;
+    struct wlr_scene_tree *tree = node->parent;
+    while (tree && !tree->node.data) {
+        tree = tree->node.parent;
+    }
+    const struct focus_target *target = tree ? tree->node.data : NULL;
+    struct window *window = target ? target->window : NULL;
+    int x, y;
+    if (!window || !window->decoration || !decoration_owns_node(window->decoration, node)
+            || !wlr_scene_node_coords(&window->tree->node, &x, &y)) {
+        return NULL;
+    }
+    *fx = lx - x;
+    *fy = ly - y;
+    return window;
+}
+
+static uint32_t seat_modifiers(struct server *server) {
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    return keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0;
+}
+
+static void forget_decoration_pointer(struct window *window) {
+    struct server *server = window->server;
+    if (server->decoration_pointer_window == window) server->decoration_pointer_window = NULL;
+    if (server->decoration_press_window == window) {
+        server->decoration_press_window = NULL;
+        server->decoration_buttons = 0;
+    }
+}
+
+// Pointer motion over a decoration frame goes to the decoration, not to a client (DecorationEventFilter).
+// While a button pressed on a frame is held, the frame keeps the pointer, as Qt's implicit grab.
+static bool pointer_on_decoration(struct server *server, uint32_t time) {
+    if (wlr_seat_pointer_has_grab(server->seat)) return false;
+    double fx = 0, fy = 0;
+    struct window *window = server->decoration_press_window;
+    if (window) {
+        int x, y;
+        if (wlr_scene_node_coords(&window->tree->node, &x, &y)) {
+            fx = server->cursor->x - x;
+            fy = server->cursor->y - y;
+        }
+    } else {
+        window = decoration_at(server, server->cursor->x, server->cursor->y, &fx, &fy);
+    }
+    if (server->decoration_pointer_window && server->decoration_pointer_window != window) {
+        decoration_pointer_leave(server->decoration_pointer_window->decoration);
+        server->decoration_pointer_window = NULL;
+    }
+    if (!window) return false;
+    server->decoration_pointer_window = window;
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    clear_pointer_constraint(server);
+    decoration_pointer_motion(window->decoration, fx, fy, time);
+    if (!server->grabbed_window) {
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, decoration_cursor(window->decoration));
+    }
+    return true;
+}
+
+// With a server-side decoration the window's box is its outer frame; the client gets what is left inside.
 static struct wlr_box xdg_window_geometry(const struct window *window) {
-    return window->handle->base->geometry;
+    struct wlr_box box = window->handle->base->geometry;
+    const struct decoration_extents extents = frame_extents(window);
+    box.width += extents.left + extents.right;
+    box.height += extents.top + extents.bottom;
+    return box;
 }
 
 static struct window_size_limits xdg_window_size_limits(const struct window *window) {
     const struct wlr_xdg_toplevel_state *state = &window->handle->current;
+    const struct decoration_extents extents = frame_extents(window);
+    const int horizontal = extents.left + extents.right, vertical = extents.top + extents.bottom;
     return (struct window_size_limits){
-        .min_width = state->min_width,
-        .min_height = state->min_height,
-        .max_width = state->max_width,
-        .max_height = state->max_height,
+        .min_width = state->min_width ? state->min_width + horizontal : 0,
+        .min_height = state->min_height ? state->min_height + vertical : 0,
+        .max_width = state->max_width ? state->max_width + horizontal : 0,
+        .max_height = state->max_height ? state->max_height + vertical : 0,
     };
 }
 
 static void xdg_window_request_size(struct window *window, int width, int height) {
+    window->frame_request_width = width;
+    window->frame_request_height = height;
+    const struct decoration_extents extents = frame_extents(window);
+    if (width > 0) {
+        width -= extents.left + extents.right;
+        if (width < 1) width = 1;
+    }
+    if (height > 0) {
+        height -= extents.top + extents.bottom;
+        if (height < 1) height = 1;
+    }
     wlr_xdg_toplevel_set_size(window->handle, width, height);
 }
 
@@ -4512,6 +4887,7 @@ static bool xdg_window_is_activated(const struct window *window) {
 
 static void xdg_window_set_activated(struct window *window, bool activated) {
     wlr_xdg_toplevel_set_activated(window->handle, activated);
+    sync_decoration(window);
 }
 
 static struct window_identity xdg_window_identity(const struct window *window) {
@@ -4533,10 +4909,12 @@ static void xdg_window_set_suspended(struct window *window, bool suspended) {
 
 static void xdg_window_set_maximized(struct window *window, bool maximized) {
     wlr_xdg_toplevel_set_maximized(window->handle, maximized);
+    sync_decoration(window);
 }
 
 static void xdg_window_set_fullscreen(struct window *window, bool fullscreen) {
     wlr_xdg_toplevel_set_fullscreen(window->handle, fullscreen);
+    sync_decoration(window);
 }
 
 static void xdg_window_schedule_configure(struct window *window) {
@@ -4607,6 +4985,8 @@ static void new_toplevel(struct wl_listener *listener, void *data) {
     window->target.window = window;
     container->node.data = &window->target;
     handle->base->data = contents;
+    // Optional: without the helper there is no frame and the client draws its own.
+    window->decoration = decoration_create(server->decorations, container, window);
     wl_list_init(&window->mapped_link);
     listen_wayland(&window->surface->events.map, &window->map, xdg_window_map);
     listen_wayland(&window->surface->events.unmap, &window->unmap, xdg_window_unmap);
@@ -6583,6 +6963,9 @@ static void pointer_motion(struct server *server, uint32_t time) {
         update_snap_preview(server);
         return;
     }
+    if (pointer_on_decoration(server, time)) {
+        return;
+    }
     struct wlr_surface *surface = NULL;
     double sx, sy;
     pointer_target(server, &surface, &sx, &sy);
@@ -6748,6 +7131,39 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         server->super_tap_device = NULL;
         cancel_switcher(server);
     }
+    // Buttons on a decoration frame go to the decoration (DecorationEventFilter::pointerButton).
+    if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && server->decoration_press_window) {
+        struct window *window = server->decoration_press_window;
+        if (server->decoration_buttons > 0) server->decoration_buttons--;
+        if (server->decoration_buttons == 0) server->decoration_press_window = NULL;
+        decoration_pointer_button(window->decoration, event->button, false, event->time_msec,
+            seat_modifiers(server));
+        if (server->grabbed_window == window && event->button == BTN_LEFT) {
+            snap_released_window(server);
+            finish_window_grab(server);
+            decoration_grab_ended(window->decoration);
+        }
+        pointer_motion(server, event->time_msec);
+        return;
+    }
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && !wlr_seat_pointer_has_grab(server->seat)
+            && !server->grabbed_window
+            && (server->decoration_press_window || server->seat->pointer_state.button_count == 0)) {
+        struct window *window = server->decoration_press_window;
+        if (!window) {
+            double fx, fy;
+            pointer_motion(server, event->time_msec);
+            window = decoration_at(server, server->cursor->x, server->cursor->y, &fx, &fy);
+            if (window) focus_window(server, window);
+        }
+        if (window && window->decoration) {
+            server->decoration_press_window = window;
+            server->decoration_buttons++;
+            decoration_pointer_button(window->decoration, event->button, true, event->time_msec,
+                seat_modifiers(server));
+            return;
+        }
+    }
 #if WLR_HAS_XWAYLAND
     struct window *press_window = NULL;
 #endif
@@ -6802,6 +7218,12 @@ static void cursor_axis(struct wl_listener *listener, void *data) {
             server->seat->pointer_state.button_count == 0 &&
             !wlr_seat_pointer_has_grab(server->seat)) {
         pointer_motion(server, event->time_msec);
+    }
+    if (server->decoration_pointer_window && !server->seat->pointer_state.focused_surface
+            && !wlr_seat_pointer_has_grab(server->seat)) {
+        decoration_pointer_axis(server->decoration_pointer_window->decoration,
+            event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL, event->delta, event->time_msec);
+        return;
     }
     wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
         event->delta, event->delta_discrete, event->source, event->relative_direction);
@@ -8728,6 +9150,7 @@ int main(int argc, char *argv[]) {
     wl_list_init(&server.text_inputs);
     wl_list_init(&server.touch_contacts);
     wl_list_init(&server.mapped_windows);
+    wl_list_init(&server.xdg_decorations);
     wl_list_init(&server.outputs);
     wl_list_init(&server.layer_surfaces);
     wl_list_init(&server.lock_surfaces);
@@ -9028,6 +9451,15 @@ int main(int argc, char *argv[]) {
     listen_wayland(&server.activation->events.request_activate, &server.request_activation, request_activation);
     listen_wayland(&server.idle_inhibit->events.new_inhibitor, &server.new_idle_inhibitor, new_idle_inhibitor);
     listen_wayland(&decorations->events.new_toplevel_decoration, &server.new_decoration, new_decoration);
+    // GTK3 asks for server-side decorations through KDE's older protocol; clients draw their own until the
+    // decoration helper has loaded a plug-in.
+    server.kde_decorations = wlr_server_decoration_manager_create(server.display);
+    if (server.kde_decorations) {
+        wlr_server_decoration_manager_set_default_mode(server.kde_decorations,
+            WLR_SERVER_DECORATION_MANAGER_MODE_CLIENT);
+        listen_wayland(&server.kde_decorations->events.new_decoration, &server.new_kde_decoration,
+            new_kde_decoration);
+    }
     listen_wayland(&xdg->events.new_popup, &server.new_popup, new_popup);
     listen_wayland(&layer_shell->events.new_surface, &server.new_layer, new_layer);
     listen_wayland(&server.layout->events.change, &server.layout_change, layout_changed);
@@ -9137,6 +9569,21 @@ int main(int argc, char *argv[]) {
         };
         // Optional: without it there is simply no launch feedback.
         server.launch = launch_session_create(&launch_host);
+    }
+    {
+        const struct decoration_host decoration_host = {
+            .data = &server,
+            .loop = wl_display_get_event_loop(server.display),
+            .helper_path = DECORATION_HELPER,
+            .track_child = launch_track_child,
+            .ready_changed = decorations_ready_changed,
+            .extents_changed = decoration_window_extents_changed,
+            .request = decoration_window_request,
+            .begin_grab = decoration_window_begin_grab,
+            .cursor_changed = decoration_window_cursor,
+        };
+        // Optional: without the helper every client draws its own decorations.
+        server.decorations = decoration_manager_create(&decoration_host);
     }
     if (!server.activation_timer && !start_desktop_components(&server)) {
         goto cleanup;
@@ -9251,6 +9698,9 @@ cleanup:
         wl_list_remove(&server.request_activation.link);
         wl_list_remove(&server.new_idle_inhibitor.link);
         wl_list_remove(&server.new_decoration.link);
+        if (server.kde_decorations) {
+            wl_list_remove(&server.new_kde_decoration.link);
+        }
         wl_list_remove(&server.new_popup.link);
         wl_list_remove(&server.new_layer.link);
         wl_list_remove(&server.layout_change.link);
@@ -9307,6 +9757,7 @@ cleanup:
     global_shortcuts_destroy(server.global_shortcuts);
     server.global_shortcuts = NULL;
     launch_session_destroy(server.launch);
+    decoration_manager_destroy(server.decorations);
     server.launch = NULL;
     activation_feedback_destroy(server.activation_feedback);
     server.activation_feedback = NULL;
