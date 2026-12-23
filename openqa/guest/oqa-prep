@@ -1,10 +1,21 @@
 #!/bin/bash
-# Runs once in the guest on first boot (cloud-init). Installs both desktops on one system.
+# Runs once in the guest on first boot (oqa-prep.service, started by cloud-init). Installs both desktops on one
+# system. Progress goes to the kernel log, which the serial console shows; the serial terminal itself is not
+# used because the getty that starts on it hangs up other writers.
 set -uo pipefail
-fail() { echo "OQA_PREP_RESULT=fail $*"; exit 1; }
-echo "OQA_PREP: start $(date -u +%FT%TZ)"
+log=/var/log/oqa-prep.log
+exec >"$log" 2>&1
+mark() { echo "OQA_PREP: $*" > /dev/kmsg; echo "OQA_PREP: $*"; }
+fail() {
+  mark "RESULT=fail $*"
+  tail -n 60 "$log" | grep -v '^OQA_PREP' | cut -c1-300 | while IFS= read -r line; do echo "OQA_LOG: $line" > /dev/kmsg; done
+  exit 1
+}
+mark "start $(date -u +%FT%TZ)"
 dnf -y --setopt=max_parallel_downloads=10 install @kde-desktop-environment || fail 'dnf install @kde-desktop-environment'
+mark "KDE installed $(date -u +%FT%TZ)"
 dnf -y install onii-lavender-desktop plasma-login-manager wayland-utils || fail 'dnf install onii-lavender-desktop'
+mark "Lavender installed $(date -u +%FT%TZ)"
 # The first-run wizard would sit in front of the first KDE login.
 dnf -y remove plasma-setup >/dev/null 2>&1 || true
 unit=$(rpm -ql plasma-login-manager | grep -E '/systemd/system/[^/]+\.service$' | head -1)
@@ -24,9 +35,8 @@ chown tester:tester /home/tester/.config/*
   rpm -q onii-lavender-desktop lavender-session onii-carabiner lavender-workspace onii-lavender-settings \
     plasma-workspace kwin plasma-login-manager qt6-qtbase kernel
 } > /etc/oqa-image.txt 2>&1
-cat /etc/oqa-image.txt
+while IFS= read -r line; do mark "IMAGE $line"; done < /etc/oqa-image.txt
 dnf -q repoquery --installed --qf '%{name} %{version}-%{release}\n' | sort > /etc/oqa-packages.txt
 touch /etc/cloud/cloud-init.disabled
 sync
-echo "OQA_PREP: done $(date -u +%FT%TZ)"
-echo "OQA_PREP_RESULT=ok"
+mark "RESULT=ok $(date -u +%FT%TZ)"

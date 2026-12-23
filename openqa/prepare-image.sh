@@ -71,7 +71,7 @@ $( [ -n "$test_repo" ] && printf '  - path: /etc/yum.repos.d/onii-rainbow-test.r
     content: $(b64 "$here/guest/oqa-prep")
   - path: /etc/systemd/system/oqa-prep.service
     encoding: b64
-    content: $(printf '%s\n' '[Unit]' 'Description=openQA image preparation' 'After=network-online.target cloud-final.service' 'Wants=network-online.target' '[Service]' 'Type=oneshot' 'ExecStart=/usr/local/sbin/oqa-prep' 'ExecStopPost=/usr/bin/systemctl --no-block poweroff' 'StandardOutput=tty' 'StandardError=tty' 'TTYPath=/dev/ttyS0' 'TimeoutStartSec=75min' | base64 -w0)
+    content: $(printf '%s\n' '[Unit]' 'Description=openQA image preparation' 'After=network-online.target cloud-final.service' 'Wants=network-online.target' '[Service]' 'Type=oneshot' 'ExecStart=/usr/local/sbin/oqa-prep' 'ExecStopPost=/usr/bin/systemctl --no-block poweroff' 'StandardOutput=journal' 'TimeoutStartSec=75min' | base64 -w0)
 runcmd:
   - [systemctl, start, --no-block, oqa-prep.service]
 YAML
@@ -86,7 +86,7 @@ timeout 80m qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp "$(nproc)" 
 rc=$?
 set -e
 echo "qemu exited with $rc"
-sed 's/\x1b\[[0-9;]*m//g' prep-serial.log | grep -a -E 'OQA_PREP|^Error|^Problem|conflicting|nothing provides|cannot install|Failed to|Transaction failed' | head -80 || true
-grep -aq 'OQA_PREP_RESULT=ok' prep-serial.log || { echo "Image preparation failed; last serial lines:" >&2; tail -n 80 prep-serial.log >&2; exit 1; }
+sed 's/\x1b\[[0-9;]*m//g' prep-serial.log | grep -a -E 'OQA_PREP|OQA_LOG' | head -80 || true
+grep -aq 'OQA_PREP: RESULT=ok' prep-serial.log || { echo "Image preparation failed; last serial lines:" >&2; tail -n 80 prep-serial.log >&2; exit 1; }
 rm -f seed.iso CHECKSUM
 qemu-img info disk.qcow2

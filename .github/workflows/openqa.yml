@@ -88,7 +88,7 @@ jobs:
           {
             echo '### Test image'
             echo '```'
-            grep -a -A20 'openQA image built' "$RUNNER_TEMP/image/prep-serial.log" | grep -av 'OQA_PREP' | head -20 || true
+            grep -a -o 'OQA_PREP: IMAGE .*' "$RUNNER_TEMP/image/prep-serial.log" | sed 's/^OQA_PREP: IMAGE //' | head -20 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: openQA on KDE Plasma (baseline)
