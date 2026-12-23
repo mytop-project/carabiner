@@ -270,11 +270,39 @@ keystate_client_header = custom_target('keystate-client-header', input: keystate
   output: 'keystate-client-protocol.h', command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
 keystate_code = custom_target('keystate-code', input: keystate_xml,
   output: 'keystate-protocol.c', command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+# Session restore (tracker #1017, K22): xdg-session-management-v1 from wayland-protocols (1.49 and later,
+# the version KWin 6.8 builds against). Its code names xdg_toplevel, so xdg-shell's interface code is
+# generated here too; wlroots keeps its own copy private. Other modules may reuse xdg_shell_code.
+session_management_xml = protocol_dir / 'xdg-session-management/xdg-session-management-v1.xml'
+if not import('fs').exists(session_management_xml)
+  error('wayland-protocols 1.49 or later is needed for xdg-session-management-v1 (session restore)')
+endif
+session_management_header = custom_target(
+  'xdg-session-management-header',
+  input: session_management_xml,
+  output: 'xdg-session-management-v1-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+session_management_code = custom_target(
+  'xdg-session-management-code',
+  input: session_management_xml,
+  output: 'xdg-session-management-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+xdg_shell_code = custom_target(
+  'xdg-shell-code',
+  input: wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/xdg-shell/xdg-shell.xml',
+  output: 'xdg-shell-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+session_restore_sources = ['session_restore.c', 'session_management.c', session_management_header,
+  session_management_code, xdg_shell_code]
+
 libm = cc.find_library('m', required: false)
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
-window_policy_sources = files('tiling.c')
+window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c')
 
 executable(
   'mytop-compositor',
@@ -286,13 +314,16 @@ executable(
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    'lock_logind.c',
    'kwin_input_devices.c',
+   'screenshot_policy.c', 'kwin_screenshot.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c',
    'input_method_launch.c',
-   'input_method_v1.c', input_method_server_header, input_method_code,
+   'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
+   'effects.c', 'effects_scene.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
    + window_policy_sources
-   + kde_output_server_headers + kde_output_code + private_server_headers + private_code,
+   + kde_output_server_headers + kde_output_code + private_server_headers + private_code
+   + session_restore_sources,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
     '-DLAUNCH_ICON_HELPER="' + launch_icon_helper_path + '"'] + (systemd.found() ? ['-DMYTOP_HAVE_LOGIND'] : [])
@@ -325,7 +356,7 @@ cairo_dep = dependency('cairo')
 executable(
   'mytop-screenshot',
   ['tools/mytop-screenshot.c'] + screenshot_client_headers,
-  dependencies: [wayland_client, cairo_dep],
+  dependencies: [wayland_client, cairo_dep, libm],
   install: true,
   install_dir: get_option('libexecdir'),
 )
@@ -590,6 +621,16 @@ input_method_launch_test = executable(
 )
 test('input-method-launch', input_method_launch_test, timeout: 30)
 
+input_panel_test = executable(
+  'test-input-panel',
+  ['tests/test_input_panel.c', 'input_panel.c', input_method_server_header, input_method_client_header,
+   input_method_code],
+  dependencies: [wayland_server, wayland_client, wlroots],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-panel', input_panel_test, timeout: 30)
+
 if systemd.found()
   screensaver_host_test = executable(
     'test-screensaver-host',
@@ -630,6 +671,14 @@ activation_feedback_test = executable(
 )
 test('activation-feedback', activation_feedback_test, timeout: 30)
 
+session_restore_test = executable(
+  'test-session-restore',
+  ['tests/test_session_restore.c', 'session_restore.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('session-restore', session_restore_test, timeout: 60)
+
 tiling_test = executable(
   'test-tiling',
   ['tests/test_tiling.c', 'tiling.c', 'kconfig_file.c'],
@@ -637,3 +686,51 @@ tiling_test = executable(
   include_directories: include_directories('.'),
 )
 test('tiling', tiling_test, timeout: 30)
+
+window_options_test = executable(
+  'test-window-options',
+  ['tests/test_window_options.c', 'window_options.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('window-options', window_options_test, timeout: 30)
+
+# Desktop effects (piece F of tracker #1017): KDE's settings, curves, spring and geometry.
+effects_test = executable(
+  'test-effects',
+  ['tests/test_effects.c', 'effects.c', 'kconfig_file.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('effects', effects_test, timeout: 30)
+
+# Piece H (tracker #1017): who may take a screenshot and how the picture is laid out; KWin's /Effects, /Compositor
+# and /Session objects.
+screenshot_policy_test = executable(
+  'test-screenshot-policy',
+  ['tests/test_screenshot_policy.c', 'screenshot_policy.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('screenshot-policy', screenshot_policy_test, timeout: 30)
+if systemd.found()
+  kwin_dbus_objects_test = executable(
+    'test-kwin-dbus-objects',
+    ['tests/test_kwin_dbus_objects.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c'],
+    dependencies: [wlroots, systemd],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-dbus-objects', kwin_dbus_objects_test, timeout: 60)
+endif
+
+screen_edges_test = executable(
+  'test-screen-edges',
+  ['tests/test_screen_edges.c', 'screen_edges.c', 'kconfig_file.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('screen-edges', screen_edges_test, timeout: 30)

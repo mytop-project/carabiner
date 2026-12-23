@@ -34,6 +34,7 @@
 #endif
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/render/pixman.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
@@ -83,6 +84,9 @@
 #include "battery_guard.h"
 #include "plasma_shell.h"
 #include "activation_feedback.h"
+#include "launch_feedback.h"
+#include "session_management.h"
+#include "session_restore.h"
 #include "launch_session.h"
 
 #ifndef LAUNCH_ICON_HELPER
@@ -97,6 +101,10 @@
 #include "input_config.h"
 #include "kwin_facade.h"
 #include "kwin_input_devices.h"
+#include "kwin_compositor_dbus.h"
+#include "kwin_effects_dbus.h"
+#include "kwin_screenshot.h"
+#include "kwin_session_dbus.h"
 #include "screensaver_host.h"
 #include "lock_logind.h"
 #include "auto_rotate.h"
@@ -104,8 +112,12 @@
 #include "input_transform.h"
 #include "input_method_launch.h"
 #include "input_method_v1.h"
+#include "input_panel.h"
 #include "kconfig_file.h"
 #include "tiling.h"
+#include "window_options.h"
+#include "screen_edges.h"
+#include "effects_scene.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
 #include "keyboard_layouts.h"
@@ -241,6 +253,7 @@ struct server {
     struct wlr_output_layout *layout;
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_scene_tree *layers[SCENE_LAYER_COUNT];
+    struct effects_scene *effects;   // window and desktop animations (piece F)
     struct wlr_cursor *cursor;
     struct wlr_relative_pointer_manager_v1 *relative_pointer;
     struct wlr_pointer_constraints_v1 *pointer_constraints;
@@ -300,6 +313,7 @@ struct server {
     struct global_shortcuts *global_shortcuts;
     struct plasma_shell *plasma_shell;
     struct activation_feedback *activation_feedback;
+    struct session_management *session_management;  // session restore (tracker #1017, K22)
     struct launch_session *launch;
     struct kglobalaccel_host *kglobalaccel;
     // What the person has allowed programs to do over the bus (see caller_rules.h); lives as long as the session.
@@ -314,6 +328,11 @@ struct server {
     char caller_rules_path[4096]; // where "Allow always" answers are kept between sessions; empty when unknown
     struct kwin_facade *kwin_facade;
     struct kwin_input_devices *input_devices;
+    // KWin's /Effects, /Compositor and /Session objects and its screenshot service (tracker #1017, piece H).
+    struct kwin_effects_dbus *kwin_effects;
+    struct kwin_compositor_dbus *kwin_compositor;
+    struct kwin_session_dbus *kwin_session;
+    struct kwin_screenshot *kwin_screenshot;
     struct screensaver_host *screensaver;
     struct keyboard_layouts *keyboard_layouts; // kxkbrc layouts, one keymap and layout for every keyboard (#1017 K2)
     struct kde_keyboard_dbus *kde_keyboard;     // org.kde.keyboard and System Settings' save notices
@@ -331,6 +350,16 @@ struct server {
     struct tiling_drag_zone snap_zone;
     uint64_t snap_zone_since_ms;
     struct wl_event_source *snap_delay_timer;
+    // Window behaviour from kwinrc (window_options.h). `policy_button` is a press the compositor kept for a
+    // Meta+button command, so its release is kept too. Focus follows the pointer through `focus_timer`, after
+    // KWin's DelayFocusInterval; `focus_without_raise` lets that focus leave the stacking as it is.
+    struct window_options window_options;
+    uint32_t policy_button;
+    struct window *focus_pending, *raise_pending;
+    struct wl_event_source *focus_timer, *raise_timer;
+    bool focus_without_raise;
+    // Pointer screen edges and hot corners from kwinrc (screen_edges.h).
+    struct screen_edges screen_edges;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -362,6 +391,12 @@ struct server {
     struct text_input *input_method_target;   // the text field the keyboard types into
     uint32_t input_method_serial;
     bool last_input_touch;                    // KWin's "non-mouse input": touch or pen came last
+    struct input_panel *input_panel;
+    struct wlr_scene_tree *input_panel_tree;  // top of the overlay layer, below switcher, prompts and lock
+    struct wlr_surface *input_panel_surface;
+    struct wlr_scene_tree *input_panel_node;
+    bool input_panel_wanted;                  // KWin's show rule said yes for the current text field
+    bool input_panel_forced;                  // forceActivate (the tray button) asked for it
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
@@ -578,6 +613,9 @@ struct window {
     // Quick tile (tiling.h): a half or quarter of the work area as KWin's QuickTileFlag bits, TILE_NONE when
     // floating or maximized. `restored` holds the floating box.
     uint32_t tile_mode;
+    // Keep above / keep below others (KWin's "Keep Above Others", "Keep Below Others"): only reorders windows
+    // among themselves, never above panels, fullscreen, the capture indicator, the prompt or the lock screen.
+    bool keep_above, keep_below;
     bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
@@ -662,6 +700,8 @@ static void apply_lid_policy(struct server *server);
 static void apply_auto_rotation(struct server *server);
 static void update_form_factor_inputs(struct server *server);
 static void start_input_method(struct server *server);
+static void update_input_panel(struct server *server);
+static bool input_panel_should_show(struct server *server);
 static bool input_method_exited(struct server *server, pid_t pid, bool crashed);
 static void nightlight_apply(struct server *server, bool force);
 static bool output_is_internal_panel(const struct wlr_output *handle);
@@ -822,6 +862,22 @@ static void configure_layer(struct layer *layer, const struct wlr_box *full,
     }
 }
 
+// The displays as they stand, for the screen edges (piece E of tracker #1017).
+static void update_screen_edge_layout(struct server *server) {
+    struct screen_edge_box displays[SCREEN_EDGES_MAX_ZONES / 8];
+    size_t count = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (count == sizeof(displays) / sizeof(displays[0])) break;
+        if (!output->handle->enabled) continue;
+        struct wlr_box bounds;
+        wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+        if (bounds.width <= 0 || bounds.height <= 0) continue;
+        displays[count++] = (struct screen_edge_box){bounds.x, bounds.y, bounds.width, bounds.height};
+    }
+    screen_edges_set_displays(&server->screen_edges, displays, count);
+}
+
 static void arrange_layers(struct server *server) {
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
@@ -864,6 +920,7 @@ static void arrange_layers(struct server *server) {
             update_window_area(window);
         }
     }
+    update_screen_edge_layout(server);
 }
 
 static void arrange_lock_surfaces(struct server *server) {
@@ -1652,6 +1709,11 @@ static struct wl_client *private_shell_client(void *data) {
     return server->private_desktop_session ? server->panel_client : NULL;
 }
 
+static bool effects_locked(void *data) {
+    const struct server *server = data;
+    return server->locked;
+}
+
 static bool global_shortcuts_locked(void *data) {
     const struct server *server = data;
     return server->locked;
@@ -1789,8 +1851,66 @@ static void raise_fullscreen(struct server *server, struct window *window) {
 
 static void set_window_activated(struct window *window, bool activated) {
     window->ops->set_activated(window, activated);
+    if (window->surface && window->surface->mapped) {
+        effects_scene_window_activated(window->server->effects, window->tree, window_layout_box(window),
+            activated, true);
+    }
     if (window->task) {
         wlr_foreign_toplevel_handle_v1_set_activated(window->task, activated);
+    }
+}
+
+// Keep above and keep below (piece E of tracker #1017): after anything is raised, windows kept below go to the
+// bottom of the window layer and windows kept above go to its top, each group in the order last focused.
+static void restack_kept_windows(struct server *server) {
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->keep_below && !window->keep_above) {
+            wlr_scene_node_lower_to_bottom(&window->tree->node);
+        }
+    }
+    wl_list_for_each_reverse(window, &server->mapped_windows, mapped_link) {
+        if (window->keep_above) {
+            wlr_scene_node_raise_to_top(&window->tree->node);
+        }
+    }
+}
+
+static void raise_window(struct window *window) {
+    wlr_scene_node_raise_to_top(&window->tree->node);
+    restack_kept_windows(window->server);
+}
+
+static void lower_window(struct window *window) {
+    wlr_scene_node_lower_to_bottom(&window->tree->node);
+    restack_kept_windows(window->server);
+}
+
+// Workspace::raiseOrLowerWindow: a window already on top of its own group is lowered, any other is raised.
+static bool window_on_top(const struct window *window) {
+    const struct wlr_scene_node *node = &window->tree->node;
+    for (const struct wl_list *link = node->link.next; link != &node->parent->children; link = link->next) {
+        const struct wlr_scene_node *above = wl_container_of(link, above, link);
+        const struct focus_target *target = above->data;
+        if (!above->enabled || !target || !target->window || target->window->tree != above) continue;
+        if (window->keep_above || !target->window->keep_above) return false;
+    }
+    return true;
+}
+
+static void set_window_keep_above(struct window *window, bool above) {
+    window->keep_above = above;
+    if (above) window->keep_below = false;
+    restack_kept_windows(window->server);
+}
+
+static void set_window_keep_below(struct window *window, bool below) {
+    window->keep_below = below;
+    if (below) window->keep_above = false;
+    if (below) {
+        lower_window(window);
+    } else {
+        restack_kept_windows(window->server);
     }
 }
 
@@ -1802,7 +1922,10 @@ static void focus_window(struct server *server, struct window *window) {
     }
     set_window_activated(window, true);
     raise_fullscreen(server, window->fullscreen ? window : NULL);
-    wlr_scene_node_raise_to_top(&window->tree->node);
+    if (!server->focus_without_raise) {
+        wlr_scene_node_raise_to_top(&window->tree->node);
+        restack_kept_windows(server);
+    }
     wl_list_remove(&window->mapped_link);
     wl_list_insert(&server->mapped_windows, &window->mapped_link);
     struct layer *exclusive = exclusive_layer(server);
@@ -2096,6 +2219,7 @@ static void minimize_window(struct window *window) {
     }
     wl_list_remove(&window->mapped_link);
     wl_list_insert(&server->mapped_windows, &window->mapped_link);
+    effects_scene_window_minimizing(server->effects, window->tree, window_layout_box(window), NULL);
     wlr_scene_node_set_enabled(&window->tree->node, false);
     set_window_activated(window, false);
     update_window_suspension(window);
@@ -2118,6 +2242,9 @@ static void restore_window(struct window *window) {
             window->ops->set_minimized(window, false);
         }
         wlr_scene_node_set_enabled(&window->tree->node, true);
+        if (window_visible(window)) {
+            effects_scene_window_restored(window->server->effects, window->tree, window_layout_box(window), NULL);
+        }
         update_window_suspension(window);
     }
 }
@@ -2166,6 +2293,11 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
             current->workspace = workspace;
         }
     }
+    struct wlr_box slide_layout;
+    wlr_output_layout_get_box(server->layout, NULL, &slide_layout);
+    struct wlr_scene_tree *const slide_layers[] = {server->layers[WINDOWS], server->layers[FULLSCREEN]};
+    effects_scene_desktop_switching(server->effects, slide_layers, 2, workspace > server->workspace ? 1 : -1,
+        slide_layout);
     server->workspace = workspace;
     if (server->showing_desktop) {
         // Show desktop belongs to the workspace it was asked on.
@@ -4111,6 +4243,9 @@ static void maximize_window(struct window *window, bool maximize) {
         return;
     }
     if (maximize != window->maximized) {
+        if (window_visible(window) && window->surface && window->surface->mapped) {
+            effects_scene_window_geometry_changing(window->server->effects, window->tree, window_layout_box(window));
+        }
         window->resize_anchor_edges = WLR_EDGE_NONE;
         window->maximized = maximize;
         if (maximize) {
@@ -4138,6 +4273,9 @@ static void tile_window_on(struct window *window, uint32_t mode, struct output *
         return;
     }
     mode = tiling_sanitize(mode);
+    if ((window->tile_mode != mode || target) && window_visible(window) && window->surface && window->surface->mapped) {
+        effects_scene_window_geometry_changing(window->server->effects, window->tree, window_layout_box(window));
+    }
     if (mode == TILE_NONE) {
         if (window->tile_mode) {
             window->tile_mode = TILE_NONE;
@@ -4337,6 +4475,8 @@ static void request_fullscreen(struct wl_listener *listener, void *data) {
     }
 }
 
+static bool grab_window_now(struct window *window);
+
 static bool begin_window_grab(struct window *window, struct wlr_seat_client *seat, uint32_t serial) {
     struct server *server = window->server;
     struct wlr_surface *origin = server->seat->pointer_state.focused_surface;
@@ -4347,6 +4487,13 @@ static bool begin_window_grab(struct window *window, struct wlr_seat_client *sea
             || !wlr_seat_validate_pointer_grab_serial(server->seat, origin, serial)) {
         return false;
     }
+    return grab_window_now(window);
+}
+
+// Starts moving `window` with the pointer. Callers have already checked that this may happen: a client's
+// request with a valid serial, or a Meta+drag the compositor took from the physical seat.
+static bool grab_window_now(struct window *window) {
+    struct server *server = window->server;
     server->grabbed_window = window;
     const bool was_tiled = window->tile_mode != TILE_NONE;
     const struct wlr_box tiled_box = window_layout_box(window);
@@ -4410,6 +4557,149 @@ static void request_resize(struct wl_listener *listener, void *data) {
     }
 }
 
+// KWin's open/close animation skips the shell's own popups (they slide in instead).
+static bool window_animation_exempt(struct window *window) {
+    int x, y;
+    return window->server->locked || (window->handle && window->server->plasma_shell
+        && plasma_shell_applet_position(window->server->plasma_shell, window->surface, &x, &y));
+}
+
+// Session restore (tracker #1017, K22): what KWin's XdgToplevelWindow keeps of a window and puts back.
+// The layout hash says whether the displays are the ones the place was taken on.
+static uint32_t session_layout_now(struct server *server) {
+    struct session_output outputs[16];
+    size_t count = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (count == sizeof(outputs) / sizeof(*outputs) || !wlr_output_layout_get(server->layout, output->handle)) {
+            continue;
+        }
+        struct wlr_box bounds;
+        wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+        outputs[count++] = (struct session_output){
+            .name = output->handle->name,
+            .x = bounds.x,
+            .y = bounds.y,
+            .width = bounds.width,
+            .height = bounds.height,
+            .scale_milli = (int)(output->handle->scale * 1000.0f + 0.5f),
+        };
+    }
+    return session_layout_hash(outputs, count);
+}
+
+static bool capture_session_state(struct window *window, struct session_window_state *state) {
+    *state = (struct session_window_state){0};
+    // The floating box, also while maximized, fullscreen or tiled: `restored` holds it then.
+    const bool floating = !window->maximized && !window->fullscreen && !window->tile_mode;
+    const struct wlr_box box = floating ? window_layout_box(window) : window->restored;
+    state->has_box = box.width > 0 && box.height > 0;
+    if (state->has_box) {
+        state->x = box.x;
+        state->y = box.y;
+        state->width = box.width;
+        state->height = box.height;
+    }
+    state->layout = session_layout_now(window->server);
+    state->maximized = window->maximized;
+    state->fullscreen = window->fullscreen;
+    state->minimized = window->minimized;
+    state->workspace = window->workspace;
+    return true;
+}
+
+static struct output *restored_output(struct server *server, const struct session_window_state *state) {
+    if (state->has_box && state->layout == session_layout_now(server)) {
+        struct output *output = usable_window_output(server,
+            state->x + state->width / 2.0, state->y + state->height / 2.0);
+        if (output) return output;
+    }
+    return usable_window_output(server, server->cursor->x, server->cursor->y);
+}
+
+// Before the first configure: the stored size, or maximize/fullscreen on the display it was on.
+// The app's own maximize or fullscreen request wins over the stored state (KWin does the same).
+static void configure_restored_toplevel(struct window *window, const struct session_window_state *state) {
+    struct wlr_xdg_toplevel *toplevel = window->handle;
+    if (toplevel->requested.fullscreen || toplevel->requested.maximized || toplevel->parent) return;
+    struct output *output = restored_output(window->server, state);
+    if (state->fullscreen && output) {
+        struct wlr_box area;
+        wlr_output_layout_get_box(window->server->layout, output->handle, &area);
+        wlr_xdg_toplevel_set_fullscreen(toplevel, true);
+        wlr_xdg_toplevel_set_size(toplevel, area.width, area.height);
+    } else if (state->maximized && output) {
+        wlr_xdg_toplevel_set_maximized(toplevel, true);
+        wlr_xdg_toplevel_set_size(toplevel, output->usable.width, output->usable.height);
+    } else if (state->has_box) {
+        wlr_xdg_toplevel_set_size(toplevel, state->width, state->height);
+    }
+}
+
+// After map: the place (only on the same displays, and only if some of it is on one), the workspace and
+// minimized. KWin applies these in XdgToplevelWindow::initialize().
+static void apply_restored_place(struct window *window, const struct session_window_state *state) {
+    struct server *server = window->server;
+    if (state->has_box && state->layout == session_layout_now(server)) {
+        const struct wlr_box saved = {.x = state->x, .y = state->y, .width = state->width, .height = state->height};
+        bool on_a_display = false;
+        struct output *output;
+        wl_list_for_each(output, &server->outputs, link) {
+            on_a_display = on_a_display || box_output_overlap(saved, output) > 0;
+        }
+        if (on_a_display) {
+            if (window->maximized || window->fullscreen) {
+                window->restored = saved;  // where it goes back to when it stops being maximized
+            } else {
+                position_window(window, state->x, state->y);
+            }
+        }
+    }
+    if (state->minimized && !server->locked) minimize_window(window);
+    if (state->workspace < WORKSPACE_COUNT && state->workspace != window->workspace) {
+        const bool focused = keyboard_focused_window(server) == window;
+        window->workspace = state->workspace;
+        wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
+        if (focused) {
+            set_window_activated(window, false);
+            wlr_seat_keyboard_end_grab(server->seat);
+            restore_focus(server);
+        }
+        update_window_suspension(window);
+        sync_taskbar_window(window);
+    }
+}
+
+static void session_owner(void *data, struct wl_client *client, char *out, size_t size) {
+    const struct server *server = data;
+    for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
+        if (client && server->compartment_views[i].client == client) {
+            snprintf(out, size, "compartment:%s", server->compartment_views[i].id);
+            return;
+        }
+    }
+    snprintf(out, size, "host");
+}
+
+static void *session_toplevel(void *data, struct wl_resource *resource) {
+    (void)data;
+    return wlr_xdg_toplevel_from_resource(resource);
+}
+
+static bool session_committed(void *data, void *toplevel) {
+    (void)data;
+    return ((struct wlr_xdg_toplevel *)toplevel)->base->initialized;
+}
+
+static bool session_capture(void *data, void *toplevel, struct session_window_state *state) {
+    struct server *server = data;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->handle == toplevel) return capture_session_state(window, state);
+    }
+    return false;
+}
+
 static void map_window(struct window *window, struct window *parent_window,
         bool initially_maximized, bool initially_fullscreen) {
     struct wlr_box box;
@@ -4446,6 +4736,9 @@ static void map_window(struct window *window, struct window *parent_window,
     }
     if (window_visible(window)) {
         focus_window(server, window);
+        if (!window_animation_exempt(window)) {
+            effects_scene_window_opened(server->effects, window->tree, window_layout_box(window));
+        }
     } else {
         wl_list_insert(&server->mapped_windows, &window->mapped_link);
     }
@@ -4504,8 +4797,16 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
     struct wlr_xdg_toplevel *parent = window->handle->parent;
     struct wlr_scene_tree *parent_contents = parent ? parent->base->data : NULL;
     const struct focus_target *target = parent_contents ? parent_contents->node.parent->node.data : NULL;
-    map_window(window, target ? target->window : NULL,
-        window->handle->requested.maximized, window->handle->requested.fullscreen);
+    bool maximized = window->handle->requested.maximized, fullscreen = window->handle->requested.fullscreen;
+    struct session_window_state restored;
+    const bool restoring = session_management_take_restored(window->server->session_management,
+        window->handle, &restored);
+    if (restoring && !maximized && !fullscreen) {
+        maximized = restored.maximized;
+        fullscreen = restored.fullscreen;
+    }
+    map_window(window, target ? target->window : NULL, maximized, fullscreen);
+    if (restoring) apply_restored_place(window, &restored);
     place_shell_applet_popup(window);
     struct compartment_view *view = window->compartment_view;
     if (view && view->startup_timer) {
@@ -4517,6 +4818,9 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
 
 static void unmap_window(struct window *window) {
     struct server *server = window->server;
+    if (window_visible(window) && !window_animation_exempt(window)) {
+        effects_scene_window_closing(server->effects, window->tree, window_layout_box(window));
+    }
     cancel_switcher_for_window(window);
     struct window_share *share = share_for_window(server, window);
     if (share) {
@@ -4525,6 +4829,9 @@ static void unmap_window(struct window *window) {
     if (server->grabbed_window == window) {
         finish_window_grab(server);
     }
+    if (server->focus_pending == window) server->focus_pending = NULL;
+    if (server->raise_pending == window) server->raise_pending = NULL;
+    window->tile_mode = TILE_NONE;
     bool active = next_workspace_window(server, &server->mapped_windows) == window;
     drop_taskbar_window(window);
     wl_list_remove(&window->mapped_link);
@@ -4561,7 +4868,11 @@ static void window_commit(struct wl_listener *listener, void *data) {
         wlr_xdg_toplevel_set_wm_capabilities(window->handle,
             WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
                 | WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE);
+        struct session_window_state restored;
+        const bool restoring = session_management_initial_commit(window->server->session_management,
+            window->handle, &restored);
         configure_unmapped_toplevel(window);
+        if (restoring) configure_restored_toplevel(window, &restored);
     }
     if (window->resize_anchor_edges && window->surface->mapped) {
         const struct wlr_box anchor = window->resize_anchor;
@@ -4582,6 +4893,9 @@ static void window_commit(struct wl_listener *listener, void *data) {
         check_capture_output(window->server);
     }
     sync_taskbar_output(window);
+    if (window->surface->mapped) {
+        effects_scene_window_committed(window->server->effects, window->tree, window_layout_box(window));
+    }
 }
 
 static void window_destroy(struct wl_listener *listener, void *data) {
@@ -5434,8 +5748,14 @@ static void sync_input_method(struct server *server) {
             if (input_method_v1_activate(server->input_method, input->current.content_type.hint,
                     input_method_v1_purpose(input->current.content_type.purpose), ++server->input_method_serial)) {
                 server->input_method_target = target;
+                server->input_panel_wanted = input_panel_should_show(server) || server->input_panel_forced;
             }
         }
+        if (!server->input_method_target) {
+            server->input_panel_wanted = false;
+            server->input_panel_forced = false;
+        }
+        update_input_panel(server);
     }
     if (server->input_method_target) {
         const struct wlr_text_input_v3 *input = server->input_method_target->input;
@@ -7059,6 +7379,54 @@ static void new_pointer_constraint(struct wl_listener *listener, void *data) {
     update_pointer_constraint(server, surface, sx, sy);
 }
 
+// Runs what a screen edge or hot corner is set to do (Edge::handleAction). Effects' corners (Overview, Present
+// Windows) belong to piece C and are switched off in window_policy_reload until it serves them.
+static void facade_set_showing_desktop(void *data, bool showing);
+
+static void run_screen_edge_action(struct server *server, enum screen_edge_action action) {
+    switch (action) {
+    case SCREEN_EDGE_ACTION_SHOW_DESKTOP:
+        facade_set_showing_desktop(server, !server->showing_desktop);
+        break;
+    case SCREEN_EDGE_ACTION_LOCK_SCREEN:
+        if (server->locker && !server->locked) start_child(server, server->locker, LOCKER_CHILD);
+        break;
+    case SCREEN_EDGE_ACTION_KRUNNER:
+        if (server->runner && !server->locked) start_child(server, server->runner, APP_CHILD);
+        break;
+    case SCREEN_EDGE_ACTION_APPLICATION_LAUNCHER:
+        if (server->launcher && !server->locked) start_child(server, server->launcher, LAUNCHER_CHILD);
+        break;
+    default:
+        break;
+    }
+}
+
+static void check_screen_edges(struct server *server, uint32_t time) {
+    if (server->locked || server->screen_edges.zone_count == 0) {
+        return;
+    }
+    const struct window *focused = keyboard_focused_window(server);
+    const struct screen_edges_input input = {
+        .x = server->cursor->x, .y = server->cursor->y,
+        .now_ms = activity_clock_ms(),
+        .button_pressed = server->seat->pointer_state.button_count > 0 || server->policy_button,
+        .moving_window = server->grabbed_window != NULL,
+        .fullscreen = focused && focused->fullscreen,
+    };
+    (void)time;
+    const struct screen_edges_result result = screen_edges_motion(&server->screen_edges, &input);
+    if (result.push_back) {
+        wlr_cursor_warp(server->cursor, NULL, result.push_x + 0.5, result.push_y + 0.5);
+    }
+    if (result.action != SCREEN_EDGE_ACTION_NONE) {
+        wlr_log(WLR_DEBUG, "Screen edge %s fired", screen_edge_name(result.edge));
+        run_screen_edge_action(server, result.action);
+    }
+}
+
+static void focus_follows_pointer(struct server *server, struct focus_target *target);
+
 static void pointer_motion(struct server *server, uint32_t time) {
     launch_session_pointer_moved(server->launch);
     if (server->drag_icon) {
@@ -7070,6 +7438,7 @@ static void pointer_motion(struct server *server, uint32_t time) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
         return;
     }
+    check_screen_edges(server, time);
     if (server->grabbed_window) {
         if (server->resize_edges) {
             resize_window(server);
@@ -7083,7 +7452,8 @@ static void pointer_motion(struct server *server, uint32_t time) {
     }
     struct wlr_surface *surface = NULL;
     double sx, sy;
-    pointer_target(server, &surface, &sx, &sy);
+    struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+    focus_follows_pointer(server, surface ? target : NULL);
     if (!surface) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
         clear_pointer_constraint(server);
@@ -7270,6 +7640,196 @@ static void snap_released_window(struct server *server) {
     }
 }
 
+// KWin's mouse commands (piece E of tracker #1017; Window::performMousePressCommand), run by the compositor for
+// Meta+button on a window and, later, for titlebar clicks. Returns whether the command did something.
+static bool run_mouse_command(struct server *server, struct window *window, enum window_mouse_command command) {
+    switch (command) {
+    case WINDOW_MOUSE_RAISE:
+        raise_window(window);
+        return true;
+    case WINDOW_MOUSE_LOWER:
+        lower_window(window);
+        return true;
+    case WINDOW_MOUSE_TOGGLE_RAISE_AND_LOWER:
+        if (window_on_top(window)) {
+            lower_window(window);
+        } else {
+            raise_window(window);
+        }
+        return true;
+    case WINDOW_MOUSE_ACTIVATE:
+    case WINDOW_MOUSE_ACTIVATE_AND_PASS_CLICK:
+        server->focus_without_raise = true;
+        focus_window(server, window);
+        server->focus_without_raise = false;
+        return true;
+    case WINDOW_MOUSE_ACTIVATE_AND_RAISE:
+    case WINDOW_MOUSE_ACTIVATE_RAISE_AND_PASS_CLICK:
+    case WINDOW_MOUSE_ACTIVATE_RAISE_ON_RELEASE_AND_PASS_CLICK:
+        focus_window(server, window);
+        return true;
+    case WINDOW_MOUSE_ACTIVATE_AND_LOWER:
+        server->focus_without_raise = true;
+        focus_window(server, window);
+        server->focus_without_raise = false;
+        lower_window(window);
+        return true;
+    case WINDOW_MOUSE_MINIMIZE:
+        minimize_window(window);
+        return true;
+    case WINDOW_MOUSE_CLOSE:
+        window->ops->request_close(window);
+        return true;
+    case WINDOW_MOUSE_ACTIVATE_RAISE_AND_MOVE:
+    case WINDOW_MOUSE_MOVE:
+        if (window->fullscreen || window->maximized || server->grabbed_window) return false;
+        if (command == WINDOW_MOUSE_ACTIVATE_RAISE_AND_MOVE) focus_window(server, window);
+        return grab_window_now(window);
+    case WINDOW_MOUSE_ACTIVATE_RAISE_AND_RESIZE:
+    case WINDOW_MOUSE_RESIZE: {
+        if (window->fullscreen || window->maximized || server->grabbed_window) return false;
+        if (command == WINDOW_MOUSE_ACTIVATE_RAISE_AND_RESIZE) focus_window(server, window);
+        const struct wlr_box box = window_layout_box(window);
+        const uint32_t edges = window_resize_edges_at(server->cursor->x - box.x, server->cursor->y - box.y,
+            box.width, box.height);
+        if (!grab_window_now(window)) return false;
+        start_window_resize(window, edges);
+        return true;
+    }
+    case WINDOW_MOUSE_OPERATIONS_MENU: // the window menu comes with piece E's part 5
+    case WINDOW_MOUSE_OPACITY_MORE:    // opacity belongs to piece F's effects
+    case WINDOW_MOUSE_OPACITY_LESS:
+    case WINDOW_MOUSE_NOTHING:
+        return false;
+    }
+    return false;
+}
+
+// Meta+left drag moves, Meta+middle click raises or lowers, Meta+right drag resizes ([MouseBindings]
+// CommandAllKey, CommandAll1-3). The press and its release stay with the compositor, as in KWin.
+static bool window_command_press(struct server *server, uint32_t button) {
+    const int index = button == BTN_LEFT ? 0 : button == BTN_MIDDLE ? 1 : button == BTN_RIGHT ? 2 : -1;
+    if (index < 0 || server->locked || server->grabbed_window || server->policy_button
+            || wlr_seat_pointer_has_grab(server->seat)) {
+        return false;
+    }
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    const uint32_t modifiers = keyboard ? wlr_keyboard_get_modifiers(keyboard)
+        & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL) : 0;
+    const uint32_t wanted = server->window_options.command_all_key == WINDOW_KEY_META
+        ? WLR_MODIFIER_LOGO : WLR_MODIFIER_ALT;
+    if (modifiers != wanted) {
+        return false;
+    }
+    struct wlr_surface *surface = NULL;
+    double sx, sy;
+    struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+    struct window *window = target ? target->window : NULL;
+    if (!window || !window->surface->mapped || !window_visible(window)) {
+        return false;
+    }
+    const enum window_mouse_command command = server->window_options.command_all[index];
+    if (!window_mouse_command_consumes(command, keyboard_focused_window(server) == window)) {
+        return false;
+    }
+    if (!run_mouse_command(server, window, command)) {
+        return false;
+    }
+    server->policy_button = button;
+    return true;
+}
+
+// Focus that follows the pointer ([Windows] FocusPolicy other than ClickToFocus): the window under the pointer
+// gets focus after DelayFocusInterval, without being raised unless AutoRaise is on (then after
+// AutoRaiseInterval). With FocusStrictlyUnderMouse, the desktop under the pointer takes focus from windows.
+static int raise_timer_elapsed(void *data) {
+    struct server *server = data;
+    struct window *window = server->raise_pending;
+    server->raise_pending = NULL;
+    if (window && window_visible(window) && keyboard_focused_window(server) == window) {
+        raise_window(window);
+    }
+    return 0;
+}
+
+static void focus_from_pointer(struct server *server, struct window *window) {
+    server->focus_without_raise = true;
+    focus_window(server, window);
+    server->focus_without_raise = false;
+    if (!server->window_options.auto_raise) return;
+    if (server->window_options.auto_raise_interval_ms <= 0) {
+        raise_window(window);
+        return;
+    }
+    if (!server->raise_timer) {
+        server->raise_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+            raise_timer_elapsed, server);
+    }
+    if (server->raise_timer) {
+        server->raise_pending = window;
+        wl_event_source_timer_update(server->raise_timer, server->window_options.auto_raise_interval_ms);
+    }
+}
+
+static bool pointer_focus_allowed(struct server *server) {
+    return window_focus_follows_pointer(server->window_options.focus_policy) && !server->locked
+        && !server->focused_layer && !prompt_up(server) && !server->grabbed_window
+        && !wlr_seat_pointer_has_grab(server->seat) && server->seat->pointer_state.button_count == 0;
+}
+
+static int focus_timer_elapsed(void *data) {
+    struct server *server = data;
+    struct window *window = server->focus_pending;
+    server->focus_pending = NULL;
+    if (!window || !pointer_focus_allowed(server) || !window_visible(window)) return 0;
+    struct wlr_surface *surface = NULL;
+    double sx, sy;
+    struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+    if (target && target->window == window && keyboard_focused_window(server) != window) {
+        focus_from_pointer(server, window);
+    }
+    return 0;
+}
+
+static void focus_follows_pointer(struct server *server, struct focus_target *target) {
+    if (!pointer_focus_allowed(server)) {
+        return;
+    }
+    struct window *window = target ? target->window : NULL;
+    if (window && (!window->surface->mapped || !window_visible(window))) {
+        window = NULL;
+    }
+    struct window *focused = keyboard_focused_window(server);
+    if (!window) {
+        server->focus_pending = NULL;
+        if (!target && focused && server->window_options.focus_policy == WINDOW_FOCUS_STRICTLY_UNDER_MOUSE) {
+            set_window_activated(focused, false);
+            wlr_seat_keyboard_notify_clear_focus(server->seat);
+        }
+        return;
+    }
+    if (window == focused) {
+        server->focus_pending = NULL;
+        return;
+    }
+    if (server->focus_pending == window) {
+        return;
+    }
+    if (server->window_options.delay_focus_interval_ms <= 0) {
+        server->focus_pending = NULL;
+        focus_from_pointer(server, window);
+        return;
+    }
+    if (!server->focus_timer) {
+        server->focus_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+            focus_timer_elapsed, server);
+    }
+    if (server->focus_timer) {
+        server->focus_pending = window;
+        wl_event_source_timer_update(server->focus_timer, server->window_options.delay_focus_interval_ms);
+    }
+}
+
 static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
     note_input_activity(server);
@@ -7286,6 +7846,19 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         server->super_tap_device = NULL;
         cancel_switcher(server);
     }
+    if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && server->policy_button
+            && server->policy_button == event->button) {
+        server->policy_button = 0;
+        if (server->grabbed_window) {
+            snap_released_window(server);
+            finish_window_grab(server);
+        }
+        pointer_motion(server, event->time_msec);
+        return;
+    }
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && window_command_press(server, event->button)) {
+        return;
+    }
 #if WLR_HAS_XWAYLAND
     struct window *press_window = NULL;
 #endif
@@ -7295,7 +7868,10 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         struct wlr_surface *surface = NULL;
         double sx, sy;
         struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+        server->focus_without_raise = !server->window_options.click_raise
+            && window_focus_follows_pointer(server->window_options.focus_policy);
         focus_input_target(server, target, surface);
+        server->focus_without_raise = false;
 #if WLR_HAS_XWAYLAND
         if (event->button == BTN_LEFT && !server->locked && !server->grabbed_window && target && target->window
                 && !server->seat->pointer_state.button_count && target->window->xsurface && surface
@@ -7629,6 +8205,10 @@ static bool compartment_view_global(const struct wl_global *global) {
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
+    bool screenshot_visible = false;
+    if (kwin_screenshot_filter_global(server->kwin_screenshot, client, global, &screenshot_visible)) {
+        return screenshot_visible;
+    }
     for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
         if (client == server->compartment_views[i].client) {
             return compartment_view_global(global);
@@ -7647,7 +8227,8 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
         return false;
     }
     bool input_method_visible = false;
-    if (input_method_v1_filter_global(server->input_method, client, global, &input_method_visible)) {
+    if (input_method_v1_filter_global(server->input_method, client, global, &input_method_visible)
+            || input_panel_filter_global(server->input_panel, client, global, &input_method_visible)) {
         return input_method_visible;
     }
     bool plasma_shell_visible = false;
@@ -8398,6 +8979,105 @@ static void input_method_keysym(void *data, uint32_t serial, uint32_t time, uint
 static void input_method_context_closed(void *data) {
     struct server *server = data;
     server->input_method_target = NULL;
+    server->input_panel_wanted = false;
+    update_input_panel(server);
+}
+
+// KWin's rule (inputmethod.cpp shouldShowOnActive): kwinrc [Wayland]
+// VirtualKeyboardMode; by default the keyboard shows when the text field was
+// reached by touch or pen, never after keyboard or mouse input.
+static bool input_panel_should_show(struct server *server) {
+    char path[PATH_MAX], value[16];
+    int mode = INPUT_PANEL_SHOW_NON_MOUSE;
+    if (kconfig_config_path("kwinrc", path, sizeof(path))) {
+        if (kconfig_file_value(path, "Wayland", "VirtualKeyboardMode", value, sizeof(value))) {
+            mode = atoi(value);
+        } else if (kconfig_file_value(path, "Wayland", "VirtualKeyboardEnabled", value, sizeof(value))) {
+            mode = strcmp(value, "false") == 0 ? INPUT_PANEL_SHOW_NEVER : INPUT_PANEL_SHOW_NON_MOUSE;
+        }
+    }
+    switch (mode) {
+    case INPUT_PANEL_SHOW_NEVER: return false;
+    case INPUT_PANEL_SHOW_ANY: return true;
+    default: return server->last_input_touch;
+    }
+}
+
+// The keyboard window: shown while its text field is active and the show rule
+// said yes, never over the lock screen. Placed as KWin places it: its input
+// region centred along the bottom of the usable area of the output that holds
+// the focused window.
+static void update_input_panel(struct server *server) {
+    if (!server->input_panel_node) {
+        return;
+    }
+    struct wlr_surface *surface = server->input_panel_surface;
+    const bool visible = surface && surface->mapped
+        && input_panel_surface_mode(surface) != INPUT_PANEL_NONE
+        && server->input_method_target && server->input_panel_wanted
+        && !server->locked && !server->sleep_veil;
+    wlr_scene_node_set_enabled(&server->input_panel_node->node, visible);
+    if (!visible) {
+        return;
+    }
+    struct window *window = keyboard_focused_window(server);
+    struct output *output = window
+        ? window_output(server, window->tree->node.x, window->tree->node.y)
+        : nearest_output(server, server->cursor->x, server->cursor->y, false);
+    if (!output) {
+        return;
+    }
+    struct wlr_box full;
+    wlr_output_layout_get_box(server->layout, output->handle, &full);
+    struct wlr_box area = output->usable;
+    if (area.width <= 0 || area.height <= 0) {
+        area = full;
+    }
+    pixman_box32_t extents = *pixman_region32_extents(&surface->input_region);
+    if (extents.x2 <= extents.x1 || extents.y2 <= extents.y1) {
+        extents = (pixman_box32_t){0, 0, surface->current.width, surface->current.height};
+    }
+    const int width = extents.x2 - extents.x1, height = extents.y2 - extents.y1;
+    const int x = width < area.width ? area.x + (area.width - width) / 2 : full.x + (full.width - width) / 2;
+    const int y = area.y + area.height - height;
+    wlr_scene_node_set_position(&server->input_panel_node->node, x - extents.x1, y - extents.y1);
+}
+
+static void input_panel_mode_set(void *data, struct wlr_surface *surface, enum input_panel_mode mode) {
+    (void)mode;
+    struct server *server = data;
+    if (server->input_panel_surface != surface) {
+        if (server->input_panel_node) {
+            wlr_scene_node_destroy(&server->input_panel_node->node);
+        }
+        server->input_panel_surface = surface;
+        server->input_panel_node = wlr_scene_subsurface_tree_create(server->input_panel_tree, surface);
+        if (!server->input_panel_node) {
+            wlr_log(WLR_ERROR, "Could not show the on-screen keyboard");
+            server->input_panel_surface = NULL;
+            return;
+        }
+    }
+    update_input_panel(server);
+}
+
+static void input_panel_committed(void *data, struct wlr_surface *surface) {
+    struct server *server = data;
+    if (surface == server->input_panel_surface) {
+        update_input_panel(server);
+    }
+}
+
+static void input_panel_removed(void *data, struct wlr_surface *surface) {
+    struct server *server = data;
+    if (surface != server->input_panel_surface) {
+        return;
+    }
+    if (server->input_panel_node) {
+        wlr_scene_node_destroy(&server->input_panel_node->node);
+    }
+    server->input_panel_node = NULL;
+    server->input_panel_surface = NULL;
 }
 
 static bool install_screenshot_capture(struct server *server) {
@@ -8522,6 +9202,43 @@ static bool no_windows_left(struct server *server) {
 
 static bool no_clients_left(struct server *server) {
     return connected_clients(server) == 0;
+}
+
+// Logout, before windows are asked to close: every window's place into the store, and the apps to start
+// again at the next login into KDE's plasmasessionrestorestaterc (what plasma-fallback-session-save does
+// at a KDE logout). KDE's own plasma-fallback-session-restore reads it at login. Shell, panel and
+// compartment windows are left out of the app list.
+static void save_session_for_logout(struct server *server) {
+    const size_t count = (size_t)wl_list_length(&server->mapped_windows);
+    char (*ids)[256] = calloc(count + 1, sizeof(*ids));
+    const char **list = calloc(count + 1, sizeof(*list));
+    size_t used = 0;
+    const char *data_home = getenv("XDG_DATA_HOME");
+    const char *data_dirs = getenv("XDG_DATA_DIRS");
+    struct window *window;
+    wl_list_for_each_reverse(window, &server->mapped_windows, mapped_link) {
+        struct session_window_state state;
+        if (window->handle && capture_session_state(window, &state)) {
+            session_management_record(server->session_management, window->handle, &state);
+        }
+        if (!ids || !list || used >= count || window->compartment_view || !window->ops->get_identity) continue;
+        struct wl_client *client = window->surface && window->surface->resource
+            ? wl_resource_get_client(window->surface->resource) : NULL;
+        if (client && client == server->panel_client) continue;
+        const char *app_id = window->ops->get_identity(window).app_id;
+        struct launch_app app;
+        if (!app_id || !launch_feedback_find_app(app_id, data_home, data_dirs, &app)) continue;
+        const int length = snprintf(ids[used], sizeof(*ids), "%s.desktop", app_id);
+        if (length <= 0 || (size_t)length >= sizeof(*ids)) continue;
+        list[used] = ids[used];
+        used++;
+    }
+    if (ids && list && !session_save_app_list(list, used)) {
+        wlr_log(WLR_ERROR, "Could not save the list of apps to start at the next login");
+    }
+    session_management_flush(server->session_management);
+    free(list);
+    free(ids);
 }
 
 static void close_clients_before_exit(struct server *server) {
@@ -9048,9 +9765,132 @@ static enum kglobalaccel_access accel_access(void *data, const struct caller_ide
 }
 
 // The KWin input device objects (kwin_input_devices.h) live on the facade's bus.
+static const char *renderer_name(struct wlr_renderer *renderer) {
+    // Carabiner renders with GLES2 or, without a GPU, pixman; a Vulkan renderer would also be reported as "gles".
+    if (renderer && wlr_renderer_is_pixman(renderer)) return "pixman";
+    return "gles2";
+}
+
 static void facade_bus_attached(void *data, void *bus) {
     struct server *server = data;
     kwin_input_devices_attach_bus(server->input_devices, bus);
+    // Piece H's objects live exactly as long as the facade's bus.
+    kwin_effects_dbus_destroy(server->kwin_effects);
+    kwin_compositor_dbus_destroy(server->kwin_compositor);
+    kwin_session_dbus_destroy(server->kwin_session);
+    server->kwin_effects = NULL;
+    server->kwin_compositor = NULL;
+    server->kwin_session = NULL;
+    if (bus) {
+        server->kwin_effects = kwin_effects_dbus_create(bus);
+        server->kwin_compositor = kwin_compositor_dbus_create(bus, renderer_name(server->renderer));
+        server->kwin_session = kwin_session_dbus_create(bus);
+    }
+}
+
+// org.kde.kwin.Effects answers from piece F's effects (effects.h, effects_scene.h).
+static size_t effects_provider_list(void *data, const char **names, size_t max) {
+    (void)data;
+    return effects_list(names, max);
+}
+
+static bool effects_provider_is_loaded(void *data, const char *name) {
+    const struct server *server = data;
+    enum effect_id id;
+    return server->effects && effects_id_from_name(name, &id) && effects_scene_is_loaded(server->effects, id);
+}
+
+static bool effects_provider_load(void *data, const char *name) {
+    struct server *server = data;
+    enum effect_id id;
+    if (!server->effects || !effects_id_from_name(name, &id)) return false;
+    effects_scene_set_loaded(server->effects, id, true);
+    kwin_effects_dbus_changed();
+    return effects_scene_is_loaded(server->effects, id);
+}
+
+static void effects_provider_unload(void *data, const char *name) {
+    struct server *server = data;
+    enum effect_id id;
+    if (!server->effects || !effects_id_from_name(name, &id)) return;
+    effects_scene_set_loaded(server->effects, id, false);
+    kwin_effects_dbus_changed();
+}
+
+static void effects_provider_reconfigure(void *data, const char *name) {
+    (void)name;
+    struct server *server = data;
+    // KWin re-reads one effect's settings; Lavender's effects read theirs together.
+    if (server->effects) effects_scene_reload(server->effects);
+}
+
+// ScreenShot2's view of the desktop.
+static bool screenshot_locked(void *data) {
+    const struct server *server = data;
+    return server->locked;
+}
+
+static size_t screenshot_screens(void *data, struct shot_screen *out, size_t max) {
+    struct server *server = data;
+    size_t count = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (count == max) break;
+        if (!output->handle->enabled) continue;
+        struct wlr_box box;
+        wlr_output_layout_get_box(server->layout, output->handle, &box);
+        if (wlr_box_empty(&box)) continue;
+        out[count++] = (struct shot_screen){
+            .name = output->handle->name,
+            .box = {box.x, box.y, box.width, box.height},
+            .scale = output->handle->scale,
+        };
+    }
+    return count;
+}
+
+static const char *screenshot_active_screen(void *data) {
+    return facade_active_output_name(data);
+}
+
+static bool screenshot_fill_window(struct server *server, struct window *window, struct kwin_screenshot_window *out) {
+    if (!window || !window->surface || !window->surface->mapped || window->minimized || !window_visible(window)) {
+        return false;
+    }
+    const struct window_identity identity = window->ops->get_identity(window);
+    const struct wlr_box box = window_layout_box(window);
+    double scale = 1.0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        struct wlr_box output_box, overlap;
+        if (!output->handle->enabled) continue;
+        wlr_output_layout_get_box(server->layout, output->handle, &output_box);
+        if (wlr_box_intersection(&overlap, &box, &output_box) && output->handle->scale > scale) {
+            scale = output->handle->scale;
+        }
+    }
+    *out = (struct kwin_screenshot_window){
+        .surface = window->surface,
+        .xdg = window->handle ? window->handle->base : NULL,
+        .title = identity.title,
+        .app_id = identity.app_id,
+        .scale = scale,
+    };
+    return true;
+}
+
+static bool screenshot_active_window(void *data, struct kwin_screenshot_window *out) {
+    struct server *server = data;
+    return screenshot_fill_window(server, keyboard_focused_window(server), out);
+}
+
+static bool screenshot_window_for_surface(void *data, struct wlr_surface *surface, struct kwin_screenshot_window *out) {
+    struct server *server = data;
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->surface == surface) return screenshot_fill_window(server, window, out);
+    }
+    return false;
 }
 
 // org.mytop.Carabiner.Displays: only the settings program this compositor started may change displays.
@@ -9171,7 +10011,19 @@ static char *read_kwinrc_text(void) {
 static void window_policy_reload(struct server *server) {
     char *kwinrc = read_kwinrc_text();
     tiling_config_from_kwinrc(kwinrc, &server->tiling);
+    window_options_from_kwinrc(kwinrc, &server->window_options);
+    struct screen_edges_config edge_config;
+    screen_edges_config_from_kwinrc(kwinrc, &edge_config);
     free(kwinrc);
+    for (int edge = 0; edge < SCREEN_EDGE_COUNT; edge++) {
+        // Lavender has no activities, and the effect corners wait for piece C's Overview and Present Windows.
+        if (edge_config.actions[edge] >= SCREEN_EDGE_ACTION_ACTIVITY_MANAGER
+                && edge_config.actions[edge] != SCREEN_EDGE_ACTION_APPLICATION_LAUNCHER) {
+            edge_config.actions[edge] = SCREEN_EDGE_ACTION_NONE;
+        }
+    }
+    screen_edges_set_config(&server->screen_edges, &edge_config);
+    update_screen_edge_layout(server);
 }
 
 static void facade_reconfigure(void *data) {
@@ -9188,6 +10040,7 @@ static void facade_reconfigure(void *data) {
     }
     nightlight_reload(server);
     nightlight_apply(server, false);
+    effects_scene_reload(server->effects);
 }
 
 // Show desktop (the panel's Show Desktop button): every window on this
@@ -9456,6 +10309,12 @@ static void launch_track_child(void *data, pid_t pid) {
 int main(int argc, char *argv[]) {
     struct server server = {.compartment_socket = -1};
     tiling_config_defaults(&server.tiling);
+    window_options_defaults(&server.window_options);
+    {
+        struct screen_edges_config edge_config;
+        screen_edges_config_defaults(&edge_config);
+        screen_edges_init(&server.screen_edges, &edge_config);
+    }
     int lock_fd = -1;
     bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
@@ -9533,6 +10392,10 @@ int main(int argc, char *argv[]) {
         }
     }
     wlr_scene_node_set_enabled(&server.layers[LOCK]->node, false);
+    {
+        const struct effects_scene_host effects_host = {.data = &server, .locked = effects_locked};
+        server.effects = effects_scene_create(wl_display_get_event_loop(server.display), &effects_host);
+    }
     server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
     server.cursor = wlr_cursor_create();
     const char *cursor_theme = getenv("XCURSOR_THEME");
@@ -9657,6 +10520,16 @@ int main(int argc, char *argv[]) {
         if (!server.activation_feedback) goto cleanup;
         const struct kde_keystate_host keystate_host = {.data = &server, .may_see_pressed = keystate_may_see_pressed};
         server.keystate = kde_keystate_create(server.display, &keystate_host);
+        const struct session_management_host session_host = {
+            .data = &server,
+            .owner = session_owner,
+            .toplevel = session_toplevel,
+            .committed = session_committed,
+            .capture = session_capture,
+        };
+        // Optional: without it apps start where the compositor places new windows.
+        server.session_management = session_management_create(server.display, &session_host, NULL);
+        if (!server.session_management) wlr_log(WLR_ERROR, "Session restore is unavailable");
         server.global_shortcuts = global_shortcuts_create(server.display, &shortcuts_host);
         if (!server.global_shortcuts) {
             goto cleanup;
@@ -9715,6 +10588,15 @@ int main(int argc, char *argv[]) {
         };
         // Optional, like the other KDE services: without it there is no on-screen keyboard.
         server.input_method = input_method_v1_create(server.display, &input_method_host);
+        const struct input_panel_host input_panel_host = {
+            .data = &server,
+            .authorized_client = input_method_authorized_client,
+            .mode_set = input_panel_mode_set,
+            .committed = input_panel_committed,
+            .removed = input_panel_removed,
+        };
+        server.input_panel_tree = wlr_scene_tree_create(server.layers[OVERLAY]);
+        server.input_panel = server.input_panel_tree ? input_panel_create(server.display, &input_panel_host) : NULL;
         const struct form_factor_host form_factor_host = {
             .data = &server,
             .authorized_client = private_shell_client,
@@ -9753,6 +10635,32 @@ int main(int argc, char *argv[]) {
             .bus_attached = facade_bus_attached,
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
+        if (server.kwin_facade) {
+            const struct kwin_effects_provider effects_provider = {
+                .data = &server,
+                .list = effects_provider_list,
+                .is_loaded = effects_provider_is_loaded,
+                .load = effects_provider_load,
+                .unload = effects_provider_unload,
+                .reconfigure = effects_provider_reconfigure,
+            };
+            kwin_effects_dbus_set_provider(&effects_provider);
+            const char *screenshot_helper = access("/usr/libexec/mytop-screenshot", X_OK) == 0
+                ? "/usr/libexec/mytop-screenshot" : server.screenshot_tool;
+            const struct kwin_screenshot_host screenshot_host = {
+                .data = &server,
+                .display = server.display,
+                .renderer = server.renderer,
+                .allocator = server.allocator,
+                .helper = screenshot_helper,
+                .locked = screenshot_locked,
+                .screens = screenshot_screens,
+                .active_screen = screenshot_active_screen,
+                .active_window = screenshot_active_window,
+                .window_for_surface = screenshot_window_for_surface,
+            };
+            server.kwin_screenshot = kwin_screenshot_create(&screenshot_host);
+        }
         nightlight_reload(&server);
         window_policy_reload(&server);
         server.nightlight_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.display), nightlight_tick, &server);
@@ -9975,6 +10883,7 @@ cleanup:
     if (status != EXIT_SUCCESS && server.desktop_session_status == 0) {
         wlr_log(WLR_ERROR, "Could not start the Mytop Wayland compositor");
     }
+    if (listening && status == EXIT_SUCCESS) save_session_for_logout(&server);
     if (listening) close_clients_before_exit(&server);
     struct session_exit_child retiring[MAX_WINDOW_SHARES + MAX_COMPARTMENT_VIEWS + 9] = {
         { server.desktop_session_pid, "Desktop shell" },
@@ -10028,6 +10937,8 @@ cleanup:
     wl_display_destroy_clients(server.display);
     input_method_v1_destroy(server.input_method);
     server.input_method = NULL;
+    input_panel_destroy(server.input_panel);
+    server.input_panel = NULL;
     for (size_t i = 0; i < server.compartment_view_count; i++) {
         if (server.compartment_views[i].fd >= 0) close(server.compartment_views[i].fd);
     }
@@ -10093,12 +11004,21 @@ cleanup:
     if (server.snap_delay_timer) {
         wl_event_source_remove(server.snap_delay_timer);
     }
+    if (server.focus_timer) {
+        wl_event_source_remove(server.focus_timer);
+    }
+    if (server.raise_timer) {
+        wl_event_source_remove(server.raise_timer);
+    }
     if (server.nightlight_timer) {
         wl_event_source_remove(server.nightlight_timer);
     }
     if (server.battery_timer) {
         wl_event_source_remove(server.battery_timer);
     }
+    kwin_screenshot_destroy(server.kwin_screenshot);
+    server.kwin_screenshot = NULL;
+    kwin_effects_dbus_set_provider(NULL);
     kwin_facade_destroy(server.kwin_facade);
     server.kwin_facade = NULL;
     screensaver_host_destroy(server.screensaver);
@@ -10122,6 +11042,7 @@ cleanup:
     launch_session_destroy(server.launch);
     server.launch = NULL;
     activation_feedback_destroy(server.activation_feedback);
+    session_management_destroy(server.session_management);
     server.activation_feedback = NULL;
     kde_keystate_destroy(server.keystate);
     server.keystate = NULL;
@@ -10147,6 +11068,8 @@ cleanup:
     if (server.cursor_theme) {
         wlr_xcursor_manager_destroy(server.cursor_theme);
     }
+    effects_scene_destroy(server.effects);
+    server.effects = NULL;
     if (server.scene) {
         wlr_scene_node_destroy(&server.scene->tree.node);
     }
