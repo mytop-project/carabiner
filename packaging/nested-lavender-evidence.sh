@@ -81,6 +81,28 @@ drawn empty desktop
 wait_for 30 panel || row panel fail "no confirmed live panel (see panel.log)"
 kill -0 "$comp" "$shell"
 row session pass "compositor $comp and plasmashell $shell"
+stage=tray
+# Report only: what the panel and its system tray hold, and why a tray widget such as the battery is
+# missing (tracker #1013, "the power widget is still gone").
+(
+    set +e
+    echo "== panels and their widgets"
+    "${bus[@]}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell evaluateScript s \
+        'panels().forEach(p => print(p.id + ": " + p.widgets().map(w => w.type).join(", ")))'
+    echo "== tray plasmoids installed"
+    for d in /usr/share/plasma/plasmoids /usr/lib/lavender/share/plasma/plasmoids; do
+        [ -d "$d" ] && grep -l '"X-Plasma-NotificationArea": *"true"' "$d"/*/metadata.json 2>/dev/null | sed 's|/metadata.json||'
+    done
+    rpm -qf /usr/share/plasma/plasmoids/org.kde.plasma.battery 2>&1
+    rpm -q plasma-workspace powerdevil onii-lavender-power 2>&1
+    echo "== system tray config"
+    find "$HOME" -name '*appletsrc' -print -exec grep -n -E '^\[|plugin=|extraItems|knownItems|hiddenItems|shownItems' {} \;
+    echo "== shell messages about the tray and battery"
+    find "$HOME" -name lavender-session.log -type f -exec grep -h -i -E 'battery|systemtray|systray|batterymonitor|powerdevil|PowerManagement|notificationarea' {} + |
+        sed -E 's/[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?//g' | sort | uniq -c | sort -rn | head -60
+    grep -h -i -E 'battery|systemtray|systray|batterymonitor' session.log | sort | uniq -c | sort -rn | head -40
+) 2>&1 | tee tray.txt
+row tray info "see tray.txt"
 stage=settings
 "${bus[@]}" org.mytop.Carabiner /org/mytop/Carabiner org.mytop.Carabiner OpenSettings s '' > settings-call.log 2>&1
 wait_for 90 pgrep -u "$UID" -f '^/usr/bin/lavender-settings'
