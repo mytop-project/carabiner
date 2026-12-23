@@ -153,6 +153,11 @@
 #include "workspace_server.h"
 #include "window_switcher.h"
 #include "overview.h"
+#include "cursor_theme_runtime.h"
+// Piece K (K24): every cursor image the compositor sets goes through cursor_theme_runtime.c, so a live theme
+// change knows whether to re-show a compositor cursor or leave a client's cursor alone.
+#define wlr_cursor_set_xcursor cursor_theme_set_xcursor
+#define wlr_cursor_set_surface cursor_theme_set_surface
 #include <wlr/types/wlr_buffer.h>
 
 struct window;
@@ -296,6 +301,8 @@ struct server {
     struct wl_listener new_pointer_constraint, pointer_constraint_destroy, pointer_constraint_surface_commit;
     struct wl_listener constraint_pointer_focus, constraint_keyboard_focus;
     struct wlr_xcursor_manager *cursor_theme;
+    struct cursor_theme_choice cursor_choice;   // theme and size in use (cursor_theme.h)
+    void *cursor_theme_watch;                   // KGlobalSettings CursorChanged (piece K)
     struct wlr_idle_notifier_v1 *idle_notifier;
     struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
     struct wl_listener new_idle_inhibitor;
@@ -11436,8 +11443,25 @@ static const char *renderer_name(struct wlr_renderer *renderer) {
     return "gles2";
 }
 
+// The Cursors settings page wrote kcminputrc and sent KGlobalSettings CursorChanged (piece K, K24).
+static void cursor_theme_changed(void *data) {
+    struct server *server = data;
+    char *kcminputrc = read_config_text("kcminputrc");
+    struct cursor_theme_choice choice;
+    cursor_theme_from_kcminputrc(kcminputrc, &choice);
+    free(kcminputrc);
+#if WLR_HAS_XWAYLAND
+    struct wlr_xwayland *xwayland = server->xwayland;
+#else
+    struct wlr_xwayland *xwayland = NULL;
+#endif
+    cursor_theme_apply(server->cursor, &server->cursor_theme, &server->cursor_choice, &choice, xwayland);
+}
+
 static void facade_bus_attached(void *data, void *bus) {
     struct server *server = data;
+    cursor_theme_unwatch(server->cursor_theme_watch);
+    server->cursor_theme_watch = bus ? cursor_theme_watch(bus, cursor_theme_changed, server) : NULL;
     attach_window_info(server, bus);
     kwin_virtual_keyboard_dbus_destroy(server->kwin_virtual_keyboard);
     server->kwin_virtual_keyboard = NULL;
@@ -12109,9 +12133,13 @@ int main(int argc, char *argv[]) {
     }
     server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
     server.cursor = wlr_cursor_create();
-    const char *cursor_theme = getenv("XCURSOR_THEME");
-    int cursor_size = integer_setting("XCURSOR_SIZE", 24, 1, 256);
-    server.cursor_theme = wlr_xcursor_manager_create(cursor_theme && *cursor_theme ? cursor_theme : NULL, cursor_size);
+    {
+        // KWin's rule (piece K, K24): XCURSOR_THEME and XCURSOR_SIZE when both are set, else kcminputrc [Mouse].
+        char *kcminputrc = read_config_text("kcminputrc");
+        cursor_theme_initial(getenv("XCURSOR_THEME"), getenv("XCURSOR_SIZE"), kcminputrc, &server.cursor_choice);
+        free(kcminputrc);
+        server.cursor_theme = cursor_theme_manager_create(&server.cursor_choice);
+    }
     server.seat = wlr_seat_create(server.display, "seat0");
     server.idle_notifier = wlr_idle_notifier_v1_create(server.display);
     server.idle_inhibit = wlr_idle_inhibit_v1_create(server.display);
@@ -12434,6 +12462,7 @@ int main(int argc, char *argv[]) {
         } else {
             server.x11_display = server.xwayland->display_name;
             wlr_xwayland_set_seat(server.xwayland, server.seat);
+            cursor_theme_set_xwayland_cursor(server.cursor_theme, server.xwayland);
             listen_wayland(&server.xwayland->events.new_surface, &server.new_xwayland_surface, new_xwayland_surface);
         }
     }
@@ -12829,6 +12858,8 @@ cleanup:
     if (server.cursor) {
         wlr_cursor_destroy(server.cursor);
     }
+    cursor_theme_unwatch(server.cursor_theme_watch);
+    server.cursor_theme_watch = NULL;
     if (server.cursor_theme) {
         wlr_xcursor_manager_destroy(server.cursor_theme);
     }

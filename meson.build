@@ -348,6 +348,7 @@ executable(
    'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
    'kwin_virtual_keyboard_dbus.c',
    'touch_edges.c',
+   'cursor_theme.c', 'cursor_theme_runtime.c',
    'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c', 'effects_gl.c', 'blur.c',
    effects_protocol_sources,
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
@@ -816,6 +817,15 @@ session_restore_test = executable(
   include_directories: include_directories('.'),
 )
 test('session-restore', session_restore_test, timeout: 60)
+
+# Piece K (tracker #1017): the pointer theme choice.
+cursor_theme_test = executable(
+  'test-cursor-theme',
+  ['tests/test_cursor_theme.c', 'cursor_theme.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('cursor-theme', cursor_theme_test, timeout: 30)
 
 tiling_test = executable(
   'test-tiling',
