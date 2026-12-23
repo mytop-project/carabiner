@@ -335,7 +335,12 @@ toggles fullscreen. Dragging a window against the left or right edge tiles it to
 that half, near a corner to the quarter, against the top edge maximizes
 (`[Windows] ElectricBorderTiling`, `ElectricBorderMaximize`,
 `ElectricBorderCornerRatio` in kwinrc). Dragging or resizing a tiled window
-frees it. Night Light follows the `[NightColor]` group of `~/.config/kwinrc`
+frees it. Meta+left drag moves a window, Meta+middle click raises or lowers it,
+Meta+right drag resizes it (kwinrc `[MouseBindings]`), and the focus policy,
+click raise and auto raise follow kwinrc `[Windows]`, as KDE's Window Behavior
+page writes them. Screen edges and hot corners follow kwinrc `[ElectricBorders]`
+(Show Desktop, Lock Screen, KRunner, Application Launcher), with KWin's delay,
+one-pixel resistance and cooldown. Night Light follows the `[NightColor]` group of `~/.config/kwinrc`
 (`Active`, `Mode` 0 constant or 1 day and night, `DayTemperature`,
 `NightTemperature`) and is applied as a gamma ramp on every output that has
 one. Carabiner serves `org.kde.KWin.NightLight` (`inhibit`, `uninhibit`,

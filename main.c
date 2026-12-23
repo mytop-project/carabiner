@@ -107,6 +107,7 @@
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
+#include "screen_edges.h"
 #include "effects_scene.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
@@ -335,6 +336,8 @@ struct server {
     struct window *focus_pending, *raise_pending;
     struct wl_event_source *focus_timer, *raise_timer;
     bool focus_without_raise;
+    // Pointer screen edges and hot corners from kwinrc (screen_edges.h).
+    struct screen_edges screen_edges;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -829,6 +832,22 @@ static void configure_layer(struct layer *layer, const struct wlr_box *full,
     }
 }
 
+// The displays as they stand, for the screen edges (piece E of tracker #1017).
+static void update_screen_edge_layout(struct server *server) {
+    struct screen_edge_box displays[SCREEN_EDGES_MAX_ZONES / 8];
+    size_t count = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (count == sizeof(displays) / sizeof(displays[0])) break;
+        if (!output->handle->enabled) continue;
+        struct wlr_box bounds;
+        wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+        if (bounds.width <= 0 || bounds.height <= 0) continue;
+        displays[count++] = (struct screen_edge_box){bounds.x, bounds.y, bounds.width, bounds.height};
+    }
+    screen_edges_set_displays(&server->screen_edges, displays, count);
+}
+
 static void arrange_layers(struct server *server) {
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
@@ -871,6 +890,7 @@ static void arrange_layers(struct server *server) {
             update_window_area(window);
         }
     }
+    update_screen_edge_layout(server);
 }
 
 static void arrange_lock_surfaces(struct server *server) {
@@ -7039,6 +7059,52 @@ static void new_pointer_constraint(struct wl_listener *listener, void *data) {
     update_pointer_constraint(server, surface, sx, sy);
 }
 
+// Runs what a screen edge or hot corner is set to do (Edge::handleAction). Effects' corners (Overview, Present
+// Windows) belong to piece C and are switched off in window_policy_reload until it serves them.
+static void facade_set_showing_desktop(void *data, bool showing);
+
+static void run_screen_edge_action(struct server *server, enum screen_edge_action action) {
+    switch (action) {
+    case SCREEN_EDGE_ACTION_SHOW_DESKTOP:
+        facade_set_showing_desktop(server, !server->showing_desktop);
+        break;
+    case SCREEN_EDGE_ACTION_LOCK_SCREEN:
+        if (server->locker && !server->locked) start_child(server, server->locker, LOCKER_CHILD);
+        break;
+    case SCREEN_EDGE_ACTION_KRUNNER:
+        if (server->runner && !server->locked) start_child(server, server->runner, APP_CHILD);
+        break;
+    case SCREEN_EDGE_ACTION_APPLICATION_LAUNCHER:
+        if (server->launcher && !server->locked) start_child(server, server->launcher, LAUNCHER_CHILD);
+        break;
+    default:
+        break;
+    }
+}
+
+static void check_screen_edges(struct server *server, uint32_t time) {
+    if (server->locked || server->screen_edges.zone_count == 0) {
+        return;
+    }
+    const struct window *focused = keyboard_focused_window(server);
+    const struct screen_edges_input input = {
+        .x = server->cursor->x, .y = server->cursor->y,
+        .now_ms = activity_clock_ms(),
+        .button_pressed = server->seat->pointer_state.button_count > 0 || server->policy_button,
+        .moving_window = server->grabbed_window != NULL,
+        .fullscreen = focused && focused->fullscreen,
+    };
+    (void)time;
+    const struct screen_edges_result result = screen_edges_motion(&server->screen_edges, &input);
+    if (result.push_back) {
+        wlr_cursor_warp(server->cursor, NULL, result.push_x + 0.5, result.push_y + 0.5);
+    }
+    if (result.action != SCREEN_EDGE_ACTION_NONE) {
+        wlr_log(WLR_DEBUG, "Screen edge %s fired", screen_edge_name(result.edge));
+        run_screen_edge_action(server, result.action);
+    }
+}
+
 static void focus_follows_pointer(struct server *server, struct focus_target *target);
 
 static void pointer_motion(struct server *server, uint32_t time) {
@@ -7052,6 +7118,7 @@ static void pointer_motion(struct server *server, uint32_t time) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
         return;
     }
+    check_screen_edges(server, time);
     if (server->grabbed_window) {
         if (server->resize_edges) {
             resize_window(server);
@@ -9359,7 +9426,18 @@ static void window_policy_reload(struct server *server) {
     char *kwinrc = read_kwinrc_text();
     tiling_config_from_kwinrc(kwinrc, &server->tiling);
     window_options_from_kwinrc(kwinrc, &server->window_options);
+    struct screen_edges_config edge_config;
+    screen_edges_config_from_kwinrc(kwinrc, &edge_config);
     free(kwinrc);
+    for (int edge = 0; edge < SCREEN_EDGE_COUNT; edge++) {
+        // Lavender has no activities, and the effect corners wait for piece C's Overview and Present Windows.
+        if (edge_config.actions[edge] >= SCREEN_EDGE_ACTION_ACTIVITY_MANAGER
+                && edge_config.actions[edge] != SCREEN_EDGE_ACTION_APPLICATION_LAUNCHER) {
+            edge_config.actions[edge] = SCREEN_EDGE_ACTION_NONE;
+        }
+    }
+    screen_edges_set_config(&server->screen_edges, &edge_config);
+    update_screen_edge_layout(server);
 }
 
 static void facade_reconfigure(void *data) {
@@ -9646,6 +9724,11 @@ int main(int argc, char *argv[]) {
     struct server server = {.compartment_socket = -1};
     tiling_config_defaults(&server.tiling);
     window_options_defaults(&server.window_options);
+    {
+        struct screen_edges_config edge_config;
+        screen_edges_config_defaults(&edge_config);
+        screen_edges_init(&server.screen_edges, &edge_config);
+    }
     int lock_fd = -1;
     bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
