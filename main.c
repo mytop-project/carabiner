@@ -109,6 +109,7 @@
 #include "input_method_v1.h"
 #include "kconfig_file.h"
 #include "tiling.h"
+#include "window_options.h"
 #include "effects_scene.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
@@ -330,6 +331,14 @@ struct server {
     struct tiling_drag_zone snap_zone;
     uint64_t snap_zone_since_ms;
     struct wl_event_source *snap_delay_timer;
+    // Window behaviour from kwinrc (window_options.h). `policy_button` is a press the compositor kept for a
+    // Meta+button command, so its release is kept too. Focus follows the pointer through `focus_timer`, after
+    // KWin's DelayFocusInterval; `focus_without_raise` lets that focus leave the stacking as it is.
+    struct window_options window_options;
+    uint32_t policy_button;
+    struct window *focus_pending, *raise_pending;
+    struct wl_event_source *focus_timer, *raise_timer;
+    bool focus_without_raise;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -577,6 +586,9 @@ struct window {
     // Quick tile (tiling.h): a half or quarter of the work area as KWin's QuickTileFlag bits, TILE_NONE when
     // floating or maximized. `restored` holds the floating box.
     uint32_t tile_mode;
+    // Keep above / keep below others (KWin's "Keep Above Others", "Keep Below Others"): only reorders windows
+    // among themselves, never above panels, fullscreen, the capture indicator, the prompt or the lock screen.
+    bool keep_above, keep_below;
     bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
@@ -1802,6 +1814,60 @@ static void set_window_activated(struct window *window, bool activated) {
     }
 }
 
+// Keep above and keep below (piece E of tracker #1017): after anything is raised, windows kept below go to the
+// bottom of the window layer and windows kept above go to its top, each group in the order last focused.
+static void restack_kept_windows(struct server *server) {
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->keep_below && !window->keep_above) {
+            wlr_scene_node_lower_to_bottom(&window->tree->node);
+        }
+    }
+    wl_list_for_each_reverse(window, &server->mapped_windows, mapped_link) {
+        if (window->keep_above) {
+            wlr_scene_node_raise_to_top(&window->tree->node);
+        }
+    }
+}
+
+static void raise_window(struct window *window) {
+    wlr_scene_node_raise_to_top(&window->tree->node);
+    restack_kept_windows(window->server);
+}
+
+static void lower_window(struct window *window) {
+    wlr_scene_node_lower_to_bottom(&window->tree->node);
+    restack_kept_windows(window->server);
+}
+
+// Workspace::raiseOrLowerWindow: a window already on top of its own group is lowered, any other is raised.
+static bool window_on_top(const struct window *window) {
+    const struct wlr_scene_node *node = &window->tree->node;
+    for (const struct wl_list *link = node->link.next; link != &node->parent->children; link = link->next) {
+        const struct wlr_scene_node *above = wl_container_of(link, above, link);
+        const struct focus_target *target = above->data;
+        if (!above->enabled || !target || !target->window || target->window->tree != above) continue;
+        if (window->keep_above || !target->window->keep_above) return false;
+    }
+    return true;
+}
+
+static void set_window_keep_above(struct window *window, bool above) {
+    window->keep_above = above;
+    if (above) window->keep_below = false;
+    restack_kept_windows(window->server);
+}
+
+static void set_window_keep_below(struct window *window, bool below) {
+    window->keep_below = below;
+    if (below) window->keep_above = false;
+    if (below) {
+        lower_window(window);
+    } else {
+        restack_kept_windows(window->server);
+    }
+}
+
 static void focus_window(struct server *server, struct window *window) {
     cancel_switcher(server);
     struct window *previous = next_workspace_window(server, &server->mapped_windows);
@@ -1810,7 +1876,10 @@ static void focus_window(struct server *server, struct window *window) {
     }
     set_window_activated(window, true);
     raise_fullscreen(server, window->fullscreen ? window : NULL);
-    wlr_scene_node_raise_to_top(&window->tree->node);
+    if (!server->focus_without_raise) {
+        wlr_scene_node_raise_to_top(&window->tree->node);
+        restack_kept_windows(server);
+    }
     wl_list_remove(&window->mapped_link);
     wl_list_insert(&server->mapped_windows, &window->mapped_link);
     struct layer *exclusive = exclusive_layer(server);
@@ -4360,6 +4429,8 @@ static void request_fullscreen(struct wl_listener *listener, void *data) {
     }
 }
 
+static bool grab_window_now(struct window *window);
+
 static bool begin_window_grab(struct window *window, struct wlr_seat_client *seat, uint32_t serial) {
     struct server *server = window->server;
     struct wlr_surface *origin = server->seat->pointer_state.focused_surface;
@@ -4370,6 +4441,13 @@ static bool begin_window_grab(struct window *window, struct wlr_seat_client *sea
             || !wlr_seat_validate_pointer_grab_serial(server->seat, origin, serial)) {
         return false;
     }
+    return grab_window_now(window);
+}
+
+// Starts moving `window` with the pointer. Callers have already checked that this may happen: a client's
+// request with a valid serial, or a Meta+drag the compositor took from the physical seat.
+static bool grab_window_now(struct window *window) {
+    struct server *server = window->server;
     server->grabbed_window = window;
     const bool was_tiled = window->tile_mode != TILE_NONE;
     const struct wlr_box tiled_box = window_layout_box(window);
@@ -4705,6 +4783,9 @@ static void unmap_window(struct window *window) {
     if (server->grabbed_window == window) {
         finish_window_grab(server);
     }
+    if (server->focus_pending == window) server->focus_pending = NULL;
+    if (server->raise_pending == window) server->raise_pending = NULL;
+    window->tile_mode = TILE_NONE;
     bool active = next_workspace_window(server, &server->mapped_windows) == window;
     drop_taskbar_window(window);
     wl_list_remove(&window->mapped_link);
@@ -7110,6 +7191,8 @@ static void new_pointer_constraint(struct wl_listener *listener, void *data) {
     update_pointer_constraint(server, surface, sx, sy);
 }
 
+static void focus_follows_pointer(struct server *server, struct focus_target *target);
+
 static void pointer_motion(struct server *server, uint32_t time) {
     launch_session_pointer_moved(server->launch);
     if (server->drag_icon) {
@@ -7134,7 +7217,8 @@ static void pointer_motion(struct server *server, uint32_t time) {
     }
     struct wlr_surface *surface = NULL;
     double sx, sy;
-    pointer_target(server, &surface, &sx, &sy);
+    struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+    focus_follows_pointer(server, surface ? target : NULL);
     if (!surface) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
         clear_pointer_constraint(server);
@@ -7321,6 +7405,196 @@ static void snap_released_window(struct server *server) {
     }
 }
 
+// KWin's mouse commands (piece E of tracker #1017; Window::performMousePressCommand), run by the compositor for
+// Meta+button on a window and, later, for titlebar clicks. Returns whether the command did something.
+static bool run_mouse_command(struct server *server, struct window *window, enum window_mouse_command command) {
+    switch (command) {
+    case WINDOW_MOUSE_RAISE:
+        raise_window(window);
+        return true;
+    case WINDOW_MOUSE_LOWER:
+        lower_window(window);
+        return true;
+    case WINDOW_MOUSE_TOGGLE_RAISE_AND_LOWER:
+        if (window_on_top(window)) {
+            lower_window(window);
+        } else {
+            raise_window(window);
+        }
+        return true;
+    case WINDOW_MOUSE_ACTIVATE:
+    case WINDOW_MOUSE_ACTIVATE_AND_PASS_CLICK:
+        server->focus_without_raise = true;
+        focus_window(server, window);
+        server->focus_without_raise = false;
+        return true;
+    case WINDOW_MOUSE_ACTIVATE_AND_RAISE:
+    case WINDOW_MOUSE_ACTIVATE_RAISE_AND_PASS_CLICK:
+    case WINDOW_MOUSE_ACTIVATE_RAISE_ON_RELEASE_AND_PASS_CLICK:
+        focus_window(server, window);
+        return true;
+    case WINDOW_MOUSE_ACTIVATE_AND_LOWER:
+        server->focus_without_raise = true;
+        focus_window(server, window);
+        server->focus_without_raise = false;
+        lower_window(window);
+        return true;
+    case WINDOW_MOUSE_MINIMIZE:
+        minimize_window(window);
+        return true;
+    case WINDOW_MOUSE_CLOSE:
+        window->ops->request_close(window);
+        return true;
+    case WINDOW_MOUSE_ACTIVATE_RAISE_AND_MOVE:
+    case WINDOW_MOUSE_MOVE:
+        if (window->fullscreen || window->maximized || server->grabbed_window) return false;
+        if (command == WINDOW_MOUSE_ACTIVATE_RAISE_AND_MOVE) focus_window(server, window);
+        return grab_window_now(window);
+    case WINDOW_MOUSE_ACTIVATE_RAISE_AND_RESIZE:
+    case WINDOW_MOUSE_RESIZE: {
+        if (window->fullscreen || window->maximized || server->grabbed_window) return false;
+        if (command == WINDOW_MOUSE_ACTIVATE_RAISE_AND_RESIZE) focus_window(server, window);
+        const struct wlr_box box = window_layout_box(window);
+        const uint32_t edges = window_resize_edges_at(server->cursor->x - box.x, server->cursor->y - box.y,
+            box.width, box.height);
+        if (!grab_window_now(window)) return false;
+        start_window_resize(window, edges);
+        return true;
+    }
+    case WINDOW_MOUSE_OPERATIONS_MENU: // the window menu comes with piece E's part 5
+    case WINDOW_MOUSE_OPACITY_MORE:    // opacity belongs to piece F's effects
+    case WINDOW_MOUSE_OPACITY_LESS:
+    case WINDOW_MOUSE_NOTHING:
+        return false;
+    }
+    return false;
+}
+
+// Meta+left drag moves, Meta+middle click raises or lowers, Meta+right drag resizes ([MouseBindings]
+// CommandAllKey, CommandAll1-3). The press and its release stay with the compositor, as in KWin.
+static bool window_command_press(struct server *server, uint32_t button) {
+    const int index = button == BTN_LEFT ? 0 : button == BTN_MIDDLE ? 1 : button == BTN_RIGHT ? 2 : -1;
+    if (index < 0 || server->locked || server->grabbed_window || server->policy_button
+            || wlr_seat_pointer_has_grab(server->seat)) {
+        return false;
+    }
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    const uint32_t modifiers = keyboard ? wlr_keyboard_get_modifiers(keyboard)
+        & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL) : 0;
+    const uint32_t wanted = server->window_options.command_all_key == WINDOW_KEY_META
+        ? WLR_MODIFIER_LOGO : WLR_MODIFIER_ALT;
+    if (modifiers != wanted) {
+        return false;
+    }
+    struct wlr_surface *surface = NULL;
+    double sx, sy;
+    struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+    struct window *window = target ? target->window : NULL;
+    if (!window || !window->surface->mapped || !window_visible(window)) {
+        return false;
+    }
+    const enum window_mouse_command command = server->window_options.command_all[index];
+    if (!window_mouse_command_consumes(command, keyboard_focused_window(server) == window)) {
+        return false;
+    }
+    if (!run_mouse_command(server, window, command)) {
+        return false;
+    }
+    server->policy_button = button;
+    return true;
+}
+
+// Focus that follows the pointer ([Windows] FocusPolicy other than ClickToFocus): the window under the pointer
+// gets focus after DelayFocusInterval, without being raised unless AutoRaise is on (then after
+// AutoRaiseInterval). With FocusStrictlyUnderMouse, the desktop under the pointer takes focus from windows.
+static int raise_timer_elapsed(void *data) {
+    struct server *server = data;
+    struct window *window = server->raise_pending;
+    server->raise_pending = NULL;
+    if (window && window_visible(window) && keyboard_focused_window(server) == window) {
+        raise_window(window);
+    }
+    return 0;
+}
+
+static void focus_from_pointer(struct server *server, struct window *window) {
+    server->focus_without_raise = true;
+    focus_window(server, window);
+    server->focus_without_raise = false;
+    if (!server->window_options.auto_raise) return;
+    if (server->window_options.auto_raise_interval_ms <= 0) {
+        raise_window(window);
+        return;
+    }
+    if (!server->raise_timer) {
+        server->raise_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+            raise_timer_elapsed, server);
+    }
+    if (server->raise_timer) {
+        server->raise_pending = window;
+        wl_event_source_timer_update(server->raise_timer, server->window_options.auto_raise_interval_ms);
+    }
+}
+
+static bool pointer_focus_allowed(struct server *server) {
+    return window_focus_follows_pointer(server->window_options.focus_policy) && !server->locked
+        && !server->focused_layer && !prompt_up(server) && !server->grabbed_window
+        && !wlr_seat_pointer_has_grab(server->seat) && server->seat->pointer_state.button_count == 0;
+}
+
+static int focus_timer_elapsed(void *data) {
+    struct server *server = data;
+    struct window *window = server->focus_pending;
+    server->focus_pending = NULL;
+    if (!window || !pointer_focus_allowed(server) || !window_visible(window)) return 0;
+    struct wlr_surface *surface = NULL;
+    double sx, sy;
+    struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+    if (target && target->window == window && keyboard_focused_window(server) != window) {
+        focus_from_pointer(server, window);
+    }
+    return 0;
+}
+
+static void focus_follows_pointer(struct server *server, struct focus_target *target) {
+    if (!pointer_focus_allowed(server)) {
+        return;
+    }
+    struct window *window = target ? target->window : NULL;
+    if (window && (!window->surface->mapped || !window_visible(window))) {
+        window = NULL;
+    }
+    struct window *focused = keyboard_focused_window(server);
+    if (!window) {
+        server->focus_pending = NULL;
+        if (!target && focused && server->window_options.focus_policy == WINDOW_FOCUS_STRICTLY_UNDER_MOUSE) {
+            set_window_activated(focused, false);
+            wlr_seat_keyboard_notify_clear_focus(server->seat);
+        }
+        return;
+    }
+    if (window == focused) {
+        server->focus_pending = NULL;
+        return;
+    }
+    if (server->focus_pending == window) {
+        return;
+    }
+    if (server->window_options.delay_focus_interval_ms <= 0) {
+        server->focus_pending = NULL;
+        focus_from_pointer(server, window);
+        return;
+    }
+    if (!server->focus_timer) {
+        server->focus_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+            focus_timer_elapsed, server);
+    }
+    if (server->focus_timer) {
+        server->focus_pending = window;
+        wl_event_source_timer_update(server->focus_timer, server->window_options.delay_focus_interval_ms);
+    }
+}
+
 static void cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, button);
     note_input_activity(server);
@@ -7336,6 +7610,19 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         server->super_tap_device = NULL;
         cancel_switcher(server);
     }
+    if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && server->policy_button
+            && server->policy_button == event->button) {
+        server->policy_button = 0;
+        if (server->grabbed_window) {
+            snap_released_window(server);
+            finish_window_grab(server);
+        }
+        pointer_motion(server, event->time_msec);
+        return;
+    }
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && window_command_press(server, event->button)) {
+        return;
+    }
 #if WLR_HAS_XWAYLAND
     struct window *press_window = NULL;
 #endif
@@ -7345,7 +7632,10 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         struct wlr_surface *surface = NULL;
         double sx, sy;
         struct focus_target *target = pointer_target(server, &surface, &sx, &sy);
+        server->focus_without_raise = !server->window_options.click_raise
+            && window_focus_follows_pointer(server->window_options.focus_policy);
         focus_input_target(server, target, surface);
+        server->focus_without_raise = false;
 #if WLR_HAS_XWAYLAND
         if (event->button == BTN_LEFT && !server->locked && !server->grabbed_window && target && target->window
                 && !server->seat->pointer_state.button_count && target->window->xsurface && surface
@@ -9257,6 +9547,7 @@ static char *read_kwinrc_text(void) {
 static void window_policy_reload(struct server *server) {
     char *kwinrc = read_kwinrc_text();
     tiling_config_from_kwinrc(kwinrc, &server->tiling);
+    window_options_from_kwinrc(kwinrc, &server->window_options);
     free(kwinrc);
 }
 
@@ -9543,6 +9834,7 @@ static void launch_track_child(void *data, pid_t pid) {
 int main(int argc, char *argv[]) {
     struct server server = {.compartment_socket = -1};
     tiling_config_defaults(&server.tiling);
+    window_options_defaults(&server.window_options);
     int lock_fd = -1;
     bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
@@ -10182,6 +10474,12 @@ cleanup:
     server.virtual_keyboard = NULL;
     if (server.snap_delay_timer) {
         wl_event_source_remove(server.snap_delay_timer);
+    }
+    if (server.focus_timer) {
+        wl_event_source_remove(server.focus_timer);
+    }
+    if (server.raise_timer) {
+        wl_event_source_remove(server.raise_timer);
     }
     if (server.nightlight_timer) {
         wl_event_source_remove(server.nightlight_timer);
