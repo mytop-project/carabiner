@@ -127,6 +127,12 @@ stage=tray
     kill "$powerd" 2>/dev/null
 ) 2>&1 | tee tray.txt
 row tray info "see tray.txt"
+if "${bus[@]}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell evaluateScript s \
+    'print(panels().map(p => p.widgets().map(w => w.type).join(",")).join(";"))' | grep -q 'com\.oniimediaworks\.lavender\.taskmanager'; then
+    row shell pass "panel runs Lavender's own applets (com.oniimediaworks.lavender.*)"
+else
+    row shell fail "panel runs KDE's stock applets, so Lavender's shell package was not used"
+fi
 stage=settings
 "${bus[@]}" org.mytop.Carabiner /org/mytop/Carabiner org.mytop.Carabiner OpenSettings s '' > settings-call.log 2>&1
 wait_for 90 pgrep -u "$UID" -f '^/usr/bin/lavender-settings'
