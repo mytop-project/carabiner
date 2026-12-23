@@ -266,18 +266,26 @@ activation_feedback_code = custom_target(
 libm = cc.find_library('m', required: false)
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 
+# Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
+window_policy_sources = files('tiling.c')
+
 executable(
   'mytop-compositor',
-  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c', 'virtual_desktops.c', 'kwin_virtual_desktops.c',
+  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+   'virtual_desktops.c', 'kwin_virtual_desktops.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
    'activation_feedback.c', 'launch_feedback.c', 'launch_session.c', activation_feedback_header, activation_feedback_code,
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    'lock_logind.c',
+   'kwin_input_devices.c',
    'input_method_launch.c',
+   'input_method_v1.c', input_method_server_header, input_method_code,
+   'effects.c', 'effects_scene.c',
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers
+   + window_policy_sources
    + kde_output_server_headers + kde_output_code + private_server_headers + private_code,
   dependencies: [wayland_server, wlroots, xkbcommon, libdrm, pixman, pangocairo, systemd, libinput, libm],
   c_args: ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L',
@@ -335,12 +343,20 @@ endif
 test_c_args = ['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L']
 window_switcher_test = executable(
   'test-window-switcher',
-  ['tests/test_window_switcher.c', 'window_switcher.c'],
-  dependencies: [wayland_server, wlroots, libdrm, pangocairo],
+  ['tests/test_window_switcher.c', 'window_switcher.c', 'window_thumbnails.c', 'kconfig_file.c'],
+  dependencies: [wayland_server, wlroots, libdrm, pangocairo, libm],
   c_args: test_c_args,
   include_directories: include_directories('.'),
 )
 test('window-switcher-model-and-rendering', window_switcher_test, timeout: 30)
+window_thumbnails_test = executable(
+  'test-window-thumbnails',
+  ['tests/test_window_thumbnails.c', 'window_thumbnails.c'],
+  dependencies: [wayland_server, wlroots, libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('window-thumbnails-geometry', window_thumbnails_test, timeout: 30)
 plasma_shell_test = executable(
   'test-plasma-shell',
   ['tests/test_plasma_shell.c', 'plasma_shell.c', plasma_shell_header, plasma_shell_code],
@@ -439,6 +455,18 @@ if systemd.found()
     include_directories: include_directories('.'),
   )
   test('kwin-facade', kwin_facade_test, timeout: 60)
+endif
+
+if systemd.found()
+  kwin_input_devices_test = executable(
+    'test-kwin-input-devices',
+    ['tests/test_kwin_input_devices.c', 'kwin_input_devices.c', 'kconfig_file.c', 'input_config.c', 'output_config.c',
+     'output_setups.c', 'caller_identity.c'],
+    dependencies: [wlroots, systemd, libm],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-input-devices', kwin_input_devices_test, timeout: 60)
 endif
 
 input_method_test = executable(
@@ -605,3 +633,20 @@ activation_feedback_test = executable(
   include_directories: include_directories('.'),
 )
 test('activation-feedback', activation_feedback_test, timeout: 30)
+
+tiling_test = executable(
+  'test-tiling',
+  ['tests/test_tiling.c', 'tiling.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('tiling', tiling_test, timeout: 30)
+# Desktop effects (piece F of tracker #1017): KDE's settings, curves, spring and geometry.
+effects_test = executable(
+  'test-effects',
+  ['tests/test_effects.c', 'effects.c', 'kconfig_file.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('effects', effects_test, timeout: 30)

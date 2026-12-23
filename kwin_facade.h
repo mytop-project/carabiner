@@ -67,6 +67,9 @@ struct kwin_facade_callbacks {
     // /VirtualDesktopManager (kwin_virtual_desktops.h), put on this bus; changes are allowed to the same
     // sender as displays_authorized. Optional.
     struct kwin_virtual_desktops *virtual_desktops;
+    // The facade's sd_bus (sd_bus *) when it is ready, so other KWin objects can be published on it
+    // (kwin_input_devices.h), and NULL just before it closes. Optional.
+    void (*bus_attached)(void *data, void *sd_bus_handle);
 };
 
 struct kwin_facade;

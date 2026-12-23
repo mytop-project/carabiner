@@ -325,11 +325,16 @@ If Waybar exits, the compositor revokes the private connection and
 keeps the keyboard shortcuts and applications available. Alt+Tab or
 Super+Tab cycles through visible windows on the active workspace. Hold
 Shift as well to cycle in reverse. Alt+F4 or Super+Shift+Q closes the
-focused window. Super+Up maximizes
-the focused window or restores its previous size. Super+F toggles fullscreen.
-Super+Left and Super+Right fill the left or right half of the display the
-window is on (the opposite key puts it back). Super+Down restores a maximized or
-half-tiled window and otherwise minimizes it. Dragging or resizing a tiled window
+focused window. Window keys follow KWin's defaults: Super+Left, Super+Right,
+Super+Up and Super+Down tile the window to that half of the display; a second
+direction makes a quarter (Super+Left then Super+Up gives the top-left quarter),
+the opposite side switches halves, and the side the window is already on moves it
+to the next display that way. Super+PgUp maximizes or restores, Super+PgDown
+minimizes, Super+Backspace leaves fullscreen, the tile or maximize, Super+F
+toggles fullscreen. Dragging a window against the left or right edge tiles it to
+that half, near a corner to the quarter, against the top edge maximizes
+(`[Windows] ElectricBorderTiling`, `ElectricBorderMaximize`,
+`ElectricBorderCornerRatio` in kwinrc). Dragging or resizing a tiled window
 frees it. Night Light follows the `[NightColor]` group of `~/.config/kwinrc`
 (`Active`, `Mode` 0 constant or 1 day and night, `DayTemperature`,
 `NightTemperature`) and is applied as a gamma ramp on every output that has
