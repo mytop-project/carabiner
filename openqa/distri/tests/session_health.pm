@@ -21,10 +21,14 @@ sub run ($self) {
     $cores =~ s/\s+//g;
     record_row('no crashes since boot', $cores eq '0' ? 'pass' : 'fail', "$cores core dumps");
     script_run 'coredumpctl list --no-legend > /var/tmp/oqa/coredumps.txt 2>&1';
+    # The first lines of each crash's backtrace, for the report.
+    script_run q{for p in $(coredumpctl list --no-legend 2>/dev/null | awk '{print $5}'); do coredumpctl info "$p" 2>/dev/null | sed -n '1,/^$/p;/Stack trace/,+25p' | head -60; echo ----; done > /var/tmp/oqa/coredump-info.txt}, timeout => 120;
     my $fds = script_output(q{journalctl -b --no-pager | grep -c 'Too many open files' || true}, proceed_on_failure => 1);
     $fds =~ s/\s+//g;
     record_row('bus broker never ran out of descriptors', $fds eq '0' ? 'pass' : 'fail', "$fds 'Too many open files' lines");
     script_run 'ps -u tester -o pid,comm,args --no-headers | cut -c1-300 > /var/tmp/oqa/processes.txt';
+    script_run q{journalctl -b -o short-monotonic --no-pager _UID=$(id -u tester) | grep -iE 'segfault|dumped core|abort|fatal|crash|exited, code|Failed to start|Main process exited' | tail -n 80 > /var/tmp/oqa/session-errors.txt}, timeout => 60;
+    script_run q{journalctl -b -o short-monotonic --no-pager | grep -iE 'mytop|carabiner|lavender|plasmalogin' | tail -n 120 > /var/tmp/oqa/session-journal-tail.txt}, timeout => 60;
 }
 
 sub test_flags ($self) { {fatal => 0} }

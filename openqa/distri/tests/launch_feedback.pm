@@ -7,6 +7,10 @@ use rainbowutils;
 use Time::HiRes 'sleep';
 
 sub run ($self) {
+    unless (session_alive()) {
+        record_row('launcher starts an app from the keyboard', 'not run', 'the desktop session is not running');
+        return;
+    }
     root_console();
     script_run 'pkill -u tester -x dolphin; sleep 2';
     my $sid = session_id();

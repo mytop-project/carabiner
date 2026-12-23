@@ -112,6 +112,17 @@ jobs:
             cp "$RUNNER_TEMP/results/$d/serial0" "$RUNNER_TEMP/report/$d/" 2>/dev/null || true
           done
           cp "$RUNNER_TEMP/image/prep-serial.log" "$RUNNER_TEMP/report/" 2>/dev/null || true
+          # The same facts in the job log, which can be read without downloading the artifact.
+          cat "$RUNNER_TEMP/report/report.md" 2>/dev/null | head -n 400 || true
+          for d in kde lavender; do
+            g="$RUNNER_TEMP/results/$d/guest/oqa"
+            for f in results.tsv coredumps.txt coredump-info.txt session-errors.txt session-journal-tail.txt; do
+              [ -s "$g/$f" ] || continue
+              echo "::group::$d $f"
+              head -n 200 "$g/$f"
+              echo "::endgroup::"
+            done
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

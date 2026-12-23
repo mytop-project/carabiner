@@ -10,6 +10,10 @@ sub pid_of ($name) {
 }
 
 sub run ($self) {
+    unless (session_alive()) {
+        record_row('app crash leaves the session', 'not run', 'the desktop session is not running');
+        return;
+    }
     root_console();
     my $comp = compositor_name();
     my ($c1, $s1) = (pid_of($comp), pid_of('plasmashell'));

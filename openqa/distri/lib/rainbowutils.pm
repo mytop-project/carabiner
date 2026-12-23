@@ -4,7 +4,7 @@ use Exporter 'import';
 use testapi;
 
 our @EXPORT = qw(root_console desktop_console session_id user_run user_unit_active desktop
-  compositor_name settings_binary record_row);
+  compositor_name settings_binary record_row session_alive);
 
 # The desktop under test: 'kde' or 'lavender'.
 sub desktop () { get_required_var('DESKTOP') }
@@ -46,6 +46,14 @@ sub user_run ($name, $cmd) {
 sub user_unit_active ($name) {
     root_console();
     return script_run("systemctl --user -M tester@ is-active -q oqa-$name.service") == 0;
+}
+
+# Are the compositor and the shell of the test user's session still running? Checks that need the desktop
+# record "not run" instead of a misleading result when they are not.
+sub session_alive () {
+    root_console();
+    my $comp = compositor_name();
+    return script_run("pgrep -u tester -x $comp >/dev/null && pgrep -u tester -x plasmashell >/dev/null") == 0;
 }
 
 # One line of the machine-readable result table, kept in the guest and uploaded by the last module.

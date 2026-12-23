@@ -11,6 +11,10 @@ sub hint ($sid) {
 }
 
 sub run ($self) {
+    unless (session_alive()) {
+        record_row('lock sets LockedHint', 'not run', 'the desktop session is not running');
+        return;
+    }
     my $sid = session_id();
     script_run "loginctl lock-session $sid";
     sleep 10;

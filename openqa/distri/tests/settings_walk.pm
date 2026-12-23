@@ -6,6 +6,10 @@ use testapi;
 use rainbowutils;
 
 sub run ($self) {
+    unless (session_alive()) {
+        record_row('settings walk', 'not run', 'the desktop session is not running');
+        return;
+    }
     root_console();
     my $list = script_output(q{QT_QPA_PLATFORM=offscreen kcmshell6 --list 2>/dev/null | awk '/ - /{print $1}' | grep -E '^[A-Za-z0-9_.-]+$' | sort -u}, timeout => 120);
     my @kcms = grep { length } split /\s+/, $list;
