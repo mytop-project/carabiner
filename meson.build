@@ -267,7 +267,7 @@ libm = cc.find_library('m', required: false)
 launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-launch-icon'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
-window_policy_sources = files('tiling.c')
+window_policy_sources = files('tiling.c', 'window_options.c')
 
 executable(
   'mytop-compositor',
@@ -580,3 +580,11 @@ tiling_test = executable(
   include_directories: include_directories('.'),
 )
 test('tiling', tiling_test, timeout: 30)
+
+window_options_test = executable(
+  'test-window-options',
+  ['tests/test_window_options.c', 'window_options.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('window-options', window_options_test, timeout: 30)
