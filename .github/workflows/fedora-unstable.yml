@@ -840,6 +840,40 @@ jobs:
           unzip -q "$tmp/atl.zip" -d atl-in
           test "$(cat atl-in/source-revision.txt)" = "$LAVENDER_ATL_APK_SOURCE"
           ls -l atl-in/$arch
+      - name: Fetch the verified Lilac apks
+        if: matrix.atl
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . packaging/lavender-lockstep.env
+          arch=${{ matrix.arch }}
+          up=${arch^^}
+          mkdir -p "atl-in/$arch"
+          for p in AGENT DEVICES; do
+            repo=LILAC_${p}_APK_REPO; wf=LILAC_${p}_APK_WORKFLOW; name=LILAC_${p}_APK_NAME
+            src=LILAC_${p}_APK_SOURCE; run=LILAC_${p}_APK_RUN
+            art=LILAC_${p}_APK_ARTIFACT_$up; sum=LILAC_${p}_APK_ARCHIVE_SHA256_$up
+            api=https://api.github.com/repos/${!repo}/actions
+            get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+            get "runs/${!run}" | jq -e --arg sha "${!src}" --arg wf "${!wf}" --arg repo "${!repo}" '
+              .head_sha == $sha and .head_branch == "develop" and .conclusion == "success" and
+              .path == $wf and .head_repository.full_name == $repo'
+            get "artifacts/${!art}" | jq -e \
+              --arg sha "${!src}" --argjson run "${!run}" \
+              --arg name "${!name}-alpine-edge-$arch-apk" --arg digest "sha256:${!sum}" '
+              (.expired | not) and .name == $name and
+              .digest == $digest and .workflow_run.id == $run and .workflow_run.head_sha == $sha'
+            tmp=$(mktemp -d)
+            get "artifacts/${!art}/zip" > "$tmp/a.zip"
+            printf '%s  %s\n' "${!sum}" "$tmp/a.zip" | sha256sum -c
+            unzip -q "$tmp/a.zip" -d "$tmp/x"
+            test "$(cat "$tmp/x/source-revision.txt")" = "${!src}"
+            cp "$tmp/x/"*.apk "$tmp/x/"*.rsa.pub "atl-in/$arch/"
+            rm -rf "$tmp"
+          done
+          ls -l "atl-in/$arch"
       - name: Build and sign the apk repository with the Onii Rainbow key
         env:
           APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}

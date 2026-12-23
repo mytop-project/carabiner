@@ -1,0 +1,19 @@
+# Maintainer: Onii Rainbow <droidtop-development@users.noreply.github.com>
+# Lilac stage 1 (tracker #1012 section 4): Onii Rainbow's pieces inside stock Plasma Mobile on postmarketOS edge,
+# in one install: ATL, stock KDE Connect, the agent with the Devices service, and the Devices page and quick setting.
+# Built for edge only: onii-atl exists only there.
+pkgname=onii-lilac
+pkgver=0.1
+pkgrel=0
+pkgdesc="Onii Rainbow's Lilac pieces for Plasma Mobile: Android apps, device pairing and the Devices page"
+url="https://github.com/mytop-project/tracker/issues/1012"
+# arch="all", not noarch: apk-tools 3 fetches noarch packages from <repo>/noarch/, which a per-architecture repository does not have.
+arch="all"
+license="MIT"
+depends="onii-atl kdeconnect onii-rainbow-agent onii-rainbow-devices"
+options="!check"
+source=""
+
+package() {
+	mkdir -p "$pkgdir"
+}

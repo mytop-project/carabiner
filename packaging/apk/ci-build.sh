@@ -36,7 +36,10 @@ cp -R "$here/onii" "$work/onii"
 cp /root/.abuild/onii-rainbow.rsa.pub "$work/onii/onii-rainbow-keys/"
 # -d: do not install runtime dependencies for the build (onii-rainbow-repos depends on the keys package, and removing that
 # afterwards would take the build container's trust in its own key with it). The index is made and signed explicitly below.
-for pkg in onii-rainbow-keys onii-rainbow-repos; do
+pkgs="onii-rainbow-keys onii-rainbow-repos"
+# Lilac stage 1's meta package depends on onii-atl, which only edge carries.
+[ "$ONII_APK_RELEASE" = edge ] && pkgs="$pkgs onii-lilac"
+for pkg in $pkgs; do
     (cd "$work/onii/$pkg" && abuild -F checksum && abuild -F -d)
 done
 echo "--- abuild output"; find /root/packages -type f 2>/dev/null | sort || true; find /root -name '*.apk' | sort
