@@ -852,6 +852,7 @@ static void check_capture_output(struct server *server) {
 static void maximize_window(struct window *window, bool maximize);
 static void sync_decoration(struct window *window);
 static void forget_decoration_pointer(struct window *window);
+static void adopt_kde_decoration(struct window *window);
 static struct decoration_extents frame_extents(const struct window *window);
 static void position_window(struct window *window, int x, int y);
 static void xdg_window_request_size(struct window *window, int width, int height);
