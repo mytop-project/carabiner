@@ -652,7 +652,9 @@ static void handle_press_result(struct decoration *decoration, const struct rdp_
         if (decoration->last_click_ms && now - decoration->last_click_ms <= manager->double_click_msec
                 && decoration->last_click_section == section) {
             decoration->last_click_ms = 0;
-            if (section == RDP_SECTION_TITLEBAR) {
+            if (manager->host.double_click) {
+                manager->host.double_click(decoration->window_data, section);
+            } else if (section == RDP_SECTION_TITLEBAR) {
                 switch (manager->double_click_command) {
                 case RDP_DOUBLE_CLICK_MAXIMIZE:
                     request(decoration, DECORATION_REQUEST_TOGGLE_MAXIMIZE, RDP_BUTTON_LEFT, NULL);
@@ -671,6 +673,16 @@ static void handle_press_result(struct decoration *decoration, const struct rdp_
         }
         decoration->last_click_ms = now;
         decoration->last_click_section = section;
+    }
+    const uint32_t index = result->button == RDP_BUTTON_LEFT ? 0 : result->button == RDP_BUTTON_MIDDLE ? 1
+        : result->button == RDP_BUTTON_RIGHT ? 2 : 3;
+    if (manager->host.press_command && index < 3) {
+        // Window::processDecorationButtonPress: the titlebar command, then for the left button KWin's delayed
+        // move or resize, unless the command took the press for itself.
+        const bool consumed = manager->host.press_command(decoration->window_data, index);
+        if (consumed || index != 0) return;
+    }
+    if (result->button == RDP_BUTTON_LEFT) {
         if (decoration->buttons & RDP_BUTTON_LEFT) {
             if (section == RDP_SECTION_TITLEBAR || decoration_section_edges(section)) {
                 decoration->grab_pending = true;
@@ -678,7 +690,8 @@ static void handle_press_result(struct decoration *decoration, const struct rdp_
                 maybe_begin_grab(decoration, decoration->pointer_x, decoration->pointer_y);
             }
         }
-    } else if (result->button == RDP_BUTTON_RIGHT && section == RDP_SECTION_TITLEBAR) {
+    } else if (!manager->host.press_command && result->button == RDP_BUTTON_RIGHT
+            && section == RDP_SECTION_TITLEBAR) {
         // KWin's default for the right button on a titlebar: the window operations menu.
         const struct rdp_rect at = {(int)decoration->press_x, (int)decoration->press_y, 0, 0};
         request(decoration, DECORATION_REQUEST_SHOW_WINDOW_MENU, RDP_BUTTON_RIGHT, &at);
@@ -1163,6 +1176,24 @@ void decoration_pointer_axis(struct decoration *decoration, bool horizontal, dou
     const int value = qt > INT32_MAX ? INT32_MAX : qt < INT32_MIN ? INT32_MIN : (int)lround(qt);
     if (value == 0) return;
     send_pointer(decoration, RDP_POINTER_AXIS, 0, 0, time_msec, horizontal ? 1 : 0, value);
+}
+
+void decoration_pointer_cancel(struct decoration *decoration) {
+    if (!decoration) return;
+    static const uint32_t order[] = {RDP_BUTTON_LEFT, RDP_BUTTON_RIGHT, RDP_BUTTON_MIDDLE, RDP_BUTTON_BACK,
+        RDP_BUTTON_FORWARD};
+    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+        if (!(decoration->buttons & order[i])) continue;
+        decoration->buttons &= ~order[i];
+        send_pointer(decoration, RDP_POINTER_RELEASE, order[i], 0, 0, 0, 0);
+    }
+    decoration->press_waiting = false;
+    decoration->grab_pending = false;
+    decoration->grabbing = false;
+    if (!decoration->hovering) {
+        send_pointer(decoration, RDP_POINTER_LEAVE, 0, 0, 0, 0, 0);
+        decoration->section = RDP_SECTION_NONE;
+    }
 }
 
 void decoration_grab_ended(struct decoration *decoration) {

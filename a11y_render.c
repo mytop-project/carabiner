@@ -16,12 +16,10 @@
 #include <wlr/types/wlr_scene.h>
 #include <wlr/util/log.h>
 
+#include "effects_gl.h"
+
 #ifdef MYTOP_HAVE_GLES
-#include <EGL/egl.h>
 #include <GLES2/gl2.h>
-#include <GLES2/gl2ext.h>
-#include <wlr/render/egl.h>
-#include <wlr/render/gles2.h>
 #endif
 
 struct output_state {
@@ -102,9 +100,7 @@ struct a11y_render *a11y_render_create(struct wlr_renderer *renderer, struct wlr
     render->renderer = renderer;
     render->allocator = allocator;
     wl_list_init(&render->outputs);
-#ifdef MYTOP_HAVE_GLES
-    render->available = renderer && allocator && wlr_renderer_is_gles2(renderer);
-#endif
+    render->available = allocator && effects_gl_available(renderer);
     if (!render->available) {
         wlr_log(WLR_INFO, "Zoom, invert and colour correction need the GLES2 renderer; they are off");
     }
@@ -206,54 +202,15 @@ static const char fragment_body[] =
     "    gl_FragColor = vec4(rgb, color.a);\n"
     "}\n";
 
-static unsigned int compile(GLenum type, const char *const *sources, int count) {
-    GLuint shader = glCreateShader(type);
-    if (!shader) return 0;
-    glShaderSource(shader, count, sources, NULL);
-    glCompileShader(shader);
-    GLint ok = GL_FALSE;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char log[1024] = {0};
-        glGetShaderInfoLog(shader, sizeof(log) - 1, NULL, log);
-        wlr_log(WLR_ERROR, "Accessibility shader didn't compile: %s", log);
-        glDeleteShader(shader);
-        return 0;
-    }
-    return shader;
-}
-
 static bool build_program(struct program *program, bool external) {
     if (program->tried) return program->ok;
     program->tried = true;
     const char *header = external
         ? "#extension GL_OES_EGL_image_external : require\nprecision highp float;\nuniform samplerExternalOES tex;\n"
         : "precision highp float;\nuniform sampler2D tex;\n";
-    const char *vertex[] = {vertex_source};
     const char *fragment[] = {header, fragment_body};
-    const GLuint vs = compile(GL_VERTEX_SHADER, vertex, 1);
-    const GLuint fs = compile(GL_FRAGMENT_SHADER, fragment, 2);
-    if (!vs || !fs) {
-        if (vs) glDeleteShader(vs);
-        if (fs) glDeleteShader(fs);
-        return false;
-    }
-    const GLuint id = glCreateProgram();
-    glAttachShader(id, vs);
-    glAttachShader(id, fs);
-    glBindAttribLocation(id, 0, "pos");
-    glLinkProgram(id);
-    glDetachShader(id, vs);
-    glDetachShader(id, fs);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-    GLint ok = GL_FALSE;
-    glGetProgramiv(id, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        wlr_log(WLR_ERROR, "Accessibility shader didn't link");
-        glDeleteProgram(id);
-        return false;
-    }
+    const GLuint id = effects_gl_program(vertex_source, fragment, 2);
+    if (!id) return false;
     program->id = id;
     program->pos = 0;
     program->tex = glGetUniformLocation(id, "tex");
@@ -316,22 +273,15 @@ static bool post_process(struct a11y_render *render, struct output_state *state,
     if (!copied) return false;
 
     // 2. Draw it back through the shader, in wlroots' GL context.
-    struct wlr_egl *egl = wlr_gles2_renderer_get_egl(render->renderer);
-    if (!egl) return false;
-    const EGLDisplay display = wlr_egl_get_display(egl);
-    const EGLContext context = wlr_egl_get_context(egl);
-    const EGLDisplay previous_display = eglGetCurrentDisplay();
-    const EGLContext previous_context = eglGetCurrentContext();
-    const EGLSurface previous_draw = eglGetCurrentSurface(EGL_DRAW);
-    const EGLSurface previous_read = eglGetCurrentSurface(EGL_READ);
-    if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) return false;
+    struct effects_gl_context gl;
+    if (!effects_gl_begin(render->renderer, &gl)) return false;
 
     bool ok = false;
-    struct wlr_gles2_texture_attribs attribs;
-    wlr_gles2_texture_get_attribs(state->copy_texture, &attribs);
-    const bool external = attribs.target == GL_TEXTURE_EXTERNAL_OES;
+    unsigned int tex_target = 0, tex_name = 0;
+    const bool have_texture = effects_gl_texture(state->copy_texture, &tex_target, &tex_name);
+    const bool external = have_texture && effects_gl_target_external(tex_target);
     struct program *program = external ? &render->external : &render->plain;
-    const GLuint fbo = wlr_gles2_renderer_get_buffer_fbo(render->renderer, target);
+    const GLuint fbo = have_texture ? effects_gl_buffer_fbo(render->renderer, target) : 0;
     if (fbo && build_program(program, external)) {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glViewport(0, 0, width, height);
@@ -339,11 +289,11 @@ static bool post_process(struct a11y_render *render, struct output_state *state,
         glDisable(GL_SCISSOR_TEST);
         glUseProgram(program->id);
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(attribs.target, attribs.tex);
-        glTexParameteri(attribs.target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(attribs.target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(attribs.target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(attribs.target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(tex_target, tex_name);
+        glTexParameteri(tex_target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(tex_target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(tex_target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(tex_target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glUniform1i(program->tex, 0);
         glUniform3f(program->to_logical_x, frame->to_logical[0], frame->to_logical[1], frame->to_logical[2]);
         glUniform3f(program->to_logical_y, frame->to_logical[3], frame->to_logical[4], frame->to_logical[5]);
@@ -371,18 +321,14 @@ static bool post_process(struct a11y_render *render, struct output_state *state,
         glEnableVertexAttribArray(0);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glDisableVertexAttribArray(0);
-        glBindTexture(attribs.target, 0);
+        glBindTexture(tex_target, 0);
         glUseProgram(0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         // The display reads this buffer next: make sure the GPU is done with it.
         glFinish();
         ok = glGetError() == GL_NO_ERROR;
     }
-    if (previous_context != EGL_NO_CONTEXT) {
-        eglMakeCurrent(previous_display, previous_draw, previous_read, previous_context);
-    } else {
-        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    }
+    effects_gl_end(&gl);
     return ok;
 }
 
