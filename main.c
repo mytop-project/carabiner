@@ -121,6 +121,7 @@
 #include "input_panel.h"
 #include "kwin_virtual_keyboard_dbus.h"
 #include "touch_edges.h"
+#include "touch_swipe.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
@@ -153,6 +154,11 @@
 #include "workspace_server.h"
 #include "window_switcher.h"
 #include "overview.h"
+#include "cursor_theme_runtime.h"
+// Piece K (K24): every cursor image the compositor sets goes through cursor_theme_runtime.c, so a live theme
+// change knows whether to re-show a compositor cursor or leave a client's cursor alone.
+#define wlr_cursor_set_xcursor cursor_theme_set_xcursor
+#define wlr_cursor_set_surface cursor_theme_set_surface
 #include <wlr/types/wlr_buffer.h>
 
 struct window;
@@ -296,6 +302,8 @@ struct server {
     struct wl_listener new_pointer_constraint, pointer_constraint_destroy, pointer_constraint_surface_commit;
     struct wl_listener constraint_pointer_focus, constraint_keyboard_focus;
     struct wlr_xcursor_manager *cursor_theme;
+    struct cursor_theme_choice cursor_choice;   // theme and size in use (cursor_theme.h)
+    void *cursor_theme_watch;                   // KGlobalSettings CursorChanged (piece K)
     struct wlr_idle_notifier_v1 *idle_notifier;
     struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
     struct wl_listener new_idle_inhibitor;
@@ -453,6 +461,7 @@ struct server {
     bool input_panel_visible;
     struct kwin_virtual_keyboard_dbus *kwin_virtual_keyboard;   // org.kde.KWin /VirtualKeyboard
     struct touch_edges touch_edges;           // KDE's touchscreen edge swipes (tracker #1018, 3.5)
+    struct touch_swipe touch_swipe;           // KDE's three-finger touchscreen swipes (tracker #1018, 3.5)
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
@@ -2012,6 +2021,8 @@ static void output_management_applied(void *data, struct wlr_output *handle) {
     setups_schedule(server, false, true);
 }
 
+static uint32_t switching_key_bit(uint32_t keycode);
+
 static void keyboard_enter(struct server *server, struct wlr_surface *surface) {
     if (server->locked && !wlr_session_lock_surface_v1_try_from_wlr_surface(surface)) {
         return;
@@ -2019,18 +2030,26 @@ static void keyboard_enter(struct server *server, struct wlr_surface *surface) {
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
     if (keyboard) {
         uint32_t swallowed = 0;
+        const struct device *owner = NULL;
         struct device *device;
         wl_list_for_each(device, &server->devices, link) {
             if (device->handle == &keyboard->base) {
                 swallowed = device->swallowed_shortcuts;
+                owner = device;
                 break;
             }
         }
         uint32_t keycodes[WLR_KEYBOARD_KEYS_CAP];
         size_t count = 0;
         for (size_t i = 0; i < keyboard->num_keycodes; i++) {
-            if (!(swallowed & shortcut_for_key(keyboard->keycodes[i]))) {
-                keycodes[count++] = keyboard->keycodes[i];
+            const uint32_t code = keyboard->keycodes[i];
+            // Keys the overview or the switching shortcuts took stay with the compositor (piece C).
+            if (owner && ((code < 256 && (owner->overview_keys[code / 8] & (1u << (code % 8))))
+                    || (owner->switching_swallowed & switching_key_bit(code)))) {
+                continue;
+            }
+            if (!(swallowed & shortcut_for_key(code))) {
+                keycodes[count++] = code;
             }
         }
         wlr_seat_keyboard_notify_enter(server->seat, surface,
@@ -8132,6 +8151,43 @@ static void run_touch_edge(struct device *device, const struct touch_edge_bindin
     }
 }
 
+// KWin's three-finger touchscreen swipes (touch_swipe.c): left and right switch
+// the virtual desktop, the same way round as the touchpad swipe. When the third
+// finger lands the compositor takes every finger and cancels the apps' touches.
+static bool touch_swipe_begin(struct device *device, int32_t id, double lx, double ly) {
+    struct server *server = device->server;
+    if (server->locked || server->sleep_veil || server->touch_edges.tracking) {
+        touch_swipe_cancel(&server->touch_swipe);
+        return false;
+    }
+    const bool was_active = server->touch_swipe.active;
+    if (!touch_swipe_down(&server->touch_swipe, device, id, lx, ly)) {
+        return false;
+    }
+    if (!was_active) {
+        cancel_touches(server);
+        struct device *other;
+        wl_list_for_each(other, &server->devices, link) {
+            if (other->switcher_touch_active) {
+                other->switcher_touch_active = false;
+                if (server->switcher_device == other) cancel_switcher(server);
+            }
+        }
+    }
+    return true;
+}
+
+static void run_touch_swipe(struct server *server, enum touch_swipe_direction fired) {
+    if (server->locked) {
+        return;
+    }
+    if (fired == TOUCH_SWIPE_LEFT) {
+        select_workspace(server, server->workspace + 1, false);
+    } else if (fired == TOUCH_SWIPE_RIGHT && server->workspace > 0) {
+        select_workspace(server, server->workspace - 1, false);
+    }
+}
+
 static void touch_down(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_down);
     const struct wlr_touch_down_event *event = data;
@@ -8150,7 +8206,11 @@ static void touch_down(struct wl_listener *listener, void *data) {
         prompt_press(server, lx, ly);
         return;
     }
-    if (touch_edge_begin(device, event->touch_id, lx, ly)) return;
+    if (touch_swipe_begin(device, event->touch_id, lx, ly)) return;
+    if (touch_edge_begin(device, event->touch_id, lx, ly)) {
+        touch_swipe_cancel(&server->touch_swipe);
+        return;
+    }
     if (switcher_touch_begin(device, event->touch_id, event->time_msec, lx, ly)) return;
     struct wlr_surface *surface = NULL;
     struct wlr_scene_node *node = NULL;
@@ -8195,6 +8255,11 @@ static void touch_up(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_up);
     const struct wlr_touch_up_event *event = data;
     note_input_activity(device->server);
+    enum touch_swipe_direction swiped;
+    if (touch_swipe_up(&device->server->touch_swipe, device, event->touch_id, &swiped)) {
+        run_touch_swipe(device->server, swiped);
+        return;
+    }
     struct touch_edge_binding fired;
     if (touch_edges_up(&device->server->touch_edges, device, event->touch_id, &fired)) {
         run_touch_edge(device, &fired);
@@ -8222,6 +8287,14 @@ static void touch_motion(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_motion);
     const struct wlr_touch_motion_event *event = data;
     note_input_activity(device->server);
+    {
+        // The swipe follows every finger, so the travel counts from the third finger on.
+        double swipe_x, swipe_y;
+        if (touch_layout_coordinates(device, event->x, event->y, &swipe_x, &swipe_y)
+                && touch_swipe_motion(&device->server->touch_swipe, device, event->touch_id, swipe_x, swipe_y)) {
+            return;
+        }
+    }
     if (device->server->touch_edges.tracking) {
         // Every finger belongs to the edge swipe while it runs.
         double edge_x, edge_y;
@@ -8279,6 +8352,10 @@ static void cancel_device_touches(struct device *device) {
 static void touch_cancel(struct wl_listener *listener, void *data) {
     struct device *device = wl_container_of(listener, device, touch_cancel);
     const struct wlr_touch_cancel_event *event = data;
+    if (device->server->touch_swipe.active) {
+        touch_swipe_cancel(&device->server->touch_swipe);
+        return;
+    }
     if (device->server->touch_edges.tracking) {
         touch_edges_cancel(&device->server->touch_edges);
         return;
@@ -8288,6 +8365,8 @@ static void touch_cancel(struct wl_listener *listener, void *data) {
         if (device->server->switcher_device == device) cancel_switcher(device->server);
         return;
     }
+    enum touch_swipe_direction ignored;
+    touch_swipe_up(&device->server->touch_swipe, device, event->touch_id, &ignored);   // forget the finger
     struct touch_contact *contact = find_touch(device, event->touch_id);
     if (contact) {
         cancel_touch(contact);
@@ -8312,6 +8391,7 @@ static void attach_touch_device(struct device *device) {
 
 static void detach_touch_device(struct device *device) {
     cancel_device_touches(device);
+    touch_swipe_cancel(&device->server->touch_swipe);   // it may hold this device's fingers
     wl_list_remove(&device->touch_down.link);
     wl_list_remove(&device->touch_up.link);
     wl_list_remove(&device->touch_motion.link);
@@ -11427,8 +11507,25 @@ static const char *renderer_name(struct wlr_renderer *renderer) {
     return "gles2";
 }
 
+// The Cursors settings page wrote kcminputrc and sent KGlobalSettings CursorChanged (piece K, K24).
+static void cursor_theme_changed(void *data) {
+    struct server *server = data;
+    char *kcminputrc = read_config_text("kcminputrc");
+    struct cursor_theme_choice choice;
+    cursor_theme_from_kcminputrc(kcminputrc, &choice);
+    free(kcminputrc);
+#if WLR_HAS_XWAYLAND
+    struct wlr_xwayland *xwayland = server->xwayland;
+#else
+    struct wlr_xwayland *xwayland = NULL;
+#endif
+    cursor_theme_apply(server->cursor, &server->cursor_theme, &server->cursor_choice, &choice, xwayland);
+}
+
 static void facade_bus_attached(void *data, void *bus) {
     struct server *server = data;
+    cursor_theme_unwatch(server->cursor_theme_watch);
+    server->cursor_theme_watch = bus ? cursor_theme_watch(bus, cursor_theme_changed, server) : NULL;
     attach_window_info(server, bus);
     kwin_virtual_keyboard_dbus_destroy(server->kwin_virtual_keyboard);
     server->kwin_virtual_keyboard = NULL;
@@ -12100,9 +12197,13 @@ int main(int argc, char *argv[]) {
     }
     server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.layout);
     server.cursor = wlr_cursor_create();
-    const char *cursor_theme = getenv("XCURSOR_THEME");
-    int cursor_size = integer_setting("XCURSOR_SIZE", 24, 1, 256);
-    server.cursor_theme = wlr_xcursor_manager_create(cursor_theme && *cursor_theme ? cursor_theme : NULL, cursor_size);
+    {
+        // KWin's rule (piece K, K24): XCURSOR_THEME and XCURSOR_SIZE when both are set, else kcminputrc [Mouse].
+        char *kcminputrc = read_config_text("kcminputrc");
+        cursor_theme_initial(getenv("XCURSOR_THEME"), getenv("XCURSOR_SIZE"), kcminputrc, &server.cursor_choice);
+        free(kcminputrc);
+        server.cursor_theme = cursor_theme_manager_create(&server.cursor_choice);
+    }
     server.seat = wlr_seat_create(server.display, "seat0");
     server.idle_notifier = wlr_idle_notifier_v1_create(server.display);
     server.idle_inhibit = wlr_idle_inhibit_v1_create(server.display);
@@ -12425,6 +12526,7 @@ int main(int argc, char *argv[]) {
         } else {
             server.x11_display = server.xwayland->display_name;
             wlr_xwayland_set_seat(server.xwayland, server.seat);
+            cursor_theme_set_xwayland_cursor(server.cursor_theme, server.xwayland);
             listen_wayland(&server.xwayland->events.new_surface, &server.new_xwayland_surface, new_xwayland_surface);
         }
     }
@@ -12820,6 +12922,8 @@ cleanup:
     if (server.cursor) {
         wlr_cursor_destroy(server.cursor);
     }
+    cursor_theme_unwatch(server.cursor_theme_watch);
+    server.cursor_theme_watch = NULL;
     if (server.cursor_theme) {
         wlr_xcursor_manager_destroy(server.cursor_theme);
     }
