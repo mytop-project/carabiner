@@ -16,7 +16,11 @@ sub run ($self) {
     type_password;
     type_string "\n";
     wait_serial(qr/[#\$]\s*$/, timeout => 60) or die "root login on hvc0 failed\n";
-    type_string "export PS1='# ' SYSTEMD_PAGER= PAGER=cat SYSTEMD_COLORS=0 LANG=C.UTF-8; stty cols 250 -echoctl\n";
+    # A plain shell: Fedora's profile adds terminal escape sequences (OSC 3008 context, bracketed paste) around
+    # every command, which would end up in script_output.
+    type_string "exec env TERM=dumb INPUTRC=/dev/null bash --noprofile --norc\n";
+    sleep 2;
+    type_string "export PS1='# ' PS0= PROMPT_COMMAND= SYSTEMD_PAGER= PAGER=cat SYSTEMD_COLORS=0 LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin; stty cols 250 -echoctl\n";
     wait_serial(qr/# $/, timeout => 30) or die "shell prompt not set\n";
     assert_script_run 'mkdir -p /var/tmp/oqa/settings /var/tmp/oqa/inventory && : > /var/tmp/oqa/results.tsv';
     assert_script_run 'cat /etc/oqa-image.txt';

@@ -19,6 +19,8 @@ sub run ($self) {
     save_screenshot;
     record_info('locked', "LockedHint=$locked");
     record_row('lock sets LockedHint', $locked eq 'yes' ? 'pass' : 'fail', "LockedHint=$locked");
+    # record_row went back to the root console; type on the screen again.
+    desktop_console();
     mouse_set(400, 300);
     sleep 2;
     type_password;

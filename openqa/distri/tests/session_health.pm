@@ -21,7 +21,7 @@ sub run ($self) {
     $cores =~ s/\s+//g;
     record_row('no crashes since boot', $cores eq '0' ? 'pass' : 'fail', "$cores core dumps");
     script_run 'coredumpctl list --no-legend > /var/tmp/oqa/coredumps.txt 2>&1';
-    my $fds = script_output(q{journalctl -b --no-pager | grep -c 'Too many open files'; true}, proceed_on_failure => 1);
+    my $fds = script_output(q{journalctl -b --no-pager | grep -c 'Too many open files' || true}, proceed_on_failure => 1);
     $fds =~ s/\s+//g;
     record_row('bus broker never ran out of descriptors', $fds eq '0' ? 'pass' : 'fail', "$fds 'Too many open files' lines");
     script_run 'ps -u tester -o pid,comm,args --no-headers | cut -c1-300 > /var/tmp/oqa/processes.txt';
