@@ -702,6 +702,8 @@ struct window {
     struct window *xwayland_popup_parent;
     bool xwayland_activated;
     struct wl_listener associate, dissociate, request_configure, set_geometry, set_override_redirect, tree_destroy;
+    struct wl_listener set_decorations, set_window_type;
+    struct wlr_scene_tree *xwayland_contents;  // the X11 surface's tree, inside the decoration frame
 #endif
 };
 
@@ -893,6 +895,9 @@ static void show_window_menu(struct server *server, struct window *window, int x
 static bool run_mouse_command(struct server *server, struct window *window, enum window_mouse_command command);
 static bool run_window_operation(struct window *window, enum window_operation operation);
 static struct decoration_extents frame_extents(const struct window *window);
+#if WLR_HAS_XWAYLAND
+static void configure_xwayland(struct window *window, int x, int y, int width, int height);
+#endif
 static void position_window(struct window *window, int x, int y);
 static void xdg_window_request_size(struct window *window, int width, int height);
 
@@ -5366,8 +5371,11 @@ static struct decoration_extents frame_extents(const struct window *window) {
 
 // The client surface sits inside the frame, the left and top borders in from the window's corner.
 static void place_window_contents(struct window *window) {
-    if (!window->handle || !window->handle->base->data) return;
-    struct wlr_scene_tree *contents = window->handle->base->data;
+    struct wlr_scene_tree *contents = window->handle ? window->handle->base->data : NULL;
+#if WLR_HAS_XWAYLAND
+    if (window->xsurface) contents = window->xwayland_contents;
+#endif
+    if (!contents) return;
     const struct decoration_extents extents = frame_extents(window);
     wlr_scene_node_set_position(&contents->node, extents.left, extents.top);
 }
@@ -5375,6 +5383,25 @@ static void place_window_contents(struct window *window) {
 // Whether the window asked for, and gets, a server-side decoration (it may still have none: no_border).
 static bool window_server_side(const struct window *window) {
     if (!window->decoration || !decoration_manager_ready(window->server->decorations)) return false;
+#if WLR_HAS_XWAYLAND
+    if (window->xsurface) {
+        // As KWin for X11: a frame unless _MOTIF_WM_HINTS asks for none, for normal windows and dialogs only.
+        const struct wlr_xwayland_surface *x = window->xsurface;
+        if (x->override_redirect || x->decorations != WLR_XWAYLAND_SURFACE_DECORATIONS_ALL) return false;
+        static const enum wlr_xwayland_net_wm_window_type undecorated[] = {
+            WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DESKTOP, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DOCK,
+            WLR_XWAYLAND_NET_WM_WINDOW_TYPE_TOOLBAR, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_MENU,
+            WLR_XWAYLAND_NET_WM_WINDOW_TYPE_SPLASH, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
+            WLR_XWAYLAND_NET_WM_WINDOW_TYPE_POPUP_MENU, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_TOOLTIP,
+            WLR_XWAYLAND_NET_WM_WINDOW_TYPE_NOTIFICATION, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_COMBO,
+            WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DND,
+        };
+        for (size_t i = 0; i < sizeof(undecorated) / sizeof(undecorated[0]); i++) {
+            if (wlr_xwayland_surface_has_window_type(x, undecorated[i])) return false;
+        }
+        return true;
+    }
+#endif
     if (window->xdg_decoration) {
         return window->xdg_decoration->handle->requested_mode != WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
     }
@@ -5525,6 +5552,10 @@ static void decorations_ready_changed(void *data, bool ready) {
             if (handle->data) kde_decoration_mode(&((struct kde_decoration *)handle->data)->mode, NULL);
         }
     }
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (!window->handle) update_window_decoration(window);
+    }
 }
 
 // The screen edges a quick-tiled window touches (DecoratedWindowImpl::adjacentScreenEdges: the tile's anchors).
@@ -5545,10 +5576,13 @@ static uint32_t tile_adjacent_edges(uint32_t mode) {
 static void sync_decoration(struct window *window) {
     if (!window->decoration) return;
     place_window_contents(window);
-    const struct wlr_box geometry = window->handle->base->geometry;
-    const struct wlr_xdg_toplevel_state *limits = &window->handle->current;
-    const bool fixed = limits->min_width > 0 && limits->min_width == limits->max_width
-        && limits->min_height > 0 && limits->min_height == limits->max_height;
+    const struct decoration_extents extents = frame_extents(window);
+    struct wlr_box geometry = window->ops->get_geometry(window);
+    geometry.width -= extents.left + extents.right;
+    geometry.height -= extents.top + extents.bottom;
+    const struct window_size_limits limits = window->ops->get_limits(window);
+    const bool fixed = limits.min_width > 0 && limits.min_width == limits.max_width
+        && limits.min_height > 0 && limits.min_height == limits.max_height;
     float scale = 1.0f;
     const struct wlr_box frame = window_layout_box(window);
     struct output *output = window_output(window->server, frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
@@ -5578,7 +5612,24 @@ static void sync_decoration(struct window *window) {
 static void decoration_window_extents_changed(void *data) {
     struct window *window = data;
     place_window_contents(window);
-    if (!window->handle->base->initialized || window->fullscreen) return;
+    if (window->fullscreen) return;
+#if WLR_HAS_XWAYLAND
+    if (window->xsurface) {
+        // X11: the client moves in by the borders; a maximised or tiled frame keeps its area.
+        if (!window->tree || !window->surface || !window->surface->mapped) return;
+        const struct wlr_box area = window->configured_area;
+        const struct decoration_extents e = frame_extents(window);
+        if (area.width > 0 && area.height > 0) {
+            configure_xwayland(window, window->tree->node.x + e.left, window->tree->node.y + e.top,
+                area.width - e.left - e.right, area.height - e.top - e.bottom);
+        } else {
+            configure_xwayland(window, window->tree->node.x + e.left, window->tree->node.y + e.top,
+                window->xsurface->width, window->xsurface->height);
+        }
+        return;
+    }
+#endif
+    if (!window->handle->base->initialized) return;
     if (window->frame_request_width > 0 || window->frame_request_height > 0) {
         xdg_window_request_size(window, window->frame_request_width, window->frame_request_height);
     }
@@ -5665,7 +5716,7 @@ static void decoration_window_begin_grab(void *data, uint32_t edges) {
     if (edges) {
         if (window->maximized || window_fixed_size(window) || !grab_window_now(window)) return;
         start_window_resize(window, edges);
-        wlr_xdg_toplevel_set_resizing(window->handle, true);
+        if (window->handle) wlr_xdg_toplevel_set_resizing(window->handle, true);
         return;
     }
     if (window->maximized) {
@@ -5934,8 +5985,17 @@ static void configure_xwayland(struct window *window, int x, int y, int width, i
         height < 1 ? 1 : height > UINT16_MAX ? UINT16_MAX : height);
 }
 
+// With a server-side decoration the window's box is its outer frame and the X11 window sits inside it.
 static struct wlr_box xwayland_window_geometry(const struct window *window) {
-    return (struct wlr_box){.width = window->xsurface->width, .height = window->xsurface->height};
+    const struct decoration_extents e = frame_extents(window);
+    return (struct wlr_box){.width = window->xsurface->width + e.left + e.right,
+        .height = window->xsurface->height + e.top + e.bottom};
+}
+
+// Configures the X11 window for an outer frame at x, y of width x height.
+static void configure_xwayland_frame(struct window *window, int x, int y, int width, int height) {
+    const struct decoration_extents e = frame_extents(window);
+    configure_xwayland(window, x + e.left, y + e.top, width - e.left - e.right, height - e.top - e.bottom);
 }
 
 static struct window_size_limits xwayland_window_size_limits(const struct window *window) {
@@ -5957,17 +6017,20 @@ static struct window_size_limits xwayland_window_size_limits(const struct window
 }
 
 static void xwayland_window_request_size(struct window *window, int width, int height) {
-    configure_xwayland(window, window->tree->node.x, window->tree->node.y, width, height);
+    configure_xwayland_frame(window, window->tree->node.x, window->tree->node.y, width, height);
 }
 
 static void xwayland_window_request_resize_box(struct window *window, const struct wlr_box *box) {
-    configure_xwayland(window, box->x, box->y, box->width, box->height);
-    wlr_scene_node_set_position(&window->tree->node, window->xsurface->x, window->xsurface->y);
+    configure_xwayland_frame(window, box->x, box->y, box->width, box->height);
+    const struct decoration_extents e = frame_extents(window);
+    wlr_scene_node_set_position(&window->tree->node, window->xsurface->x - e.left, window->xsurface->y - e.top);
+    sync_decoration(window);
     sync_taskbar_output(window);
 }
 
 static void xwayland_window_set_position(struct window *window, int x, int y) {
-    configure_xwayland(window, x, y, window->xsurface->width, window->xsurface->height);
+    const struct decoration_extents e = frame_extents(window);
+    configure_xwayland(window, x + e.left, y + e.top, window->xsurface->width, window->xsurface->height);
 }
 
 static bool xwayland_window_is_activated(const struct window *window) {
@@ -5977,6 +6040,7 @@ static bool xwayland_window_is_activated(const struct window *window) {
 static void xwayland_window_set_activated(struct window *window, bool activated) {
     window->xwayland_activated = activated && !window->server->locked;
     wlr_xwayland_surface_activate(window->xsurface, window->xwayland_activated);
+    sync_decoration(window);
 }
 
 static struct window_identity xwayland_window_identity(const struct window *window) {
@@ -5999,10 +6063,12 @@ static void xwayland_window_set_minimized(struct window *window, bool minimized)
 
 static void xwayland_window_set_maximized(struct window *window, bool maximized) {
     wlr_xwayland_surface_set_maximized(window->xsurface, maximized, maximized);
+    sync_decoration(window);
 }
 
 static void xwayland_window_set_fullscreen(struct window *window, bool fullscreen) {
     wlr_xwayland_surface_set_fullscreen(window->xsurface, fullscreen);
+    sync_decoration(window);
 }
 
 static const struct window_ops xwayland_window_ops = {
@@ -6050,18 +6116,19 @@ static void xwayland_request_configure(struct wl_listener *listener, void *data)
     if (window->tree && window->surface->mapped && !surface->override_redirect) {
         const struct wlr_box box = window_layout_box(window);
         if (window->server->grabbed_window == window) {
-            configure_xwayland(window, box.x, box.y, box.width, box.height);
+            configure_xwayland_frame(window, box.x, box.y, box.width, box.height);
             return;
         }
         if (window->fullscreen || window->maximized) {
             const struct wlr_box area = window->configured_area;
-            configure_xwayland(window, box.x, box.y,
+            configure_xwayland_frame(window, box.x, box.y,
                 area.width > 0 ? area.width : box.width, area.height > 0 ? area.height : box.height);
             return;
         }
-        // X11 may choose its own floating dimensions. The compositor owns placement.
-        x = box.x;
-        y = box.y;
+        // X11 may choose its own floating dimensions. The compositor owns placement, inside the frame.
+        const struct decoration_extents e = frame_extents(window);
+        x = box.x + e.left;
+        y = box.y + e.top;
     }
     configure_xwayland(window, x, y, width, height);
 }
@@ -6069,6 +6136,11 @@ static void xwayland_request_configure(struct wl_listener *listener, void *data)
 static void xwayland_tree_destroyed(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, tree_destroy);
+    // The frame lives in this tree (a popup's goes with its parent's): drop it before its nodes go.
+    forget_decoration_pointer(window);
+    decoration_destroy(window->decoration);
+    window->decoration = NULL;
+    window->xwayland_contents = NULL;
     window->tree = NULL;
     window->xwayland_popup_parent = NULL;
     wl_list_remove(&window->tree_destroy.link);
@@ -6086,6 +6158,7 @@ static void xwayland_window_map(struct wl_listener *listener, void *data) {
         parent = NULL;
     }
     if (!surface->override_redirect) {
+        update_window_decoration(window);
         map_window(window, parent, surface->maximized_vert && surface->maximized_horz, surface->fullscreen);
         return;
     }
@@ -6147,11 +6220,14 @@ static void xwayland_associate(struct wl_listener *listener, void *data) {
     window->tree->node.data = &window->target;
     listen_wayland(&window->tree->node.events.destroy, &window->tree_destroy, xwayland_tree_destroyed);
     wlr_scene_node_set_enabled(&window->tree->node, false);
-    if (!wlr_scene_subsurface_tree_create(window->tree, window->surface)) {
+    window->xwayland_contents = wlr_scene_subsurface_tree_create(window->tree, window->surface);
+    if (!window->xwayland_contents) {
         wlr_scene_node_destroy(&window->tree->node);
         wl_resource_post_no_memory(window->surface->resource);
         return;
     }
+    // Optional: without the helper there is no frame and the X11 window has none, as before.
+    window->decoration = decoration_create(window->server->decorations, window->tree, window);
     if (window->surface->mapped) {
         xwayland_window_map(&window->map, NULL);
     }
@@ -6164,6 +6240,10 @@ static void xwayland_detach(struct window *window) {
     xwayland_window_unmap(&window->unmap, NULL);
     wl_list_remove(&window->map.link);
     wl_list_remove(&window->unmap.link);
+    forget_decoration_pointer(window);
+    decoration_destroy(window->decoration);
+    window->decoration = NULL;
+    window->xwayland_contents = NULL;
     if (window->tree) {
         wlr_scene_node_destroy(&window->tree->node);
     }
@@ -6197,6 +6277,8 @@ static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
     wl_list_remove(&window->request_resize.link);
     wl_list_remove(&window->set_geometry.link);
     wl_list_remove(&window->set_override_redirect.link);
+    wl_list_remove(&window->set_decorations.link);
+    wl_list_remove(&window->set_window_type.link);
     free(window);
 }
 
@@ -6260,6 +6342,19 @@ static void xwayland_request_resize(struct wl_listener *listener, void *data) {
     }
 }
 
+// _MOTIF_WM_HINTS or the window type changed: frame or no frame, as KWin decides for X11 windows.
+static void xwayland_decorations_changed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, set_decorations);
+    update_window_decoration(window);
+}
+
+static void xwayland_window_type_changed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, set_window_type);
+    update_window_decoration(window);
+}
+
 static void new_xwayland_surface(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_xwayland_surface);
     struct wlr_xwayland_surface *surface = data;
@@ -6286,6 +6381,8 @@ static void new_xwayland_surface(struct wl_listener *listener, void *data) {
     listen_wayland(&surface->events.set_class, &window->app_id_changed, window_app_id_changed);
     listen_wayland(&surface->events.set_geometry, &window->set_geometry, xwayland_set_geometry);
     listen_wayland(&surface->events.set_override_redirect, &window->set_override_redirect, xwayland_override_redirect_changed);
+    listen_wayland(&surface->events.set_decorations, &window->set_decorations, xwayland_decorations_changed);
+    listen_wayland(&surface->events.set_window_type, &window->set_window_type, xwayland_window_type_changed);
 }
 #endif
 
