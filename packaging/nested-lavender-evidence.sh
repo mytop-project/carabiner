@@ -47,7 +47,7 @@ export WLR_RENDERER=pixman
 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$PWD/sway.conf" > sway.log 2>&1 &
 parent=$!
 ready() {
-    outer=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-[0-9]*' -printf '%f\n')
+    outer=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-[0-9]*' ! -name '*.*' -printf '%f\n')
     [[ $outer =~ ^wayland-[0-9]+$ ]]
 }
 wait_for 30 ready
@@ -76,7 +76,7 @@ while IFS= read -r -d '' var; do
     nested+=("$var")
 done < "/proc/$shell/environ"
 # Clients use the shell's private bus and socket. Only grim uses the parent.
-display=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-[0-9]*' ! -name "$outer" -printf '%f\n')
+display=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-[0-9]*' ! -name '*.*' ! -name "$outer" -printf '%f\n')
 [[ $display =~ ^wayland-[0-9]+$ ]]
 nested+=("WAYLAND_DISPLAY=$display")
 client=(env -i "${nested[@]}")
@@ -112,6 +112,19 @@ stage=tray
     find "$HOME" -name lavender-session.log -type f -exec grep -h -i -E 'battery|systemtray|systray|batterymonitor|powerdevil|PowerManagement|notificationarea' {} + |
         sed -E 's/[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?//g' | sort | uniq -c | sort -rn | head -60
     grep -h -i -E 'battery|systemtray|systray|batterymonitor' session.log | sort | uniq -c | sort -rn | head -40
+    echo "== battery widget code loaded by the shell (before starting the power daemon)"
+    grep -c -E 'batterymonitor|org.kde.plasma.private.battery' "/proc/$shell/maps"
+    echo "== start lavender-powerd in this session (a nested preview leaves it out on purpose)"
+    "${client[@]}" /usr/libexec/lavender-powerd > powerd.log 2>&1 &
+    powerd=$!
+    sleep 25
+    if kill -0 "$powerd"; then echo "lavender-powerd still running"; else wait "$powerd"; echo "lavender-powerd exited with $?"; fi
+    "${client[@]}" busctl --user list --no-legend | grep -E '^org\.(kde\.Solid\.PowerManagement|kde\.ScreenBrightness|freedesktop\.PowerManagement) ' || echo "power names not owned"
+    echo "== battery widget code loaded by the shell (after)"
+    grep -c -E 'batterymonitor|org.kde.plasma.private.battery' "/proc/$shell/maps"
+    echo "== lavender-powerd output"
+    grep -v -E 'polkit_system_bus_name_new|^$' powerd.log | head -40
+    kill "$powerd" 2>/dev/null
 ) 2>&1 | tee tray.txt
 row tray info "see tray.txt"
 stage=settings
