@@ -101,6 +101,7 @@
 #include "form_factor.h"
 #include "input_transform.h"
 #include "kconfig_file.h"
+#include "tiling.h"
 #include "nightlight.h"
 #include "virtual_keyboard.h"
 #include "mytop-virtual-keyboard-v1-server-protocol.h"
@@ -139,6 +140,8 @@ enum shortcut_key {
     RUNNER_KEY = 1 << 19, LAVENDER_LOCK_KEY = 1 << 20,
     VOLUME_UP_KEY = 1 << 21, VOLUME_DOWN_KEY = 1 << 22, MUTE_KEY = 1 << 23, MIC_MUTE_KEY = 1 << 24,
     RUNNER_F2_KEY = 1 << 25, CONTROL_KEY = 1 << 26, DOWN_KEY = 1 << 27, SCREENSHOT_KEY = 1 << 28,
+    // KWin's Meta+PgUp maximize and Meta+PgDown minimize (one bit, told apart by keycode), Meta+Backspace restore.
+    WINDOW_PAGE_KEY = 1 << 29, RESTORE_KEY = 1 << 30,
 };
 
 #define WORKSPACE_COUNT 5
@@ -172,6 +175,9 @@ static uint32_t shortcut_for_key(uint32_t keycode) {
     case KEY_RIGHT: return NEXT_DISPLAY_KEY;
     case KEY_LEFT: return PREVIOUS_DISPLAY_KEY;
     case KEY_F: return FULLSCREEN_KEY;
+    case KEY_PAGEUP: return WINDOW_PAGE_KEY;
+    case KEY_PAGEDOWN: return WINDOW_PAGE_KEY;
+    case KEY_BACKSPACE: return RESTORE_KEY;
     default: return 0;
     }
 }
@@ -297,6 +303,12 @@ struct server {
     struct form_factor *form_factor;
     struct auto_rotate *auto_rotate;
     struct wlr_scene_rect *snap_preview;
+    // Quick tiling (tiling.h): kwinrc [Windows] settings, and the drag zone under the pointer with the time it
+    // appeared, for KWin's wait at an edge that borders another display.
+    struct tiling_config tiling;
+    struct tiling_drag_zone snap_zone;
+    uint64_t snap_zone_since_ms;
+    struct wl_event_source *snap_delay_timer;
     bool showing_desktop;
     struct nightlight_config nightlight_config;
     struct nightlight_schedule nightlight_schedule;
@@ -528,8 +540,9 @@ struct window {
     bool hidden_by_show_desktop;
     bool resize_ending;
     bool maximized, fullscreen, minimized;
-    // Half-screen tile: -1 left, 1 right, 0 none. `restored` holds the floating box.
-    int tiled;
+    // Quick tile (tiling.h): a half or quarter of the work area as KWin's QuickTileFlag bits, TILE_NONE when
+    // floating or maximized. `restored` holds the floating box.
+    uint32_t tile_mode;
     bool fullscreen_moved;
     struct wlr_foreign_toplevel_handle_v1 *task;
     struct wl_listener map, unmap, commit, destroy, request_maximize, request_fullscreen, request_move;
@@ -810,7 +823,7 @@ static void arrange_layers(struct server *server) {
     }
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        if (window->maximized || window->fullscreen) {
+        if (window->maximized || window->fullscreen || window->tile_mode) {
             update_window_area(window);
         }
     }
@@ -3831,7 +3844,7 @@ static void recover_floating_windows(struct server *server) {
     }
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        if (!window->maximized && !window->fullscreen && !place_shell_applet_popup(window)) {
+        if (!window->maximized && !window->fullscreen && !window->tile_mode && !place_shell_applet_popup(window)) {
             recover_floating_window(window);
         }
     }
@@ -3844,6 +3857,13 @@ static void configure_window_on_output(struct window *window, struct output *out
     }
     if (area.width <= 0 || area.height <= 0) {
         return;
+    }
+    if (window->tile_mode && !window->fullscreen && !window->maximized) {
+        struct tile_box tile;
+        if (!tiling_geometry(window->tile_mode, (struct tile_box){area.x, area.y, area.width, area.height}, &tile)) {
+            return;
+        }
+        area = (struct wlr_box){tile.x, tile.y, tile.width, tile.height};
     }
     struct wlr_box previous = window->configured_area;
     if (previous.x == area.x && previous.y == area.y
@@ -3921,6 +3941,8 @@ static struct output *next_window_display(struct server *server, struct output *
     return target ? output_for(server, target->output) : NULL;
 }
 
+static void tile_window_on(struct window *window, uint32_t mode, struct output *target);
+
 static void move_window_to_display(struct window *window, bool backwards) {
     struct server *server = window->server;
     const struct wlr_scene_node *node = &window->tree->node;
@@ -3929,6 +3951,11 @@ static void move_window_to_display(struct window *window, bool backwards) {
     if (!target) return;
     if (server->grabbed_window == window) finish_window_grab(server);
     window->resize_anchor_edges = WLR_EDGE_NONE;
+    if (window->tile_mode && !window->fullscreen && !window->maximized) {
+        // A tiled window keeps its tile on the other display, as KWin's Window::sendToOutput does.
+        tile_window_on(window, window->tile_mode, target);
+        return;
+    }
     const bool has_restore = window->maximized || window->fullscreen;
     struct wlr_box floating = has_restore ? window->restored : window_layout_box(window);
     struct wlr_box area = target->usable;
@@ -4012,10 +4039,10 @@ static void maximize_window(struct window *window, bool maximize) {
             if (window->server->grabbed_window == window) {
                 finish_window_grab(window->server);
             }
-            if (!window->tiled) {
+            if (!window->tile_mode) {
                 remember_floating_window(window);
             }
-            window->tiled = 0;
+            window->tile_mode = TILE_NONE;
             window->configured_area = (struct wlr_box){0};
             update_window_area(window);
         } else {
@@ -4026,21 +4053,23 @@ static void maximize_window(struct window *window, bool maximize) {
     sync_taskbar_window(window);
 }
 
-// Super+Left and Super+Right fill the left or right half of the display the
-// window is on; the opposite key (or Super+Down) puts it back where it floated.
-static void tile_window_on(struct window *window, int side, struct output *target) {
+// Quick tiles as KWin sets them (tiling.h): a half or quarter of the display's work area. `target` names the
+// display; NULL keeps the one the window is on. TILE_NONE puts a tiled window back where it floated.
+static void tile_window_on(struct window *window, uint32_t mode, struct output *target) {
     if (window->fullscreen) {
         return;
     }
-    if (side == 0) {
-        if (window->tiled) {
-            window->tiled = 0;
+    mode = tiling_sanitize(mode);
+    if (mode == TILE_NONE) {
+        if (window->tile_mode) {
+            window->tile_mode = TILE_NONE;
+            window->configured_area = (struct wlr_box){0};
             restore_floating_window(window);
             sync_taskbar_window(window);
         }
         return;
     }
-    if (window->tiled == side) {
+    if (window->tile_mode == mode && !target) {
         return;
     }
     struct server *server = window->server;
@@ -4054,22 +4083,91 @@ static void tile_window_on(struct window *window, int side, struct output *targe
         // Leaving maximize keeps the remembered floating box.
         window->maximized = false;
         window->ops->set_maximized(window, false);
-    } else if (!window->tiled) {
+    } else if (!window->tile_mode) {
+        // Window::handleQuickTileShortcut: only a window leaving floating stores its box.
         remember_floating_window(window);
     }
-    const struct wlr_box area = output->usable;
-    const int half = area.width / 2;
-    const int x = side < 0 ? area.x : area.x + half;
-    const int width = side < 0 ? half : area.width - half;
-    window->tiled = side;
+    window->tile_mode = mode;
     window->resize_anchor_edges = WLR_EDGE_NONE;
-    position_window(window, x, area.y);
-    window->ops->request_size(window, width, area.height);
+    window->configured_area = (struct wlr_box){0};
+    configure_window_on_output(window, output);
     sync_taskbar_window(window);
 }
 
-static void tile_window(struct window *window, int side) {
-    tile_window_on(window, side, NULL);
+#define TILING_MAX_DISPLAYS 16
+
+// Meta+Left/Right/Up/Down (KWin's "Window Quick Tile ..." shortcuts): Window::handleQuickTileShortcut through
+// tiling_shortcut, including moving to the next display when the window is already on that side.
+static void quick_tile_shortcut(struct window *window, uint32_t requested) {
+    struct server *server = window->server;
+    if (window->fullscreen || !window->surface->mapped) {
+        return;
+    }
+    const struct wlr_box box = window_layout_box(window);
+    struct output *output = usable_window_output(server, box.x + box.width / 2.0, box.y + box.height / 2.0);
+    if (!output) {
+        return;
+    }
+    struct output *outputs[TILING_MAX_DISPLAYS];
+    struct tile_box boxes[TILING_MAX_DISPLAYS];
+    size_t count = 0, reference = TILING_MAX_DISPLAYS;
+    struct output *candidate;
+    wl_list_for_each(candidate, &server->outputs, link) {
+        if (count == TILING_MAX_DISPLAYS) break;
+        if (!candidate->handle->enabled || candidate->usable.width <= 0 || candidate->usable.height <= 0) continue;
+        struct wlr_box bounds;
+        wlr_output_layout_get_box(server->layout, candidate->handle, &bounds);
+        if (bounds.width <= 0 || bounds.height <= 0) continue;
+        if (candidate == output) reference = count;
+        outputs[count] = candidate;
+        boxes[count++] = (struct tile_box){bounds.x, bounds.y, bounds.width, bounds.height};
+    }
+    if (reference == TILING_MAX_DISPLAYS) {
+        return;
+    }
+    struct tiling_shortcut_input input = {
+        .requested = requested, .current = window->tile_mode, .maximized = window->maximized,
+    };
+    size_t next[4];
+    for (int direction = TILING_WEST; direction <= TILING_SOUTH; direction++) {
+        next[direction] = tiling_next_display(boxes, count, reference, direction);
+        input.has_display[direction] = next[direction] != reference;
+    }
+    const struct tiling_shortcut_result result = tiling_shortcut(&input);
+    size_t target = reference;
+    if (result.move_horizontal) {
+        target = next[result.move_horizontal < 0 ? TILING_WEST : TILING_EAST];
+    }
+    if (result.move_vertical) {
+        // As KWin does, the vertical neighbour is looked up from the display already chosen.
+        target = tiling_next_display(boxes, count, target, result.move_vertical < 0 ? TILING_NORTH : TILING_SOUTH);
+    }
+    if (result.mode == window->tile_mode && target == reference) {
+        return;
+    }
+    if (result.mode == TILE_NONE) {
+        tile_window_on(window, TILE_NONE, NULL);
+    } else {
+        tile_window_on(window, result.mode, target == reference ? NULL : outputs[target]);
+    }
+    wlr_log(WLR_DEBUG, "Quick tile %s on %s", tiling_mode_name(window->tile_mode), outputs[target]->handle->name);
+}
+
+static void fullscreen_window(struct window *window, bool fullscreen);
+
+// Meta+Backspace (KWin's "Window Restore", Options::UntileOrRestoreOp): leave fullscreen, else leave the tile,
+// else leave maximize; then raise and focus the window.
+static void untile_or_restore_window(struct window *window) {
+    if (window->fullscreen) {
+        fullscreen_window(window, false);
+    } else if (window->tile_mode) {
+        tile_window_on(window, TILE_NONE, NULL);
+    } else if (window->maximized) {
+        maximize_window(window, false);
+    }
+    if (window_visible(window)) {
+        focus_window(window->server, window);
+    }
 }
 
 // Configure the requested startup state before the client allocates its first buffer.
@@ -4172,9 +4270,10 @@ static bool begin_window_grab(struct window *window, struct wlr_seat_client *sea
         return false;
     }
     server->grabbed_window = window;
-    const bool was_tiled = window->tiled != 0;
+    const bool was_tiled = window->tile_mode != TILE_NONE;
     const struct wlr_box tiled_box = window_layout_box(window);
-    window->tiled = 0;
+    window->tile_mode = TILE_NONE;
+    window->configured_area = (struct wlr_box){0};
     window->resize_anchor_edges = WLR_EDGE_NONE;
     window->resize_ending = false;
     server->move_offset_x = server->cursor->x - window->tree->node.x;
@@ -5534,13 +5633,19 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
     }
     const bool close_window = (shortcut == CLOSE_KEY && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT))
         || (shortcut == ALT_CLOSE_KEY && modifiers == WLR_MODIFIER_ALT);
-    const bool maximize = shortcut == MAXIMIZE_KEY && modifiers == WLR_MODIFIER_LOGO;
-    const bool fullscreen = shortcut == FULLSCREEN_KEY && modifiers == WLR_MODIFIER_LOGO;
-    const bool tile = (shortcut == PREVIOUS_DISPLAY_KEY || shortcut == NEXT_DISPLAY_KEY || shortcut == DOWN_KEY)
+    // Window keys as KWin binds them (useractions.cpp): Meta+arrows quick tile, Meta+PgUp maximize, Meta+PgDown
+    // minimize, Meta+Backspace untile or restore. MAXIMIZE_KEY is the Up arrow.
+    const bool maximize = shortcut == WINDOW_PAGE_KEY && event->keycode == KEY_PAGEUP && modifiers == WLR_MODIFIER_LOGO;
+    const bool minimize_window_key = shortcut == WINDOW_PAGE_KEY && event->keycode == KEY_PAGEDOWN
         && modifiers == WLR_MODIFIER_LOGO;
+    const bool restore_window_key = shortcut == RESTORE_KEY && modifiers == WLR_MODIFIER_LOGO;
+    const bool fullscreen = shortcut == FULLSCREEN_KEY && modifiers == WLR_MODIFIER_LOGO;
+    const bool tile = (shortcut == PREVIOUS_DISPLAY_KEY || shortcut == NEXT_DISPLAY_KEY || shortcut == DOWN_KEY
+            || shortcut == MAXIMIZE_KEY) && modifiers == WLR_MODIFIER_LOGO;
     const bool move_display = (shortcut == NEXT_DISPLAY_KEY || shortcut == PREVIOUS_DISPLAY_KEY) && modifiers == (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT);
     if (!server->locked && ((switch_window && can_navigate) ||
-            (!server->focused_layer && (close_window || maximize || fullscreen || move_display || tile)))) {
+            (!server->focused_layer && (close_window || maximize || fullscreen || move_display || tile
+                || minimize_window_key || restore_window_key)))) {
         device->swallowed_shortcuts |= shortcut;
         struct window *current = switch_window ? next_workspace_window(server, &server->mapped_windows)
             : keyboard_focused_window(server);
@@ -5550,19 +5655,12 @@ static bool keyboard_shortcut(struct device *device, struct wlr_keyboard *keyboa
         if (close_window) {
             current->ops->request_close(current);
         } else if (tile) {
-            if (shortcut == DOWN_KEY) {
-                if (current->maximized) {
-                    maximize_window(current, false);
-                } else if (current->tiled) {
-                    tile_window(current, 0);
-                } else {
-                    minimize_window(current);
-                }
-            } else if (current->tiled == (shortcut == NEXT_DISPLAY_KEY ? -1 : 1)) {
-                tile_window(current, 0);
-            } else {
-                tile_window(current, shortcut == NEXT_DISPLAY_KEY ? 1 : -1);
-            }
+            quick_tile_shortcut(current, shortcut == PREVIOUS_DISPLAY_KEY ? TILE_LEFT
+                : shortcut == NEXT_DISPLAY_KEY ? TILE_RIGHT : shortcut == MAXIMIZE_KEY ? TILE_TOP : TILE_BOTTOM);
+        } else if (minimize_window_key) {
+            minimize_window(current);
+        } else if (restore_window_key) {
+            untile_or_restore_window(current);
         } else if (maximize) {
             maximize_window(current, !current->maximized);
         } else if (move_display) {
@@ -6659,34 +6757,72 @@ static void cursor_absolute_motion(struct wl_listener *listener, void *data) {
     pointer_motion(server, event->time_msec);
 }
 
-// Dropping a window on a screen edge, as in Plasma: the left or right edge
-// tiles it to that half, the top edge maximizes it. The edge is the outer
-// few pixels of the display's usable area under the pointer. While the window
-// is dragged, a translucent rectangle shows where it would go.
-#define SNAP_EDGE_PX 8
+// Dropping a window on a screen edge, as KWin does (Window::checkQuickTilingMaximizationZones through
+// tiling_drag_zone): near the left or right of the work area gives that half, near a corner the quarter, the
+// top edge maximizes. Where the edge borders another display KWin waits 250 ms first, so a window can still be
+// dragged across. While the window is dragged, a translucent rectangle shows where it would go.
+static bool other_output_at(struct server *server, const struct output *self, double x, double y) {
+    struct wlr_output *at = wlr_output_layout_output_at(server->layout, x, y);
+    return at && at != self->handle;
+}
 
-enum snap_zone { SNAP_NONE, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP };
-
-static enum snap_zone snap_zone_at_pointer(struct server *server, struct output **output_out) {
+static struct tiling_drag_zone snap_zone_at_pointer(struct server *server, struct output **output_out) {
+    const struct tiling_drag_zone none = {0};
     struct window *window = server->grabbed_window;
     if (!window || server->resize_edges || window->fullscreen || window->maximized || !window->surface->mapped
             || window->workspace != server->workspace) {
-        return SNAP_NONE;
+        return none;
     }
-    struct output *output = usable_window_output(server, server->cursor->x, server->cursor->y);
-    if (!output || output->usable.width <= 0 || output->usable.height <= 0) {
-        return SNAP_NONE;
-    }
-    const struct wlr_box area = output->usable;
     const double x = server->cursor->x, y = server->cursor->y;
-    if (x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height) {
-        return SNAP_NONE;
+    struct output *output = output_for(server, wlr_output_layout_output_at(server->layout, x, y));
+    if (!output || !output->handle->enabled || output->usable.width <= 0 || output->usable.height <= 0) {
+        return none;
     }
+    struct wlr_box bounds;
+    wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+    const struct wlr_box area = output->usable;
+    const struct tiling_drag_input input = {
+        .display = {bounds.x, bounds.y, bounds.width, bounds.height},
+        .area = {area.x, area.y, area.width, area.height},
+        .x = x, .y = y,
+        .maximizable = window->ops->set_maximized != NULL,
+        .display_left = other_output_at(server, output, area.x - 1, y),
+        .display_right = other_output_at(server, output, area.x + area.width, y),
+        .display_above = other_output_at(server, output, x, area.y - 1),
+    };
     *output_out = output;
-    if (x < area.x + SNAP_EDGE_PX) return SNAP_LEFT;
-    if (x >= area.x + area.width - SNAP_EDGE_PX) return SNAP_RIGHT;
-    if (y < area.y + SNAP_EDGE_PX && window->ops->set_maximized) return SNAP_TOP;
-    return SNAP_NONE;
+    return tiling_drag_zone(&server->tiling, &input);
+}
+
+static int snap_delay_elapsed(void *data) {
+    struct server *server = data;
+    if (server->grabbed_window) {
+        update_snap_preview(server);
+    }
+    return 0;
+}
+
+// The zone under the pointer once KWin's wait at an inner edge has passed; TILE_NONE and no maximize until then.
+static struct tiling_drag_zone settled_snap_zone(struct server *server, struct output **output_out) {
+    const struct tiling_drag_zone zone = snap_zone_at_pointer(server, output_out);
+    const uint64_t now = activity_clock_ms();
+    if (zone.mode != server->snap_zone.mode || zone.maximize != server->snap_zone.maximize) {
+        server->snap_zone = zone;
+        server->snap_zone_since_ms = now;
+        if (zone.inner_border && (zone.mode || zone.maximize)) {
+            if (!server->snap_delay_timer) {
+                server->snap_delay_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+                    snap_delay_elapsed, server);
+            }
+            if (server->snap_delay_timer) {
+                wl_event_source_timer_update(server->snap_delay_timer, TILING_INNER_BORDER_DELAY_MS + 1);
+            }
+        }
+    }
+    if (zone.inner_border && now - server->snap_zone_since_ms < TILING_INNER_BORDER_DELAY_MS) {
+        return (struct tiling_drag_zone){0};
+    }
+    return zone;
 }
 
 static void hide_snap_preview(struct server *server) {
@@ -6697,8 +6833,10 @@ static void hide_snap_preview(struct server *server) {
 
 static void update_snap_preview(struct server *server) {
     struct output *output = NULL;
-    const enum snap_zone zone = snap_zone_at_pointer(server, &output);
-    if (zone == SNAP_NONE) {
+    const struct tiling_drag_zone zone = settled_snap_zone(server, &output);
+    const struct wlr_box area = output ? output->usable : (struct wlr_box){0};
+    struct tile_box box = {area.x, area.y, area.width, area.height};
+    if ((!zone.maximize && !tiling_geometry(zone.mode, box, &box)) || !output) {
         hide_snap_preview(server);
         return;
     }
@@ -6709,12 +6847,8 @@ static void update_snap_preview(struct server *server) {
             return;
         }
     }
-    const struct wlr_box area = output->usable;
-    const int half = area.width / 2;
-    const int x = zone == SNAP_RIGHT ? area.x + half : area.x;
-    const int width = zone == SNAP_TOP ? area.width : zone == SNAP_RIGHT ? area.width - half : half;
-    wlr_scene_node_set_position(&server->snap_preview->node, x, area.y);
-    wlr_scene_rect_set_size(server->snap_preview, width, area.height);
+    wlr_scene_node_set_position(&server->snap_preview->node, box.x, box.y);
+    wlr_scene_rect_set_size(server->snap_preview, box.width, box.height);
     wlr_scene_node_set_enabled(&server->snap_preview->node, true);
 }
 
@@ -6722,12 +6856,14 @@ static void snap_released_window(struct server *server) {
     struct window *window = server->grabbed_window;
     hide_snap_preview(server);
     struct output *output = NULL;
-    const enum snap_zone zone = snap_zone_at_pointer(server, &output);
-    if (zone == SNAP_LEFT) {
-        tile_window_on(window, -1, output);
-    } else if (zone == SNAP_RIGHT) {
-        tile_window_on(window, 1, output);
-    } else if (zone == SNAP_TOP) {
+    const struct tiling_drag_zone zone = settled_snap_zone(server, &output);
+    server->snap_zone = (struct tiling_drag_zone){0};
+    if (!output) {
+        return;
+    }
+    if (zone.mode) {
+        tile_window_on(window, zone.mode, output);
+    } else if (zone.maximize) {
         const struct wlr_box box = window_layout_box(window);
         position_window(window, output->usable.x + (output->usable.width - box.width) / 2, output->usable.y);
         maximize_window(window, true);
@@ -8419,8 +8555,32 @@ static void facade_nightlight_schedule(void *data, const struct nightlight_sched
 
 static uint32_t saved_tablet_mode_override(void);
 
+// Window policy settings from kwinrc (piece E of tracker #1017): read at start and on org.kde.KWin.reconfigure,
+// which KDE's Window Behavior and Screen Edges pages call after saving.
+static char *read_kwinrc_text(void) {
+    char path[PATH_MAX];
+    if (!kconfig_config_path("kwinrc", path, sizeof(path))) return NULL;
+    FILE *file = fopen(path, "r");
+    if (!file) return NULL;
+    const size_t limit = 256 * 1024;
+    char *text = calloc(1, limit + 1);
+    if (text) {
+        const size_t length = fread(text, 1, limit, file);
+        text[length] = '\0';
+    }
+    fclose(file);
+    return text;
+}
+
+static void window_policy_reload(struct server *server) {
+    char *kwinrc = read_kwinrc_text();
+    tiling_config_from_kwinrc(kwinrc, &server->tiling);
+    free(kwinrc);
+}
+
 static void facade_reconfigure(void *data) {
     struct server *server = data;
+    window_policy_reload(server);
     if (server->form_factor) {
         form_factor_load_override(server->form_factor, saved_tablet_mode_override());
     }
@@ -8693,6 +8853,7 @@ static void launch_track_child(void *data, pid_t pid) {
 
 int main(int argc, char *argv[]) {
     struct server server = {.compartment_socket = -1};
+    tiling_config_defaults(&server.tiling);
     int lock_fd = -1;
     bool help = argc == 2 && strcmp(argv[1], "--help") == 0;
     if (help || !parse_options(&server, &lock_fd, argc, argv)) {
@@ -8967,6 +9128,7 @@ int main(int argc, char *argv[]) {
         };
         server.kwin_facade = kwin_facade_create(wl_display_get_event_loop(server.display), &facade_callbacks);
         nightlight_reload(&server);
+        window_policy_reload(&server);
         server.nightlight_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.display), nightlight_tick, &server);
         if (server.nightlight_timer) {
             wl_event_source_timer_update(server.nightlight_timer, 1000);
@@ -9282,6 +9444,9 @@ cleanup:
     }
     virtual_keyboard_destroy(server.virtual_keyboard);
     server.virtual_keyboard = NULL;
+    if (server.snap_delay_timer) {
+        wl_event_source_remove(server.snap_delay_timer);
+    }
     if (server.nightlight_timer) {
         wl_event_source_remove(server.nightlight_timer);
     }
