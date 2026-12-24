@@ -4,6 +4,7 @@
 #include <stdbool.h>
 
 #include <wayland-server-core.h>
+#include <wlr/util/box.h>
 
 #include "effects.h"
 
@@ -38,3 +39,18 @@ void blur_manager_destroy(struct blur_manager *manager);
 void blur_manager_output_frame(struct blur_manager *manager, struct wlr_output *output);
 // Settings or loaded effects changed: redraw every background.
 void blur_manager_refresh(struct blur_manager *manager);
+
+// A blurred copy of what one scene subtree (`source`, such as the desktop layer) shows on
+// `output` inside `box` (layout coordinates), drawn as a scene buffer in `parent` that takes no
+// input. blur_manager_output_frame keeps it current, redrawing only when that subtree changes.
+// Uses [Effect-blur] BlurStrength, NoiseStrength and Saturation, or `strength` (1..15) when
+// above 0. The source is drawn even while it is hidden, so the overview can show the wallpaper
+// under full-screen windows. Never sent to a client. NULL when the blur effect is unloaded or
+// the renderer isn't GLES2; if blur is unloaded later the backdrop hides itself. Destroy it
+// before or after the manager; after its parent, source or output goes it shows nothing.
+struct wlr_scene_tree;
+struct wlr_scene_node;
+struct blur_backdrop;
+struct blur_backdrop *blur_backdrop_create(struct blur_manager *manager, struct wlr_scene_tree *parent,
+    struct wlr_scene_node *source, struct wlr_output *output, struct wlr_box box, int strength);
+void blur_backdrop_destroy(struct blur_backdrop *backdrop);

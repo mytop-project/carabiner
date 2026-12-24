@@ -66,3 +66,11 @@ on the titlebar asks for the window menu.
 - The image is `image_width x image_height` pixels drawn at `scale`; it is shown at that size divided by the
   scale. Sides over `RDP_MAX_TOOLTIP_SIDE` and fds that can shrink are refused.
 
+
+## Touch and pens (carabiner side)
+- Touch follows KWin's `DecorationEventFilter::touchDown/touchMotion/touchUp`: the first finger on a frame is a
+  hover move to it and a left press; its motion is pointer motion (a drag past the drag distance moves or resizes);
+  lifting is a left release and a leave. Fingers that land while it is down are swallowed. A cancelled finger is
+  released away from every button, so it clicks nothing. The helper sees ordinary `RDP_POINTER` messages.
+- Pens follow `tabletToolEvent`: proximity and motion are pointer motion, the tip is the left button, leaving
+  proximity is a leave.

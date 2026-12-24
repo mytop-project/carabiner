@@ -37,6 +37,15 @@ struct blur_params {
     pixman_region32_t region;    // surface-local
 };
 
+// The offscreen buffers one blurred picture is drawn with.
+struct blur_canvas {
+    struct wlr_buffer *target;
+    int target_width, target_height;
+    struct wlr_buffer *levels[MAX_LEVELS];
+    struct wlr_texture *level_textures[MAX_LEVELS];
+    int level_width[MAX_LEVELS], level_height[MAX_LEVELS];
+};
+
 struct blur_surface {
     struct wl_list link;
     struct blur_manager *manager;
@@ -54,11 +63,24 @@ struct blur_surface {
     struct wl_listener surface_node_destroy;
     struct wlr_scene_buffer *node;           // our background, just under the surface
     struct wl_listener node_destroy;
-    struct wlr_buffer *target;
-    int target_width, target_height;
-    struct wlr_buffer *levels[MAX_LEVELS];
-    struct wlr_texture *level_textures[MAX_LEVELS];
-    int level_width[MAX_LEVELS], level_height[MAX_LEVELS];
+    struct blur_canvas canvas;
+    uint64_t hash;
+    bool dirty;
+};
+
+// A blurred copy of one scene subtree for the compositor's own use (blur_backdrop_create).
+struct blur_backdrop {
+    struct wl_list link;       // blur_manager.backdrops
+    struct blur_manager *manager;   // NULL once the manager is gone
+    struct wlr_scene_node *source;
+    struct wl_listener source_destroy;
+    struct wlr_output *output;
+    struct wl_listener output_destroy;
+    struct wlr_scene_buffer *node;
+    struct wl_listener node_destroy;
+    struct wlr_box box;        // layout coordinates
+    int strength;              // 0: BlurStrength
+    struct blur_canvas canvas;
     uint64_t hash;
     bool dirty;
 };
@@ -80,19 +102,23 @@ struct blur_manager {
     struct blur_host host;
     struct wl_global *blur_global, *contrast_global;
     struct wl_list surfaces;   // blur_surface.link
+    struct wl_list backdrops;  // blur_backdrop.link
     struct gl_programs gl;     // 2D textures only; others skip blur
 };
 
 /* --- Surfaces ----------------------------------------------------------- */
 
-static void drop_buffers(struct blur_surface *entry) {
+static void drop_canvas(struct blur_canvas *canvas) {
     for (int i = 0; i < MAX_LEVELS; i++) {
-        if (entry->level_textures[i]) wlr_texture_destroy(entry->level_textures[i]);
-        if (entry->levels[i]) wlr_buffer_drop(entry->levels[i]);
-        entry->level_textures[i] = NULL;
-        entry->levels[i] = NULL;
-        entry->level_width[i] = entry->level_height[i] = 0;
+        if (canvas->level_textures[i]) wlr_texture_destroy(canvas->level_textures[i]);
+        if (canvas->levels[i]) wlr_buffer_drop(canvas->levels[i]);
+        canvas->level_textures[i] = NULL;
+        canvas->levels[i] = NULL;
+        canvas->level_width[i] = canvas->level_height[i] = 0;
     }
+    if (canvas->target) wlr_buffer_drop(canvas->target);
+    canvas->target = NULL;
+    canvas->target_width = canvas->target_height = 0;
 }
 
 static void hide_background(struct blur_surface *entry) {
@@ -108,12 +134,7 @@ static void destroy_background(struct blur_surface *entry) {
         wlr_scene_node_destroy(&entry->node->node);
         entry->node = NULL;
     }
-    if (entry->target) {
-        wlr_buffer_drop(entry->target);
-        entry->target = NULL;
-    }
-    entry->target_width = entry->target_height = 0;
-    drop_buffers(entry);
+    drop_canvas(&entry->canvas);
     entry->hash = 0;
 }
 
@@ -432,6 +453,7 @@ struct blur_manager *blur_manager_create(struct wl_display *display, struct wlr_
     manager->scene = scene;
     if (host) manager->host = *host;
     wl_list_init(&manager->surfaces);
+    wl_list_init(&manager->backdrops);
     manager->blur_global = wl_global_create(display, &org_kde_kwin_blur_manager_interface, BLUR_VERSION, manager,
         blur_manager_bind);
     manager->contrast_global = wl_global_create(display, &org_kde_kwin_contrast_manager_interface,
@@ -449,6 +471,14 @@ void blur_manager_destroy(struct blur_manager *manager) {
     wl_list_for_each_safe(entry, next, &manager->surfaces, link) {
         entry_free(entry);
     }
+    // The overview may still hold backdrops; they become empty shells it frees later.
+    struct blur_backdrop *backdrop, *next_backdrop;
+    wl_list_for_each_safe(backdrop, next_backdrop, &manager->backdrops, link) {
+        drop_canvas(&backdrop->canvas);
+        wl_list_remove(&backdrop->link);
+        wl_list_init(&backdrop->link);
+        backdrop->manager = NULL;
+    }
     if (manager->blur_global) wl_global_destroy(manager->blur_global);
     if (manager->contrast_global) wl_global_destroy(manager->contrast_global);
     free(manager);
@@ -460,6 +490,11 @@ void blur_manager_refresh(struct blur_manager *manager) {
     wl_list_for_each(entry, &manager->surfaces, link) {
         entry->hash = 0;
         entry->dirty = true;
+    }
+    struct blur_backdrop *backdrop;
+    wl_list_for_each(backdrop, &manager->backdrops, link) {
+        backdrop->hash = 0;
+        backdrop->dirty = true;
     }
 }
 
@@ -740,7 +775,7 @@ static bool kawase_pass(struct blur_manager *manager, unsigned int program, int 
 
 #endif
 
-static bool ensure_level(struct blur_manager *manager, struct blur_surface *entry, int index, int width, int height,
+static bool ensure_level(struct blur_manager *manager, struct blur_canvas *entry, int index, int width, int height,
         const struct wlr_drm_format *format) {
     if (entry->levels[index] && entry->level_width[index] == width && entry->level_height[index] == height) {
         return true;
@@ -761,17 +796,28 @@ static bool ensure_level(struct blur_manager *manager, struct blur_surface *entr
     return true;
 }
 
-// Draws the background for `entry` covering `area` (layout coordinates, the surface's region
+// What render_background draws from and with.
+struct blur_job {
+    struct wlr_scene_node *root;   // walk the scene from here...
+    struct wlr_scene_node *stop;   // ...up to this node (NULL: the whole subtree)
+    int strength;                  // 0: BlurStrength from the settings
+    const struct blur_surface *look;   // contrast and frost from this surface, or NULL
+};
+
+// Draws a background into `canvas` covering `area` (layout coordinates, the surface's region
 // bounds) at `scale`, reading from `capture` (area plus margin, clipped to the output).
-static bool render_background(struct blur_manager *manager, struct blur_surface *entry, struct wlr_output *output,
-        struct wlr_box area, struct wlr_box capture, double scale, const pixman_region32_t *mask,
-        bool do_blur, bool do_contrast) {
+static bool render_background(struct blur_manager *manager, struct blur_canvas *entry, const struct blur_job *job,
+        struct wlr_output *output, struct wlr_box area, struct wlr_box capture, double scale,
+        const pixman_region32_t *mask, bool do_blur, bool do_contrast) {
 #ifdef MYTOP_HAVE_GLES
+    static const float no_frost[4] = {0, 0, 0, 0};
+    const float *frost = job->look ? job->look->frost : no_frost;
+    if (!job->look) do_contrast = false;
     if (!output->swapchain) return false;
     const struct wlr_drm_format *format = &output->swapchain->format;
     const struct effects_config *config = manager->host.config ? manager->host.config(manager->host.data) : NULL;
     struct effects_blur_params params = {1, 1.5f, 10};
-    effects_blur_params(config ? config->blur_strength : 15, &params);
+    effects_blur_params(job->strength > 0 ? job->strength : config ? config->blur_strength : 15, &params);
     const int levels = do_blur ? (params.iterations < MAX_LEVELS - 1 ? params.iterations : MAX_LEVELS - 1) : 0;
 
     int width = (int)lround(capture.width * scale), height = (int)lround(capture.height * scale);
@@ -802,9 +848,9 @@ static bool render_background(struct blur_manager *manager, struct blur_surface 
         .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
     });
     struct walk walk = {
-        .stop = &entry->node->node, .area = capture, .pass = pass, .renderer = manager->renderer, .scale = scale,
+        .stop = job->stop, .area = capture, .pass = pass, .renderer = manager->renderer, .scale = scale,
     };
-    walk_node(&walk, &manager->scene->tree.node);
+    walk_node(&walk, job->root);
     if (!wlr_render_pass_submit(pass)) return false;
 
     // 2. Blur and recolour in wlroots' GL context.
@@ -829,7 +875,8 @@ static bool render_background(struct blur_manager *manager, struct blur_surface 
         if (ok) {
             float matrix[9], offset[3] = {0, 0, 0};
             if (do_contrast) {
-                effects_contrast_matrix(entry->contrast_value, entry->intensity, entry->saturation, matrix, offset);
+                effects_contrast_matrix(job->look->contrast_value, job->look->intensity, job->look->saturation,
+                    matrix, offset);
             } else {
                 effects_saturation_matrix(config ? config->blur_saturation / 100.0 : 1.5, matrix);
             }
@@ -859,8 +906,7 @@ static bool render_background(struct blur_manager *manager, struct blur_surface 
                 (float)(area.width / (double)capture.width), (float)(area.height / (double)capture.height));
             glUniformMatrix3fv(manager->gl.final_matrix, 1, GL_FALSE, columns);
             glUniform3f(manager->gl.final_offset, offset[0], offset[1], offset[2]);
-            glUniform4f(manager->gl.final_frost, entry->frost[0], entry->frost[1], entry->frost[2],
-                do_contrast ? entry->frost[3] : 0.0f);
+            glUniform4f(manager->gl.final_frost, frost[0], frost[1], frost[2], do_contrast ? frost[3] : 0.0f);
             glUniform1f(manager->gl.final_noise, do_blur && config ? (float)config->blur_noise / 255.0f : 0.0f);
             // Only the region the client asked for; the rest of the box stays clear.
             glEnable(GL_SCISSOR_TEST);
@@ -886,6 +932,7 @@ static bool render_background(struct blur_manager *manager, struct blur_surface 
 #else
     (void)manager;
     (void)entry;
+    (void)job;
     (void)output;
     (void)area;
     (void)capture;
@@ -1005,8 +1052,11 @@ static void update_entry(struct blur_manager *manager, struct blur_surface *entr
         pixman_region32_fini(&region);
         return;
     }
-    const bool drawn = render_background(manager, entry, output, area, capture, output->scale, &region,
-        do_blur, do_contrast);
+    const struct blur_job job = {
+        .root = &manager->scene->tree.node, .stop = &entry->node->node, .look = entry,
+    };
+    const bool drawn = render_background(manager, &entry->canvas, &job, output, area, capture, output->scale,
+        &region, do_blur, do_contrast);
     pixman_region32_fini(&region);
     entry->dirty = false;
     if (!drawn) {
@@ -1016,13 +1066,16 @@ static void update_entry(struct blur_manager *manager, struct blur_surface *entr
         return;
     }
     entry->hash = walk.hash;
-    wlr_scene_buffer_set_buffer_with_damage(entry->node, entry->target, NULL);
+    wlr_scene_buffer_set_buffer_with_damage(entry->node, entry->canvas.target, NULL);
     wlr_scene_buffer_set_dest_size(entry->node, area.width, area.height);
     wlr_scene_node_set_enabled(&entry->node->node, true);
 }
 
+static void update_backdrop(struct blur_manager *manager, struct blur_backdrop *backdrop, struct wlr_output *output,
+        struct wlr_box output_box);
+
 void blur_manager_output_frame(struct blur_manager *manager, struct wlr_output *output) {
-    if (!manager || !output || wl_list_empty(&manager->surfaces)) return;
+    if (!manager || !output || (wl_list_empty(&manager->surfaces) && wl_list_empty(&manager->backdrops))) return;
     if (!effects_gl_available(manager->renderer)) return;
     struct wlr_box output_box = {0};
     struct wlr_scene_output *view = wlr_scene_get_scene_output(manager->scene, output);
@@ -1034,4 +1087,144 @@ void blur_manager_output_frame(struct blur_manager *manager, struct wlr_output *
     wl_list_for_each_safe(entry, next, &manager->surfaces, link) {
         update_entry(manager, entry, output, output_box);
     }
+    struct blur_backdrop *backdrop, *next_backdrop;
+    wl_list_for_each_safe(backdrop, next_backdrop, &manager->backdrops, link) {
+        if (backdrop->output == output) update_backdrop(manager, backdrop, output, output_box);
+    }
+}
+
+/* --- Backdrops for the compositor's own views ---------------------------- */
+
+static void backdrop_hide(struct blur_backdrop *backdrop) {
+    if (backdrop->node) wlr_scene_node_set_enabled(&backdrop->node->node, false);
+    backdrop->hash = 0;
+}
+
+static void backdrop_node_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct blur_backdrop *backdrop = wl_container_of(listener, backdrop, node_destroy);
+    wl_list_remove(&backdrop->node_destroy.link);
+    wl_list_init(&backdrop->node_destroy.link);
+    backdrop->node = NULL;
+    backdrop->hash = 0;
+}
+
+static void backdrop_source_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct blur_backdrop *backdrop = wl_container_of(listener, backdrop, source_destroy);
+    wl_list_remove(&backdrop->source_destroy.link);
+    wl_list_init(&backdrop->source_destroy.link);
+    backdrop->source = NULL;
+    backdrop_hide(backdrop);
+}
+
+static void backdrop_output_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct blur_backdrop *backdrop = wl_container_of(listener, backdrop, output_destroy);
+    wl_list_remove(&backdrop->output_destroy.link);
+    wl_list_init(&backdrop->output_destroy.link);
+    backdrop->output = NULL;
+    backdrop_hide(backdrop);
+}
+
+static void update_backdrop(struct blur_manager *manager, struct blur_backdrop *backdrop, struct wlr_output *output,
+        struct wlr_box output_box) {
+    if (!backdrop->node || !backdrop->source || !loaded(manager, EFFECT_BLUR)) {
+        backdrop_hide(backdrop);
+        return;
+    }
+    struct wlr_box area;
+    if (!wlr_box_intersection(&area, &backdrop->box, &output_box)) {
+        backdrop_hide(backdrop);
+        return;
+    }
+    // Keep the picture at `box` in layout coordinates wherever its parent is.
+    int px = 0, py = 0;
+    if (backdrop->node->node.parent) wlr_scene_node_coords(&backdrop->node->node.parent->node, &px, &py);
+    wlr_scene_node_set_position(&backdrop->node->node, area.x - px, area.y - py);
+    const struct effects_config *config = manager->host.config ? manager->host.config(manager->host.data) : NULL;
+    const int strength = backdrop->strength > 0 ? backdrop->strength : config ? config->blur_strength : 15;
+    struct effects_blur_params params = {1, 1.5f, 10};
+    effects_blur_params(strength, &params);
+    struct wlr_box grown = {area.x - params.expand, area.y - params.expand, area.width + 2 * params.expand,
+        area.height + 2 * params.expand};
+    struct wlr_box capture;
+    if (!wlr_box_intersection(&capture, &grown, &output_box)) capture = area;
+
+    struct walk walk = {.stop = NULL, .area = capture};
+    walk.hash = mix(0x2b7e151628aed2a6ull, ((uint64_t)(uint32_t)area.x << 32) | (uint32_t)area.y);
+    walk.hash = mix(walk.hash, ((uint64_t)(uint32_t)area.width << 32) | (uint32_t)area.height);
+    walk.hash = mix(walk.hash, bits_of(output->scale));
+    walk.hash = mix(walk.hash, (uint64_t)(uint32_t)strength << 32 | (config ? (uint64_t)config->blur_noise << 16
+        | (uint64_t)(uint16_t)config->blur_saturation : 0));
+    // A hidden source (the desktop layer under a full-screen window) still shows in the backdrop.
+    const bool enabled = backdrop->source->enabled;
+    backdrop->source->enabled = true;
+    walk_node(&walk, backdrop->source);
+    if (walk.hash == backdrop->hash && !backdrop->dirty) {
+        backdrop->source->enabled = enabled;
+        wlr_scene_node_set_enabled(&backdrop->node->node, true);
+        return;
+    }
+    pixman_region32_t region;
+    pixman_region32_init_rect(&region, area.x, area.y, (unsigned)area.width, (unsigned)area.height);
+    const struct blur_job job = {.root = backdrop->source, .stop = NULL, .strength = strength, .look = NULL};
+    const bool drawn = render_background(manager, &backdrop->canvas, &job, output, area, capture, output->scale,
+        &region, true, false);
+    backdrop->source->enabled = enabled;
+    pixman_region32_fini(&region);
+    backdrop->dirty = false;
+    backdrop->hash = walk.hash;
+    if (!drawn) {
+        backdrop_hide(backdrop);
+        backdrop->hash = walk.hash;
+        return;
+    }
+    wlr_scene_buffer_set_buffer_with_damage(backdrop->node, backdrop->canvas.target, NULL);
+    wlr_scene_buffer_set_dest_size(backdrop->node, area.width, area.height);
+    wlr_scene_node_set_enabled(&backdrop->node->node, true);
+}
+
+struct blur_backdrop *blur_backdrop_create(struct blur_manager *manager, struct wlr_scene_tree *parent,
+        struct wlr_scene_node *source, struct wlr_output *output, struct wlr_box box, int strength) {
+    if (!manager || !parent || !source || !output || box.width <= 0 || box.height <= 0) return NULL;
+    if (!effects_gl_available(manager->renderer) || !loaded(manager, EFFECT_BLUR)) return NULL;
+    struct blur_backdrop *backdrop = calloc(1, sizeof(*backdrop));
+    if (!backdrop) return NULL;
+    backdrop->node = wlr_scene_buffer_create(parent, NULL);
+    if (!backdrop->node) {
+        free(backdrop);
+        return NULL;
+    }
+    backdrop->manager = manager;
+    backdrop->source = source;
+    backdrop->output = output;
+    backdrop->box = box;
+    backdrop->strength = strength > 15 ? 15 : strength;
+    backdrop->dirty = true;
+    backdrop->node->point_accepts_input = reject_input;
+    // Nothing to show until the first frame draws it.
+    wlr_scene_node_set_enabled(&backdrop->node->node, false);
+    backdrop->node_destroy.notify = backdrop_node_destroyed;
+    wl_signal_add(&backdrop->node->node.events.destroy, &backdrop->node_destroy);
+    backdrop->source_destroy.notify = backdrop_source_destroyed;
+    wl_signal_add(&source->events.destroy, &backdrop->source_destroy);
+    backdrop->output_destroy.notify = backdrop_output_destroyed;
+    wl_signal_add(&output->events.destroy, &backdrop->output_destroy);
+    wl_list_insert(&manager->backdrops, &backdrop->link);
+    wlr_output_schedule_frame(output);
+    return backdrop;
+}
+
+void blur_backdrop_destroy(struct blur_backdrop *backdrop) {
+    if (!backdrop) return;
+    wl_list_remove(&backdrop->source_destroy.link);
+    wl_list_remove(&backdrop->output_destroy.link);
+    if (backdrop->node) {
+        wl_list_remove(&backdrop->node_destroy.link);
+        wlr_scene_node_destroy(&backdrop->node->node);
+    }
+    drop_canvas(&backdrop->canvas);
+    wl_list_remove(&backdrop->link);
+    free(backdrop);
 }
