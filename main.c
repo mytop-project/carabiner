@@ -7060,7 +7060,18 @@ static bool open_overview(struct server *server, enum overview_mode mode) {
         if (!output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)) continue;
         struct wlr_box box;
         wlr_output_layout_get_box(server->layout, output->handle, &box);
-        outputs[output_count++] = (struct overview_output){.box = box, .scale = output->handle->scale};
+        struct overview_output *entry = &outputs[output_count++];
+        *entry = (struct overview_output){.box = box, .scale = output->handle->scale};
+        // The shell's wallpaper on this output, shown dimmed behind the overview.
+        struct layer *layer;
+        wl_list_for_each(layer, &server->layer_surfaces, link) {
+            struct wlr_surface *surface = layer->handle->surface;
+            if (layer->output != output || layer_of(layer) != BACKGROUND || !surface->mapped) continue;
+            entry->background = surface;
+            entry->background_box = (struct wlr_box){layer->scene->tree->node.x, layer->scene->tree->node.y,
+                surface->current.width, surface->current.height};
+            break;
+        }
     }
     struct window *focused = keyboard_focused_window(server);
     const char *app = focused ? focused->ops->get_identity(focused).app_id : NULL;
@@ -7096,6 +7107,13 @@ static void overview_close_window(void *data, void *handle) {
     (void)data;
     struct window *window = handle;
     window->ops->request_close(window);
+}
+
+static void send_window_to_workspace(struct window *window, unsigned workspace);
+
+static void overview_move_to_desktop(void *data, void *handle, unsigned desktop) {
+    (void)data;
+    send_window_to_workspace(handle, desktop);
 }
 
 static void overview_select_desktop(void *data, unsigned desktop, bool stay_open) {
@@ -12705,7 +12723,8 @@ int main(int argc, char *argv[]) {
 
     {
         const struct overview_callbacks overview_callbacks = {.data = &server, .activate = overview_activate,
-            .close_window = overview_close_window, .select_desktop = overview_select_desktop};
+            .close_window = overview_close_window, .select_desktop = overview_select_desktop,
+            .move_to_desktop = overview_move_to_desktop};
         server.overview = overview_create(wl_display_get_event_loop(server.display),
             server.layers[WINDOW_SWITCHER], &overview_callbacks);
     }

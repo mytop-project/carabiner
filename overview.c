@@ -44,6 +44,12 @@ struct slot {
     unsigned desktop;
     struct wlr_box hit;
     bool selectable; // reachable with the keyboard
+    struct window_thumbnail *thumb; // a window slot's picture, moved while it is dragged
+};
+
+struct background {
+    struct overview *overview;
+    bool gone;
 };
 
 struct overview {
@@ -65,6 +71,11 @@ struct overview {
     uint32_t pressed_button;
     bool pressed_background;
     bool navigated; // the arrow keys moved the selection: Space then activates, as in KDE's heap
+    // A window thumbnail pressed with the left button, and dragged once the pointer has moved far enough.
+    bool dragging;
+    double press_x, press_y;
+    struct wlr_box drag_origin;
+    struct background backgrounds[OVERVIEW_MAX_OUTPUTS];
     struct wl_event_source *idle;
 };
 
@@ -85,6 +96,11 @@ static bool contains_folded(const char *text, const char *needle) {
         if (j == n) return true;
     }
     return false;
+}
+
+bool overview_drag_started(double press_x, double press_y, double x, double y) {
+    const double dx = x - press_x, dy = y - press_y;
+    return dx * dx + dy * dy > 8.0 * 8.0;
 }
 
 bool overview_text_matches(const char *title, const char *app_id, const char *filter) {
@@ -167,6 +183,7 @@ static const float BACKDROP[4] = {0.075f, 0.082f, 0.090f, 1.0f};
 static const float DESKTOP_BACKGROUND[4] = {0.16f, 0.176f, 0.192f, 1.0f};
 static const float HIGHLIGHT_EDGE[4] = {0.239f, 0.682f, 0.914f, 1.0f};
 static const float HIGHLIGHT_FILL[4] = {0.0598f, 0.1705f, 0.2285f, 0.25f}; // premultiplied
+static const float WALLPAPER_DIM[4] = {0.0f, 0.0f, 0.0f, 0.55f};
 
 static bool overview_open_now(const struct overview *overview) {
     return overview->mode != OVERVIEW_CLOSED;
@@ -178,6 +195,7 @@ static void clear_scene(struct overview *overview) {
     overview->slot_count = 0;
     overview->pressed = SLOT_NONE;
     overview->pressed_background = false;
+    overview->dragging = false;
     if (overview->root) wlr_scene_node_destroy(&overview->root->node);
     overview->root = overview->frame = NULL;
 }
@@ -188,6 +206,12 @@ static struct wlr_box item_geometry(void *data) {
 }
 
 static void build_later(struct overview *overview);
+
+static void background_gone(void *data) {
+    struct background *background = data;
+    background->gone = true;
+    build_later(background->overview);
+}
 
 static void item_gone(void *data) {
     struct item *item = data;
@@ -287,7 +311,10 @@ static void add_desktop(struct overview *overview, size_t output, unsigned deskt
             cell.x + (int)lround((item->box.x - o->box.x) * s), cell.y + (int)lround((item->box.y - o->box.y) * s),
             (int)lround(item->box.width * s), (int)lround(item->box.height * s)}, cell);
         struct window_thumbnail *thumb = add_thumbnail(overview, overview->root, item, box);
-        if (thumb && windows) add_slot(overview, SLOT_WINDOW, k, desktop, window_thumbnail_box(thumb), false);
+        if (thumb && windows) {
+            struct slot *slot = add_slot(overview, SLOT_WINDOW, k, desktop, window_thumbnail_box(thumb), false);
+            if (slot) slot->thumb = thumb;
+        }
     }
 }
 
@@ -347,8 +374,9 @@ static void build_heap(struct overview *overview, size_t output, int top) {
         const int left = caption.x < drawn.x ? caption.x : drawn.x;
         const int right = caption.x + caption.width > drawn.x + drawn.width
             ? caption.x + caption.width : drawn.x + drawn.width;
-        add_slot(overview, SLOT_WINDOW, ids[i], item->desktop,
+        struct slot *slot = add_slot(overview, SLOT_WINDOW, ids[i], item->desktop,
             (struct wlr_box){left, drawn.y, right - left, caption.y + caption.height - drawn.y}, true);
+        if (slot) slot->thumb = thumb;
     }
 }
 
@@ -415,7 +443,22 @@ static void build(struct overview *overview) {
     overview->selected = SLOT_NONE;
     overview->root = wlr_scene_tree_create(overview->layer);
     if (!overview->root) return;
-    for (size_t i = 0; i < overview->output_count; i++) add_rect(overview->root, overview->outputs[i].box, BACKDROP);
+    for (size_t i = 0; i < overview->output_count; i++) {
+        const struct overview_output *o = &overview->outputs[i];
+        add_rect(overview->root, o->box, BACKDROP);
+        // The wallpaper, dimmed, from the shell's own buffers (blurred once piece F offers its blur here).
+        struct background *background = &overview->backgrounds[i];
+        if (o->background && !background->gone && overview->thumb_count < MAX_THUMBS) {
+            const struct window_thumbnail_source source = {
+                .surface = o->background, .gone = background_gone, .data = background};
+            struct window_thumbnail *thumb = window_thumbnail_create(overview->root, &source);
+            if (thumb) {
+                overview->thumbs[overview->thumb_count++] = thumb;
+                window_thumbnail_place(thumb, o->background_box, true);
+            }
+        }
+        add_rect(overview->root, o->box, WALLPAPER_DIM);
+    }
     // The selection frame sits under the thumbnails, so only its edge shows around them.
     overview->frame = wlr_scene_tree_create(overview->root);
     for (size_t i = 0; i < overview->output_count; i++) {
@@ -510,6 +553,9 @@ bool overview_open(struct overview *overview, enum overview_mode mode, const str
         overview_close(overview);
         return false;
     }
+    for (size_t i = 0; i < OVERVIEW_MAX_OUTPUTS; i++) {
+        overview->backgrounds[i] = (struct background){.overview = overview};
+    }
     overview->desktops = desktops;
     if (overview->desktops.count < 1) overview->desktops.count = 1;
     if (overview->desktops.count > OVERVIEW_MAX_DESKTOPS) overview->desktops.count = OVERVIEW_MAX_DESKTOPS;
@@ -596,8 +642,41 @@ static void choose(struct overview *overview, size_t index) {
     if (callbacks.select_desktop) callbacks.select_desktop(callbacks.data, slot.desktop, false);
 }
 
+static size_t desktop_slot_at(const struct overview *overview, double x, double y) {
+    for (size_t i = overview->slot_count; i-- > 0;) {
+        const struct wlr_box *hit = &overview->slots[i].hit;
+        if (overview->slots[i].kind == SLOT_DESKTOP && x >= hit->x && y >= hit->y
+                && x < hit->x + hit->width && y < hit->y + hit->height) {
+            return i;
+        }
+    }
+    return SLOT_NONE;
+}
+
+// Dragging a window (WindowHeapDelegate's DragHandler): its thumbnail follows the pointer and the desktop under
+// it is highlighted as the drop target.
+static bool drag_motion(struct overview *overview, double x, double y) {
+    if (overview->pressed >= overview->slot_count || overview->pressed_button != 0x110) return false;
+    struct slot *slot = &overview->slots[overview->pressed];
+    if (slot->kind != SLOT_WINDOW || !slot->thumb) return false;
+    if (!overview->dragging) {
+        if (!overview_drag_started(overview->press_x, overview->press_y, x, y)) return false;
+        overview->dragging = true;
+        overview->drag_origin = window_thumbnail_box(slot->thumb);
+        window_thumbnail_raise(slot->thumb);
+    }
+    struct wlr_box box = overview->drag_origin;
+    box.x += (int)lround(x - overview->press_x);
+    box.y += (int)lround(y - overview->press_y);
+    window_thumbnail_place(slot->thumb, box, true);
+    overview->selected = desktop_slot_at(overview, x, y);
+    update_frame(overview);
+    return true;
+}
+
 void overview_pointer_motion(struct overview *overview, double x, double y) {
     if (!overview || !overview_open_now(overview)) return;
+    if (drag_motion(overview, x, y)) return;
     const size_t hit = slot_at(overview, x, y);
     if (hit == overview->selected) return;
     // Hovering empty space keeps a keyboard selection, as KDE's heap does.
@@ -614,6 +693,9 @@ void overview_pointer_button(struct overview *overview, double x, double y, uint
         overview->pressed = hit;
         overview->pressed_button = button;
         overview->pressed_background = hit == SLOT_NONE;
+        overview->press_x = x;
+        overview->press_y = y;
+        overview->dragging = false;
         return;
     }
     if (button != overview->pressed_button) return;
@@ -621,6 +703,24 @@ void overview_pointer_button(struct overview *overview, double x, double y, uint
     const bool background = overview->pressed_background;
     overview->pressed = SLOT_NONE;
     overview->pressed_background = false;
+    if (overview->dragging && was < overview->slot_count) {
+        // A drop on another desktop moves the window there; anywhere else it goes back to its place.
+        overview->dragging = false;
+        struct item *item = &overview->items[overview->slots[was].item];
+        const size_t target = desktop_slot_at(overview, x, y);
+        const unsigned desktop = target != SLOT_NONE ? overview->slots[target].desktop : item->desktop;
+        if (item->gone || desktop == item->desktop) {
+            build(overview);
+            return;
+        }
+        void *handle = item->handle;
+        item->desktop = desktop;
+        struct overview_callbacks callbacks = overview->callbacks;
+        build(overview);
+        if (callbacks.move_to_desktop) callbacks.move_to_desktop(callbacks.data, handle, desktop);
+        return;
+    }
+    overview->dragging = false;
     if (button == LEFT && background && hit == SLOT_NONE) {
         overview_close(overview);
         return;

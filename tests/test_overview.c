@@ -53,6 +53,10 @@ int main(void) {
     assert(overview_next(boxes, 4, 0, -1, 0) == 4);
     assert(overview_next(boxes, 4, 0, 0, -1) == 4);
 
+    /* A press becomes a drag after 8 px. */
+    assert(!overview_drag_started(100, 100, 105, 105));
+    assert(overview_drag_started(100, 100, 109, 100));
+
     /* Grid View's shape. */
     unsigned columns, rows;
     overview_grid_shape(5, 2, &columns, &rows);

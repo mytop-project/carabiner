@@ -44,6 +44,8 @@ void window_thumbnail_place(struct window_thumbnail *thumbnail, struct wlr_box b
 // Where the window is drawn now, inside the box given to window_thumbnail_place.
 struct wlr_box window_thumbnail_box(const struct window_thumbnail *thumbnail);
 void window_thumbnail_set_enabled(struct window_thumbnail *thumbnail, bool enabled);
+// Puts the thumbnail above its siblings (a window being dragged).
+void window_thumbnail_raise(struct window_thumbnail *thumbnail);
 bool window_thumbnail_live(const struct window_thumbnail *thumbnail);
 void window_thumbnail_destroy(struct window_thumbnail *thumbnail);
 
