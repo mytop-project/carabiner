@@ -10705,12 +10705,12 @@ static bool input_panel_should_show(struct server *server) {
     }
 }
 
-// kwinrc [Wayland] OverlayVirtualKeyboardOnWindows: the keyboard covers windows
+// kwinrc [Windows] OverlayVirtualKeyboardOnWindows (kwin.kcfg): the keyboard covers windows
 // instead of moving them.
 static bool keyboard_overlays_windows(void) {
     char path[PATH_MAX], value[16];
     return kconfig_config_path("kwinrc", path, sizeof(path))
-        && kconfig_file_value(path, "Wayland", "OverlayVirtualKeyboardOnWindows", value, sizeof(value))
+        && kconfig_file_value(path, "Windows", "OverlayVirtualKeyboardOnWindows", value, sizeof(value))
         && strcmp(value, "true") == 0;
 }
 

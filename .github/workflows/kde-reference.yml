@@ -90,9 +90,10 @@ jobs:
             $(grep -E '/(screenedge|tabbox|tabboxconfig|virtualdesktops|overvieweffect|windowvieweffect|outputconfigurationstore|connection|device|gestures|globalshortcuts|placement)\.(cpp|h)$|\.kcfg$' /out/files.txt) || true
       - name: Print the wlroots tablet headers Lavender's pen support is written against
         run: |
-          dnf -y install wlroots-devel || dnf -y install 'pkgconfig(wlroots-0.19)' || true
+          dnf -y install 'pkgconfig(wlroots-0.19)'
+          inc=$(pkg-config --variable=includedir wlroots-0.19)/wlroots-0.19
           for h in wlr_tablet_v2.h wlr_tablet_tool.h wlr_tablet_pad.h; do
-            f=$(find /usr/include -name "$h" | head -1)
+            f=$(find "$inc" -name "$h" | grep -v interfaces | head -1)
             echo "===== $f"; [ -n "$f" ] && cat "$f"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
