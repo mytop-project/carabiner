@@ -27,11 +27,13 @@ static int find(const struct window_menu_panel *panel, const char *label) {
 
 static struct window_menu_window_state state(void) {
     struct window_menu_window_state s = {
-        .desktop_count = 5, .current_desktop = 2, .all_desktops_supported = false,
+        .desktop_count = 5, .on_desktops = 1u << 2, .can_add_desktop = true,
         .screen_count = 2, .current_screen = 0,
         .maximizable = true, .minimizable = true, .closeable = true, .movable = true, .resizable = true,
         .fullscreenable = true, .keep_above = true, .rules_supported = true,
     };
+    for (int i = 0; i < 5; i++) snprintf(s.desktop_names[i], sizeof(s.desktop_names[i]), "Desktop %d", i + 1);
+    snprintf(s.desktop_names[4], sizeof(s.desktop_names[4]), "Mail & Chat");
     snprintf(s.screen_names[0], sizeof(s.screen_names[0]), "eDP-1");
     snprintf(s.screen_names[1], sizeof(s.screen_names[1]), "DP-2");
     return s;
@@ -42,9 +44,9 @@ static void test_entries(void) {
     const struct window_menu_window_state s = state();
     window_menu_build(&menu, &s);
     const struct window_menu_panel *main = &menu.panels[WINDOW_MENU_MAIN];
-    // KWin's order: Move to Desktop, Move to Screen, Maximize, Minimize, Keep Above Others, More Actions, -, Close.
+    // KWin's order: Desktops, Move to Screen, Maximize, Minimize, Keep Above Others, More Actions, -, Close.
     CHECK(main->count == 8);
-    CHECK(!strcmp(main->entries[0].label, "Move to Desktop") && main->entries[0].submenu == WINDOW_MENU_DESKTOPS);
+    CHECK(!strcmp(main->entries[0].label, "Desktops") && main->entries[0].submenu == WINDOW_MENU_DESKTOPS);
     CHECK(main->entries[0].mnemonic == 'd');
     CHECK(!strcmp(main->entries[1].label, "Move to Screen"));
     CHECK(!strcmp(main->entries[2].label, "Maximize") && main->entries[2].checkable && !main->entries[2].checked);
@@ -52,8 +54,30 @@ static void test_entries(void) {
     CHECK(main->entries[6].separator);
     CHECK(!strcmp(main->entries[7].label, "Close") && main->entries[7].command == WINDOW_MENU_CLOSE);
     const struct window_menu_panel *desktops = &menu.panels[WINDOW_MENU_DESKTOPS];
-    CHECK(desktops->count == 5 && desktops->entries[2].checked && !desktops->entries[1].checked);
-    CHECK(!strcmp(desktops->entries[0].label, "1 Desktop 1") && desktops->entries[0].mnemonic == '1');
+    // desktopPopupAboutToShow: All Desktops, -, each desktop, -, Move to each, -, Add to New Desktop.
+    CHECK(desktops->count == 15);
+    CHECK(!strcmp(desktops->entries[0].label, "All Desktops") && desktops->entries[0].checkable
+        && !desktops->entries[0].checked && desktops->entries[0].command == WINDOW_MENU_ALL_DESKTOPS);
+    CHECK(desktops->entries[1].separator);
+    CHECK(!strcmp(desktops->entries[2].label, "Desktop 1") && !desktops->entries[2].checked
+        && desktops->entries[2].command == WINDOW_MENU_TOGGLE_DESKTOP && desktops->entries[2].argument == 0);
+    CHECK(desktops->entries[4].checked && desktops->entries[4].argument == 2);
+    CHECK(!strcmp(desktops->entries[6].label, "Mail & Chat") && desktops->entries[6].mnemonic == 0);
+    CHECK(desktops->entries[7].separator);
+    CHECK(!strcmp(desktops->entries[8].label, "Move to Desktop 1")
+        && desktops->entries[8].command == WINDOW_MENU_MOVE_TO_DESKTOP && desktops->entries[8].argument == 0);
+    CHECK(!strcmp(desktops->entries[12].label, "Move to Mail & Chat") && desktops->entries[12].argument == 4);
+    CHECK(desktops->entries[13].separator);
+    CHECK(!strcmp(desktops->entries[14].label, "Add to New Desktop") && desktops->entries[14].enabled
+        && desktops->entries[14].command == WINDOW_MENU_ADD_TO_NEW_DESKTOP);
+    // On every desktop: All Desktops is checked and no single desktop is; at 25 desktops nothing can be added.
+    struct window_menu_window_state everywhere = s;
+    everywhere.on_all_desktops = true;
+    everywhere.on_desktops = 0;
+    everywhere.can_add_desktop = false;
+    window_menu_build(&menu, &everywhere);
+    CHECK(desktops->entries[0].checked && !desktops->entries[4].checked && !desktops->entries[14].enabled);
+    window_menu_build(&menu, &s);
     const struct window_menu_panel *screens = &menu.panels[WINDOW_MENU_SCREENS];
     CHECK(screens->count == 2 && !strcmp(screens->entries[1].label, "Screen 2 (DP-2)"));
     const struct window_menu_panel *more = &menu.panels[WINDOW_MENU_MORE];
@@ -97,9 +121,10 @@ static void test_pointer(void) {
     CHECK(r.redraw && menu.open_submenu == WINDOW_MENU_DESKTOPS && main->highlighted == 0);
     const struct window_menu_panel *desktops = &menu.panels[WINDOW_MENU_DESKTOPS];
     CHECK(desktops->x >= main->x + main->width - WINDOW_MENU_PADDING);
-    // Clicking its fourth entry moves the window to desktop 4.
-    r = window_menu_pointer_press(&menu, desktops->x + 20, desktops->y + WINDOW_MENU_PADDING + 3 * item + 5);
-    CHECK(r.close && r.command == WINDOW_MENU_MOVE_TO_DESKTOP && r.argument == 3);
+    // Clicking the fourth desktop's own entry (below All Desktops and a separator) adds the window to it.
+    r = window_menu_pointer_press(&menu, desktops->x + 20,
+        desktops->y + WINDOW_MENU_PADDING + item + WINDOW_MENU_SEPARATOR_HEIGHT + 3 * item + 5);
+    CHECK(r.close && r.command == WINDOW_MENU_TOGGLE_DESKTOP && r.argument == 3);
     // Hovering Maximize closes the submenu; clicking it maximizes.
     window_menu_build(&menu, &s);
     window_menu_place(&menu, 100, 100, 0, 0, 1920, 1080);

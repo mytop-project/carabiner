@@ -154,6 +154,7 @@
 #include "sleep_logind.h"
 #include "sleep_veil.h"
 #include "virtual_desktops.h"
+#include "window_desktops.h"
 #include "workspace_server.h"
 #include "window_switcher.h"
 #include "overview.h"
@@ -703,7 +704,8 @@ struct window {
     struct wlr_scene_tree *tree;
     struct focus_target target;
     struct wl_list mapped_link;
-    unsigned workspace;
+    window_desktop_set desktops;              // the desktops it is on; empty = every desktop (piece E7)
+    bool desktops_forced;                     // a window rule forces its desktops (Rules::checkDesktops)
     struct wlr_box restored;
     struct wlr_box configured_area;
     struct wlr_box keyboard_restore;          // saved when the on-screen keyboard appeared (keyboard_avoid.c)
@@ -2118,10 +2120,21 @@ static void focus_layer(struct server *server, struct layer *layer) {
     keyboard_enter(server, layer->handle->surface);
 }
 
+// Whether the window is on the desktop being shown (KWin's Window::isOnCurrentDesktop).
+static bool window_on_current_desktop(const struct window *window) {
+    return window_desktops_contains(window->desktops, window->server->workspace);
+}
+
+// The one desktop that stands for the window where only one fits (the switcher, the overview, session restore,
+// activation): its last desktop, or the current one when it is on all of them (Window::desktops().constLast()).
+static unsigned window_desktop(const struct window *window) {
+    return window_desktops_last(window->desktops, window->server->workspace);
+}
+
 static struct window *next_workspace_window(struct server *server, struct wl_list *after) {
     for (struct wl_list *link = after->next; link != &server->mapped_windows; link = link->next) {
         struct window *window = wl_container_of(link, window, mapped_link);
-        if (window->workspace == server->workspace && !window->minimized) {
+        if (window_on_current_desktop(window) && !window->minimized) {
             return window;
         }
     }
@@ -2253,7 +2266,7 @@ static void restore_focus(struct server *server) {
 }
 
 static bool window_visible(const struct window *window) {
-    return window->workspace == window->server->workspace && !window->minimized;
+    return window_on_current_desktop(window) && !window->minimized;
 }
 
 static struct window *keyboard_focused_window(struct server *server) {
@@ -2547,7 +2560,7 @@ static void restore_window(struct window *window) {
 static void restore_minimized_window(struct server *server) {
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        if (window->workspace == server->workspace && window->minimized) {
+        if (window_on_current_desktop(window) && window->minimized) {
             restore_window(window);
             focus_window(server, window);
             return;
@@ -2578,14 +2591,15 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
     }
     struct window *current = move_window ? keyboard_focused_window(server)
         : next_workspace_window(server, &server->mapped_windows);
-    if (move_window && !current) {
+    if (move_window && (!current || current->desktops_forced)) {
         return;
     }
     cancel_touches(server);
     if (current) {
         set_window_activated(current, false);
         if (move_window) {
-            current->workspace = workspace;
+            // "Window to Desktop N": that desktop only (Workspace::slotWindowToDesktop).
+            current->desktops = window_desktops_only(workspace);
         }
     }
     struct wlr_box slide_layout;
@@ -2627,7 +2641,7 @@ static void desktop_created(void *data, unsigned position) {
     struct server *server = data;
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        if (window->workspace >= position) window->workspace++;
+        window->desktops = window_desktops_inserted(window->desktops, position);
     }
     server->workspace = virtual_desktops_current(server->desktops);
 }
@@ -2641,19 +2655,19 @@ static void desktop_removed(void *data, unsigned position, const char *id) {
     const unsigned fallback = virtual_desktops_fallback(server->desktops, position);
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        if (window->workspace == position) window->workspace = fallback;
-        else if (window->workspace > position) window->workspace--;
+        window->desktops = window_desktops_removed(window->desktops, position, fallback);
     }
     const unsigned current = virtual_desktops_current(server->desktops);
-    if (current == server->workspace && position != current) return;
+    const bool switched = current != server->workspace || position == current;
     server->workspace = current;
+    // Windows that came over to the current desktop show even when it stayed current.
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
         wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
         update_window_suspension(window);
     }
     sync_taskbar_windows(server);
     update_idle_inhibition(server);
-    restore_focus(server);
+    if (switched) restore_focus(server);
 }
 
 static void focus_lock_surface(struct server *server, struct wlr_surface *preferred) {
@@ -4124,7 +4138,7 @@ static struct output *window_output(struct server *server, double x, double y) {
 static bool task_in_scope(const struct window *window) {
     const struct server *server = window->server;
     return server->taskbar && server->panel_client && !server->locked
-        && window->workspace == server->workspace && window->surface->mapped && !window->skip_taskbar
+        && window_on_current_desktop(window) && window->surface->mapped && !window->skip_taskbar
         && !plasma_shell_is_applet_popup(server->plasma_shell, window->surface);
 }
 
@@ -4818,7 +4832,7 @@ static bool begin_window_grab(struct window *window, struct wlr_seat_client *sea
     struct server *server = window->server;
     struct wlr_surface *origin = server->seat->pointer_state.focused_surface;
     if (server->locked || server->focused_layer || server->grabbed_window
-            || window->fullscreen || window->maximized || window->workspace != server->workspace
+            || window->fullscreen || window->maximized || !window_on_current_desktop(window)
             || !window->surface->mapped || seat->seat != server->seat
             || !origin || wlr_surface_get_root_surface(origin) != window->surface
             || !wlr_seat_validate_pointer_grab_serial(server->seat, origin, serial)) {
@@ -4960,7 +4974,7 @@ static bool capture_session_state(struct window *window, struct session_window_s
     state->maximized = window->maximized;
     state->fullscreen = window->fullscreen;
     state->minimized = window->minimized;
-    state->workspace = window->workspace;
+    state->workspace = window_desktop(window);
     return true;
 }
 
@@ -5013,9 +5027,10 @@ static void apply_restored_place(struct window *window, const struct session_win
         }
     }
     if (state->minimized && !server->locked) minimize_window(window);
-    if (state->workspace < virtual_desktops_count(server->desktops) && state->workspace != window->workspace) {
+    if (state->workspace < virtual_desktops_count(server->desktops)
+            && window->desktops != window_desktops_only(state->workspace)) {
         const bool focused = keyboard_focused_window(server) == window;
-        window->workspace = state->workspace;
+        window->desktops = window_desktops_only(state->workspace);
         wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
         if (focused) {
             set_window_activated(window, false);
@@ -5076,8 +5091,30 @@ static void make_window_uuid(struct window *window) {
 // Window rules (piece E of tracker #1017): what kwinrulesrc decides for this window, applied when it first maps
 // (`initial`) and again when the rules are reloaded, where only Force, ApplyNow and ForceTemporarily act.
 // Desktops wait for piece D's desktop ids, no-titlebar for piece I's decorations, opacity for piece F.
+static void set_window_desktops(struct window *window, window_desktop_set desktops, bool from_rules);
+
+// Rules::applyDesktops: the listed desktop ids that exist; when none does, every desktop.
+static window_desktop_set rule_desktops(struct server *server, const char *ids) {
+    window_desktop_set desktops = WINDOW_DESKTOPS_ALL;
+    while (ids && *ids) {
+        while (*ids == ' ' || *ids == ',') ids++;
+        size_t length = strcspn(ids, ",");
+        while (length && ids[length - 1] == ' ') length--;
+        char id[VIRTUAL_DESKTOP_ID_SIZE];
+        if (length && length < sizeof(id)) {
+            memcpy(id, ids, length);
+            id[length] = '\0';
+            const int position = virtual_desktops_find(server->desktops, id);
+            if (position >= 0) desktops = window_desktops_add(desktops, (unsigned)position);
+        }
+        ids += strcspn(ids, ",");
+    }
+    return desktops;
+}
+
 static void apply_window_rules(struct window *window, bool initial) {
     struct server *server = window->server;
+    if (server->window_rules.count == 0) window->desktops_forced = false;
     if (server->window_rules.count == 0 || !window->surface->mapped || server->locked) {
         return;
     }
@@ -5143,13 +5180,19 @@ static void apply_window_rules(struct window *window, bool initial) {
     if (d.minimize.set && d.minimize.value && !window->minimized) {
         minimize_window(window);
     }
+    if (d.desktops.set) {
+        set_window_desktops(window, rule_desktops(server, d.desktops.ids), true);
+    }
+    window->desktops_forced = d.desktops.set && d.desktops.force;
 }
 
 static void map_window(struct window *window, struct window *parent_window,
         bool initially_maximized, bool initially_fullscreen) {
     struct wlr_box box;
     struct server *server = window->server;
-    window->workspace = parent_window ? parent_window->workspace : server->workspace;
+    // Dialogs open on their parent's desktops; other windows on the current one (Window::setDesktops).
+    window->desktops = parent_window ? parent_window->desktops : window_desktops_only(server->workspace);
+    window->desktops_forced = false;
     window->minimized = false;
     wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
     double x = parent_window ? parent_window->tree->node.x : server->cursor->x;
@@ -5758,7 +5801,7 @@ static void decoration_window_begin_grab(void *data, uint32_t edges) {
     struct window *window = data;
     struct server *server = window->server;
     if (server->grabbed_window || server->locked || server->focused_layer || window->fullscreen
-            || window->workspace != server->workspace || !window->surface->mapped) {
+            || !window_on_current_desktop(window) || !window->surface->mapped) {
         return;
     }
     if (edges) {
@@ -6356,7 +6399,7 @@ static void xwayland_request_minimize(struct wl_listener *listener, void *data) 
     if (event->minimize) {
         minimize_window(window);
     } else if (window->minimized && !window->server->locked && !window->server->focused_layer
-            && window->workspace == window->server->workspace) {
+            && window_on_current_desktop(window)) {
         activate_task(window);
     }
 }
@@ -6956,7 +6999,7 @@ static bool step_switcher_on_output_for(struct device *device, bool backward, st
                     || plasma_shell_is_applet_popup(server->plasma_shell, window->surface)) continue;
             candidates_windows[count] = window;
             candidates[count] = (struct switcher_candidate){.app_id = window->ops->get_identity(window).app_id,
-                .minimized = window->minimized, .current_desktop = window->workspace == server->workspace,
+                .minimized = window->minimized, .current_desktop = window_on_current_desktop(window),
                 .stacking = stacking++};
             if (++count == SWITCHER_MAX_WINDOWS) break;
         }
@@ -7027,8 +7070,8 @@ static void commit_switcher(struct server *server) {
     if (server->locked || server->sleep_veil || exclusive_layer(server)
             || !window->surface || !window->surface->mapped) return;
     // [TabBox] DesktopMode=0 lists other desktops' windows; picking one goes to its desktop, as KWin does.
-    if (window->workspace != server->workspace) select_workspace(server, window->workspace, false);
-    if (window->workspace != server->workspace) return;
+    if (!window_on_current_desktop(window)) select_workspace(server, window_desktop(window), false);
+    if (!window_on_current_desktop(window)) return;
     restore_window(window);
     focus_window(server, window);
 }
@@ -7049,7 +7092,7 @@ static bool open_overview(struct server *server, enum overview_mode mode) {
                 || plasma_shell_is_applet_popup(server->plasma_shell, window->surface)) continue;
         const struct window_identity identity = window->ops->get_identity(window);
         windows[count++] = (struct overview_window){.handle = window, .surface = window->surface,
-            .geometry = switcher_window_geometry, .box = window_layout_box(window), .desktop = window->workspace,
+            .geometry = switcher_window_geometry, .box = window_layout_box(window), .desktop = window_desktop(window),
             .minimized = window->minimized, .title = identity.title, .app_id = identity.app_id};
     }
     struct overview_output outputs[OVERVIEW_MAX_OUTPUTS];
@@ -7097,8 +7140,8 @@ static void overview_activate(void *data, void *handle) {
     struct server *server = data;
     struct window *window = handle;
     if (server->locked || !window->surface || !window->surface->mapped) return;
-    if (window->workspace != server->workspace) select_workspace(server, window->workspace, false);
-    if (window->workspace != server->workspace) return;
+    if (!window_on_current_desktop(window)) select_workspace(server, window_desktop(window), false);
+    if (!window_on_current_desktop(window)) return;
     restore_window(window);
     focus_window(server, window);
 }
@@ -8978,7 +9021,9 @@ static void show_window_menu(struct server *server, struct window *window, int x
     cancel_switcher(server);
     if (server->grabbed_window) finish_window_grab(server);
     struct window_menu_window_state state = {
-        .desktop_count = WORKSPACE_COUNT, .current_desktop = (int)window->workspace,
+        .desktop_count = (int)virtual_desktops_count(server->desktops),
+        .on_desktops = window->desktops, .on_all_desktops = window_desktops_on_all(window->desktops),
+        .can_add_desktop = virtual_desktops_count(server->desktops) < VIRTUAL_DESKTOPS_MAX,
         .maximizable = window->ops->set_maximized != NULL, .maximized = window->maximized,
         .minimizable = true, .closeable = !window->not_closeable,
         .movable = !window->fullscreen && !window->maximized, .resizable = !window->fullscreen && !window->maximized,
@@ -8987,6 +9032,10 @@ static void show_window_menu(struct server *server, struct window *window, int x
         .rules_supported = server->settings_app != NULL,
         .no_border_supported = window_server_side(window), .no_border = window->no_border,
     };
+    for (int i = 0; i < state.desktop_count && i < WINDOW_MENU_MAX_DESKTOPS; i++) {
+        const char *name = virtual_desktops_name(server->desktops, (unsigned)i);
+        snprintf(state.desktop_names[i], sizeof(state.desktop_names[i]), "%s", name ? name : "");
+    }
     const struct wlr_box box = window_layout_box(window);
     struct output *current = usable_window_output(server, box.x + box.width / 2.0, box.y + box.height / 2.0);
     struct output *output;
@@ -9009,18 +9058,52 @@ static void show_window_menu(struct server *server, struct window *window, int x
     window_menu_redraw(server);
 }
 
-static void send_window_to_workspace(struct window *window, unsigned workspace) {
+// The window a dialog belongs to, if it is mapped.
+static struct window *window_parent(const struct window *window) {
+    struct window *parent = NULL;
+    if (window->handle && window->handle->parent) {
+        struct wlr_scene_tree *contents = window->handle->parent->base->data;
+        const struct focus_target *target = contents ? contents->node.parent->node.data : NULL;
+        parent = target ? target->window : NULL;
+    } else if (window->xsurface && window->xsurface->parent) {
+        parent = window->xsurface->parent->data;
+    }
+    return parent && parent->tree && !wl_list_empty(&parent->mapped_link) ? parent : NULL;
+}
+
+// Workspace::sendWindowToDesktops and Window::setDesktops: the window and its dialogs go to `desktops`
+// (empty: every desktop). A window that leaves the current desktop hides and hands focus on; one that arrives
+// shows. A rule that forces the window's desktops wins over everything but the rules themselves.
+static void set_window_desktops(struct window *window, window_desktop_set desktops, bool from_rules) {
     struct server *server = window->server;
-    if (workspace >= WORKSPACE_COUNT || workspace == window->workspace) return;
-    const bool was_focused = keyboard_focused_window(server) == window;
-    window->workspace = workspace;
-    wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
-    update_window_suspension(window);
-    sync_taskbar_window(window);
-    if (was_focused && !window_visible(window)) {
-        set_window_activated(window, false);
+    if (window->desktops_forced && !from_rules) return;
+    desktops = window_desktops_clamp(desktops, virtual_desktops_count(server->desktops), server->workspace);
+    if (desktops == window->desktops) return;
+    struct window *focused = keyboard_focused_window(server);
+    window->desktops = desktops;
+    struct window *other;
+    wl_list_for_each(other, &server->mapped_windows, mapped_link) {
+        if (other != window && window_parent(other) == window && !other->desktops_forced) other->desktops = desktops;
+    }
+    wl_list_for_each(other, &server->mapped_windows, mapped_link) {
+        wlr_scene_node_set_enabled(&other->tree->node, window_visible(other));
+        update_window_suspension(other);
+    }
+    sync_taskbar_windows(server);
+    update_idle_inhibition(server);
+    if (focused && !window_visible(focused)) {
+        set_window_activated(focused, false);
         restore_focus(server);
     }
+}
+
+// The window menu's Add to New Desktop: a desktop at the end, and the window joins it.
+static void add_window_to_new_desktop(struct window *window) {
+    struct server *server = window->server;
+    if (window->desktops_forced) return;
+    const int position = virtual_desktops_insert(server->desktops, virtual_desktops_count(server->desktops), NULL);
+    if (position < 0) return;
+    set_window_desktops(window, window_desktops_add(window->desktops, (unsigned)position), false);
 }
 
 static void send_window_to_screen(struct window *window, int index) {
@@ -9071,7 +9154,17 @@ static void run_window_menu_command(struct server *server, struct window *window
     if (!window || !window->surface->mapped || server->locked) return;
     switch (command) {
     case WINDOW_MENU_MOVE_TO_DESKTOP:
-        send_window_to_workspace(window, (unsigned)argument);
+        if (argument >= 0) set_window_desktops(window, window_desktops_only((unsigned)argument), false);
+        break;
+    case WINDOW_MENU_TOGGLE_DESKTOP:
+        if (argument >= 0) set_window_desktops(window, window_desktops_toggle(window->desktops, (unsigned)argument), false);
+        break;
+    case WINDOW_MENU_ALL_DESKTOPS:
+        set_window_desktops(window, window_desktops_set_on_all(window->desktops,
+            !window_desktops_on_all(window->desktops), server->workspace), false);
+        break;
+    case WINDOW_MENU_ADD_TO_NEW_DESKTOP:
+        add_window_to_new_desktop(window);
         break;
     case WINDOW_MENU_MOVE_TO_SCREEN:
         send_window_to_screen(window, argument);
@@ -9386,7 +9479,7 @@ static struct tiling_drag_zone snap_zone_at_pointer(struct server *server, struc
     const struct tiling_drag_zone none = {0};
     struct window *window = server->grabbed_window;
     if (!window || server->resize_edges || window->fullscreen || window->maximized || !window->surface->mapped
-            || window->workspace != server->workspace) {
+            || !window_on_current_desktop(window)) {
         return none;
     }
     const double x = server->cursor->x, y = server->cursor->y;
@@ -9580,7 +9673,10 @@ static bool run_window_operation(struct window *window, enum window_operation op
         return run_mouse_command(server, window, WINDOW_MOUSE_MOVE);
     case WINDOW_OP_RESIZE:
         return run_mouse_command(server, window, WINDOW_MOUSE_RESIZE);
-    case WINDOW_OP_ON_ALL_DESKTOPS:     // waits for piece D's desktops
+    case WINDOW_OP_ON_ALL_DESKTOPS:
+        set_window_desktops(window, window_desktops_set_on_all(window->desktops,
+            !window_desktops_on_all(window->desktops), server->workspace), false);
+        return true;
     case WINDOW_OP_MAXIMIZE_VERTICAL:   // Lavender maximizes both ways at once; one-way maximize is not built yet
     case WINDOW_OP_MAXIMIZE_HORIZONTAL:
     case WINDOW_OP_NONE:
@@ -10049,7 +10145,7 @@ static void request_activation(struct wl_listener *listener, void *data) {
     struct wlr_scene_tree *contents = toplevel ? toplevel->base->data : NULL;
     const struct focus_target *target = contents ? contents->node.parent->node.data : NULL;
     struct window *window = target ? target->window : NULL;
-    if (window && window->workspace == server->workspace) {
+    if (window && window_on_current_desktop(window)) {
         restore_window(window);
         focus_window(server, window);
     }
@@ -11918,6 +12014,13 @@ static void fill_window_info(struct window *window, struct kwin_window_info_data
     out->keep_below = window->keep_below;
     out->skip_taskbar = window->skip_taskbar;
     out->maximize_horizontal = out->maximize_vertical = window->maximized;
+    const unsigned desktop_count = virtual_desktops_count(window->server->desktops);
+    for (unsigned i = 0; i < desktop_count && out->desktop_count < 25; i++) {
+        const char *id = virtual_desktops_id(window->server->desktops, i);
+        if (id && window_desktops_lists(window->desktops, i)) {
+            snprintf(out->desktops[out->desktop_count++], sizeof(out->desktops[0]), "%s", id);
+        }
+    }
     if (window->surface && window->surface->resource) {
         pid_t pid = 0;
         wl_client_get_credentials(wl_resource_get_client(window->surface->resource), &pid, NULL, NULL);
@@ -12371,7 +12474,7 @@ static void facade_set_showing_desktop(void *data, bool showing) {
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
         if (count < MAX_SHOWN && (showing
-                ? window->workspace == server->workspace && !window->minimized && window->surface->mapped
+                ? window_on_current_desktop(window) && !window->minimized && window->surface->mapped
                 : window->hidden_by_show_desktop)) {
             affected[count++] = window;
         }

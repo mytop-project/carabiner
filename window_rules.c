@@ -240,7 +240,7 @@ void window_rules_evaluate(const struct window_rules *rules, const struct window
     memset(out, 0, sizeof(*out));
     struct {
         bool position, size, minsize, maxsize, screen, maximize_horizontal, maximize_vertical, minimize, fullscreen,
-            above, below, skip_taskbar, skip_pager, skip_switcher, no_border, accept_focus, closeable;
+            above, below, skip_taskbar, skip_pager, skip_switcher, no_border, accept_focus, closeable, desktops;
     } stopped = {0};
     for (size_t i = 0; i < rules->count; i++) {
         const struct window_rule *rule = &rules->rules[i];
@@ -269,5 +269,13 @@ void window_rules_evaluate(const struct window_rules *rules, const struct window
         decide_bool(&rule->no_border, initial, &out->no_border, &stopped.no_border);
         decide_bool(&rule->accept_focus, initial, &out->accept_focus, &stopped.accept_focus);
         decide_bool(&rule->closeable, initial, &out->closeable, &stopped.closeable);
+        if (!stopped.desktops && rule->desktops_policy != WINDOW_RULE_UNUSED) {
+            stopped.desktops = true;
+            if (takes_effect(rule->desktops_policy, initial)) {
+                out->desktops = (struct window_rule_decision_desktops){
+                    .set = true, .force = forces(rule->desktops_policy), .ids = rule->desktops,
+                };
+            }
+        }
     }
 }

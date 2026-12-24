@@ -108,6 +108,8 @@ static bool fake_lookup(void *data, const char *uuid, struct kwin_window_info_da
     snprintf(out->uuid, sizeof(out->uuid), "%s", uuid);
     snprintf(out->resource_class, sizeof(out->resource_class), "org.kde.konsole");
     snprintf(out->caption, sizeof(out->caption), "~ : bash");
+    out->desktop_count = 1;
+    snprintf(out->desktops[0], sizeof(out->desktops[0]), "0f0e8d0c-1111-4222-8333-944455556666");
     out->width = 800;
     return true;
 }

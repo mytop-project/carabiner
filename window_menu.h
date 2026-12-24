@@ -13,8 +13,10 @@
 
 enum window_menu_command {
     WINDOW_MENU_NONE,
-    WINDOW_MENU_MOVE_TO_DESKTOP,     // argument: desktop index
+    WINDOW_MENU_MOVE_TO_DESKTOP,     // argument: desktop index; "Move to <name>": that desktop only
+    WINDOW_MENU_TOGGLE_DESKTOP,      // argument: desktop index; the desktop's own entry adds or removes it
     WINDOW_MENU_ALL_DESKTOPS,
+    WINDOW_MENU_ADD_TO_NEW_DESKTOP,
     WINDOW_MENU_MOVE_TO_SCREEN,      // argument: screen index
     WINDOW_MENU_MAXIMIZE,
     WINDOW_MENU_MINIMIZE,
@@ -30,7 +32,8 @@ enum window_menu_command {
     WINDOW_MENU_CLOSE,
 };
 
-#define WINDOW_MENU_MAX_ENTRIES 24
+#define WINDOW_MENU_MAX_ENTRIES 64 // 25 desktops take 55 entries in the desktop submenu
+#define WINDOW_MENU_MAX_DESKTOPS 25
 #define WINDOW_MENU_MAX_SCREENS 8
 #define WINDOW_MENU_LABEL_MAX 96
 
@@ -60,8 +63,11 @@ struct window_menu_panel {
 
 // What the menu needs to know about the window and the desktop.
 struct window_menu_window_state {
-    int desktop_count, current_desktop; // fewer than two desktops leaves the desktop submenu out
-    bool all_desktops_supported, on_all_desktops;
+    int desktop_count;                  // fewer than two desktops leaves the desktop submenu out
+    char desktop_names[WINDOW_MENU_MAX_DESKTOPS][64];
+    uint32_t on_desktops;               // bit per desktop the window is listed on (window_desktops.h)
+    bool on_all_desktops;
+    bool can_add_desktop;               // fewer than the 25 desktops KWin allows
     int screen_count, current_screen;   // fewer than two screens leaves the screen submenu out
     char screen_names[WINDOW_MENU_MAX_SCREENS][32];
     bool maximizable, maximized, minimizable, closeable, movable, resizable;
