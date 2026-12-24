@@ -28,6 +28,15 @@ struct output_state {
     struct wlr_output *output;
     struct wl_listener destroy;
     bool software_cursor, render_locked, active;
+    // The output's colour lookup table, applied last (a11y_render_set_output_lut).
+    uint8_t *lut;             // packed texels (a11y_lut_pack), NULL for none
+    uint32_t lut_size;
+    bool lut_dirty;           // texels changed since the last upload
+    unsigned int lut_texture; // GL name, 0 when not uploaded
+    bool lut_failed;          // too big for this GPU; skip it until the next table
+    // What the last post-processed frame was drawn with, to skip frames where nothing changed.
+    bool drawn;
+    struct a11y_frame last;
     struct wlr_buffer *copy;
     struct wlr_texture *copy_texture;
     int width, height;
@@ -39,6 +48,7 @@ struct program {
     int pos, tex, to_logical_x, to_logical_y, to_buffer_x, to_buffer_y;
     int zoom_on, source, lens_on, lens, lens_zoom, lens_frame;
     int color_on, matrix, invert_on, tint;
+    int lut_on, lut, lut_size;
 };
 
 struct a11y_render {
@@ -57,9 +67,34 @@ static void drop_copy(struct output_state *state) {
     state->width = state->height = 0;
 }
 
+static void drop_lut_texture(struct a11y_render *render, struct output_state *state) {
+#ifdef MYTOP_HAVE_GLES
+    if (state->lut_texture) {
+        struct effects_gl_context gl;
+        if (effects_gl_begin(render->renderer, &gl)) {
+            GLuint name = state->lut_texture;
+            glDeleteTextures(1, &name);
+            effects_gl_end(&gl);
+        }
+    }
+#else
+    (void)render;
+#endif
+    state->lut_texture = 0;
+}
+
+static void drop_lut(struct a11y_render *render, struct output_state *state) {
+    drop_lut_texture(render, state);
+    free(state->lut);
+    state->lut = NULL;
+    state->lut_size = 0;
+    state->lut_dirty = state->lut_failed = false;
+}
+
 static void output_destroyed(struct wl_listener *listener, void *data) {
     (void)data;
     struct output_state *state = wl_container_of(listener, state, destroy);
+    drop_lut(state->render, state);
     drop_copy(state);
     wl_list_remove(&state->destroy.link);
     wl_list_remove(&state->link);
@@ -112,6 +147,7 @@ void a11y_render_destroy(struct a11y_render *render) {
     struct output_state *state, *next;
     wl_list_for_each_safe(state, next, &render->outputs, link) {
         set_locks(state, false, false);
+        drop_lut(render, state);
         drop_copy(state);
         wl_list_remove(&state->destroy.link);
         wl_list_remove(&state->link);
@@ -129,8 +165,11 @@ bool a11y_render_wants(struct a11y_render *render, struct wlr_scene_output *view
     if (!render || !render->available || !view || !output) return false;
     struct output_state *state = state_for(render, output, frame->active);
     if (!state) return false;
-    if (frame->active) {
-        set_locks(state, frame->software_cursor, true);
+    const bool lut = state->lut && !state->lut_failed;
+    if (frame->active || lut) {
+        // The hardware pointer plane would skip the colour table, so with one the pointer is
+        // drawn into the frame too, as KWin colour-manages its pointer.
+        set_locks(state, frame->software_cursor || lut, true);
         state->active = true;
         return true;
     }
@@ -139,7 +178,9 @@ bool a11y_render_wants(struct a11y_render *render, struct wlr_scene_output *view
         // because the swapchain's older buffers still hold post-processed frames.
         set_locks(state, false, false);
         drop_copy(state);
+        drop_lut_texture(render, state);
         state->active = false;
+        state->drawn = false;
         wlr_damage_ring_add_whole(&view->damage_ring);
     }
     return false;
@@ -168,6 +209,20 @@ static const char fragment_body[] =
     "uniform mat3 matrix;\n"
     "uniform float invert_on;\n"
     "uniform vec4 tint;\n"
+    "uniform float lut_on;\n"
+    "uniform sampler2D lut;\n"
+    "uniform float lut_size;\n"
+    "vec3 lut_apply(vec3 c) {\n"
+    "    // Blue picks two slices of the tiled table; red and green filter within each.\n"
+    "    vec3 p = clamp(c, 0.0, 1.0) * (lut_size - 1.0);\n"
+    "    float b0 = floor(p.b);\n"
+    "    float b1 = min(b0 + 1.0, lut_size - 1.0);\n"
+    "    float y = (p.g + 0.5) / lut_size;\n"
+    "    float w = lut_size * lut_size;\n"
+    "    vec3 c0 = texture2D(lut, vec2((b0 * lut_size + p.r + 0.5) / w, y)).rgb;\n"
+    "    vec3 c1 = texture2D(lut, vec2((b1 * lut_size + p.r + 0.5) / w, y)).rgb;\n"
+    "    return mix(c0, c1, p.b - b0);\n"
+    "}\n"
     "vec3 to_linear(vec3 c) {\n"
     "    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));\n"
     "}\n"
@@ -199,6 +254,7 @@ static const char fragment_body[] =
     "    if (color_on > 0.5) rgb = to_srgb(clamp(matrix * to_linear(rgb), 0.0, 1.0));\n"
     "    if (invert_on > 0.5) rgb = vec3(color.a) - rgb;\n"
     "    rgb = mix(rgb, tint.rgb * color.a, tint.a);\n"
+    "    if (lut_on > 0.5 && color.a > 0.0) rgb = lut_apply(rgb / color.a) * color.a;\n"
     "    gl_FragColor = vec4(rgb, color.a);\n"
     "}\n";
 
@@ -228,6 +284,9 @@ static bool build_program(struct program *program, bool external) {
     program->matrix = glGetUniformLocation(id, "matrix");
     program->invert_on = glGetUniformLocation(id, "invert_on");
     program->tint = glGetUniformLocation(id, "tint");
+    program->lut_on = glGetUniformLocation(id, "lut_on");
+    program->lut = glGetUniformLocation(id, "lut");
+    program->lut_size = glGetUniformLocation(id, "lut_size");
     program->ok = true;
     return true;
 }
@@ -247,6 +306,38 @@ static bool ensure_copy(struct a11y_render *render, struct output_state *state, 
     state->width = width;
     state->height = height;
     return true;
+}
+
+// Uploads the output's colour table when it changed. True when there is one to sample.
+static bool upload_lut(struct output_state *state) {
+    if (!state->lut || state->lut_failed) return false;
+    if (state->lut_texture && !state->lut_dirty) return true;
+    const GLsizei width = (GLsizei)(state->lut_size * state->lut_size);
+    const GLsizei height = (GLsizei)state->lut_size;
+    GLint max = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max);
+    if (width > max) {
+        wlr_log(WLR_ERROR, "Colour table of size %u is too big for this GPU (largest texture %d) on %s",
+            state->lut_size, max, state->output->name);
+        state->lut_failed = true;
+        return false;
+    }
+    if (!state->lut_texture) {
+        GLuint name = 0;
+        glGenTextures(1, &name);
+        state->lut_texture = name;
+    }
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, state->lut_texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, state->lut);
+    glActiveTexture(GL_TEXTURE0);
+    state->lut_dirty = false;
+    return state->lut_texture != 0;
 }
 
 // Draws `frame` into `target`, reading the scene's frame from `state->copy`.
@@ -315,12 +406,26 @@ static bool post_process(struct a11y_render *render, struct output_state *state,
         glUniformMatrix3fv(program->matrix, 1, GL_FALSE, columns);
         glUniform1f(program->invert_on, frame->invert ? 1.0f : 0.0f);
         glUniform4f(program->tint, frame->tint[0], frame->tint[1], frame->tint[2], frame->tint[3]);
+        const bool lut = upload_lut(state);
+        glUniform1f(program->lut_on, lut ? 1.0f : 0.0f);
+        glUniform1i(program->lut, 1);
+        glUniform1f(program->lut_size, lut ? (GLfloat)state->lut_size : 2.0f);
+        if (lut) {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, state->lut_texture);
+            glActiveTexture(GL_TEXTURE0);
+        }
         static const GLfloat quad[8] = {0, 0, 1, 0, 0, 1, 1, 1};
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
         glEnableVertexAttribArray(0);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glDisableVertexAttribArray(0);
+        if (lut) {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glActiveTexture(GL_TEXTURE0);
+        }
         glBindTexture(tex_target, 0);
         glUseProgram(0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -349,6 +454,12 @@ bool a11y_render_commit(struct a11y_render *render, struct wlr_scene_output *vie
         const struct a11y_frame *frame) {
     struct output_state *state = state_for(render, output, true);
     if (!state) return wlr_scene_output_commit(view, NULL);
+    // Like wlr_scene_output_commit, draw nothing when nothing changed, or the post pass would
+    // redraw every output at its full refresh rate for as long as zoom or a colour table is on.
+    if (state->drawn && !state->lut_dirty && !wlr_scene_output_needs_frame(view)
+            && memcmp(&state->last, frame, sizeof(*frame)) == 0) {
+        return true;
+    }
     // Every pixel can change with zoom or colour, and older swapchain buffers hold other frames.
     wlr_damage_ring_add_whole(&view->damage_ring);
     struct wlr_output_state pending;
@@ -360,6 +471,35 @@ bool a11y_render_commit(struct a11y_render *render, struct wlr_scene_output *vie
         }
     }
     ok = ok && wlr_output_commit_state(output, &pending);
+    state->drawn = ok;
+    if (ok) state->last = *frame;
     wlr_output_state_finish(&pending);
     return ok;
+}
+
+bool a11y_render_set_output_lut(struct a11y_render *render, struct wlr_output *output, const float *rgb,
+        uint32_t size) {
+    if (!render || !output) return false;
+    if (!rgb) {
+        struct output_state *state = state_for(render, output, false);
+        if (state && state->lut) {
+            drop_lut(render, state);
+            wlr_output_schedule_frame(output);
+        }
+        return true;
+    }
+    if (!render->available || !a11y_lut_size_ok(size)) return false;
+    struct output_state *state = state_for(render, output, true);
+    if (!state) return false;
+    const size_t bytes = (size_t)size * size * size * 4;
+    uint8_t *texels = malloc(bytes);
+    if (!texels) return false;
+    a11y_lut_pack(rgb, size, texels);
+    free(state->lut);
+    state->lut = texels;
+    state->lut_size = size;
+    state->lut_dirty = true;
+    state->lut_failed = false;
+    wlr_output_schedule_frame(output);
+    return true;
 }

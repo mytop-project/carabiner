@@ -125,3 +125,15 @@ struct a11y_frame {
 // Builds the frame for an output at `output` (layout box) with wl_output `transform`.
 void a11y_build_frame(struct a11y_state *state, const struct a11y_settings *settings, struct a11y_rect output,
     struct a11y_rect screen, int transform, struct a11y_point cursor, int64_t now_ms, struct a11y_frame *frame);
+
+// Output colour lookup tables (3D LUTs), as the displays code builds from an ICC profile.
+// `rgb` holds size³ RGB triples, red fastest then green then blue: the entry for grid point
+// (r, g, b) is rgb[3 * (r + size * (g + size * b))]. Values are 0..1 (clamped), input and output
+// both being the encoded values the display receives.
+#define A11Y_LUT_MIN_SIZE 2
+#define A11Y_LUT_MAX_SIZE 64
+bool a11y_lut_size_ok(uint32_t size);
+// GLES 2 has no 3D textures, so the table goes up as one 2D RGBA8 image size*size wide and
+// size high: the blue slices side by side, red across each slice, green down. Texel (x, y) is
+// grid point (r = x % size, g = y, b = x / size). `out` holds size³ * 4 bytes.
+void a11y_lut_pack(const float *rgb, uint32_t size, uint8_t *out);

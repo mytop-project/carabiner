@@ -197,6 +197,39 @@ static void test_transforms(void) {
     CHECK(NEAR(frame.lens_rect[0], 0.4) && NEAR(frame.lens_rect[2], 0.2) && NEAR(frame.lens_zoom, 2.0));
 }
 
+static void test_lut(void) {
+    CHECK(!a11y_lut_size_ok(1) && a11y_lut_size_ok(2) && a11y_lut_size_ok(64) && !a11y_lut_size_ok(65));
+    // A 3-point table that maps (r, g, b) to (b, r, g) with a few out-of-range values.
+    enum { N = 3 };
+    float rgb[N * N * N * 3];
+    for (int b = 0; b < N; b++) {
+        for (int g = 0; g < N; g++) {
+            for (int r = 0; r < N; r++) {
+                float *e = rgb + 3 * (r + N * (g + N * b));
+                e[0] = b / 2.0f;
+                e[1] = r / 2.0f;
+                e[2] = g / 2.0f;
+            }
+        }
+    }
+    rgb[0] = -1.0f;
+    rgb[1] = 2.0f;
+    uint8_t texels[N * N * N * 4];
+    a11y_lut_pack(rgb, N, texels);
+    for (int y = 0; y < N; y++) {
+        for (int x = 0; x < N * N; x++) {
+            const uint8_t *t = texels + 4 * (y * N * N + x);
+            const int r = x % N, g = y, b = x / N;
+            if (r == 0 && g == 0 && b == 0) {
+                CHECK(t[0] == 0 && t[1] == 255);
+                continue;
+            }
+            CHECK(t[0] == (uint8_t)(b * 255 / 2 + (b == 1)) && t[1] == (uint8_t)(r * 255 / 2 + (r == 1)));
+            CHECK(t[2] == (uint8_t)(g * 255 / 2 + (g == 1)) && t[3] == 255);
+        }
+    }
+}
+
 int main(void) {
     test_shortcuts();
     test_bell();
@@ -204,6 +237,7 @@ int main(void) {
     test_zoom_source();
     test_colorblind();
     test_transforms();
+    test_lut();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

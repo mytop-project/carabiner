@@ -385,3 +385,29 @@ void a11y_build_frame(struct a11y_state *state, const struct a11y_settings *sett
     }
     frame->active = frame->zoom || frame->lens || frame->color || frame->invert || frame->tint[3] > 0.0f;
 }
+
+bool a11y_lut_size_ok(uint32_t size) {
+    return size >= A11Y_LUT_MIN_SIZE && size <= A11Y_LUT_MAX_SIZE;
+}
+
+static uint8_t lut_byte(float value) {
+    if (!(value > 0.0f)) return 0;   // also NaN
+    if (value >= 1.0f) return 255;
+    return (uint8_t)lrintf(value * 255.0f);
+}
+
+void a11y_lut_pack(const float *rgb, uint32_t size, uint8_t *out) {
+    const size_t width = (size_t)size * size;
+    for (uint32_t b = 0; b < size; b++) {
+        for (uint32_t g = 0; g < size; g++) {
+            for (uint32_t r = 0; r < size; r++) {
+                const float *in = rgb + 3 * (r + (size_t)size * (g + (size_t)size * b));
+                uint8_t *texel = out + 4 * ((size_t)g * width + (size_t)b * size + r);
+                texel[0] = lut_byte(in[0]);
+                texel[1] = lut_byte(in[1]);
+                texel[2] = lut_byte(in[2]);
+                texel[3] = 255;
+            }
+        }
+    }
+}
