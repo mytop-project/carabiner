@@ -101,9 +101,6 @@ struct decoration {
     int64_t last_click_ms;  // the last unhandled left press, for double clicks
     uint32_t last_click_section;
     double pointer_x, pointer_y;
-    // Touch: the one finger played as the left button.
-    bool touching;
-    int32_t touch_id;
 };
 
 static int64_t now_ms(void) {
@@ -509,7 +506,6 @@ static void set_section(struct decoration *decoration, uint32_t section) {
 
 static void reset_pointer(struct decoration *decoration) {
     hide_tooltip(decoration->manager, decoration);
-    decoration->touching = false;
     decoration->hovering = false;
     decoration->buttons = 0;
     decoration->press_waiting = false;
@@ -1324,47 +1320,3 @@ void decoration_grab_ended(struct decoration *decoration) {
 const char *decoration_cursor(const struct decoration *decoration) {
     return decoration ? decoration_section_cursor(decoration->section) : "default";
 }
-
-// --- Touch -----------------------------------------------------------------------------------------------------
-
-bool decoration_touching(const struct decoration *decoration) {
-    return decoration && decoration->touching;
-}
-
-bool decoration_touch_down(struct decoration *decoration, int32_t id, double x, double y, uint32_t time_msec,
-        uint32_t modifiers) {
-    if (!decoration) return false;
-    if (decoration->touching) return true;  // another finger while one is down: swallowed, as in KWin
-    if (!drawn(decoration)) return false;
-    decoration->touching = true;
-    decoration->touch_id = id;
-    decoration_pointer_motion(decoration, x, y, time_msec);
-    decoration_pointer_button(decoration, BTN_LEFT, true, time_msec, modifiers);
-    return true;
-}
-
-bool decoration_touch_motion(struct decoration *decoration, int32_t id, double x, double y, uint32_t time_msec) {
-    if (!decoration || !decoration->touching) return false;
-    if (id != decoration->touch_id) return true;
-    decoration_pointer_motion(decoration, x, y, time_msec);
-    return true;
-}
-
-bool decoration_touch_up(struct decoration *decoration, int32_t id, uint32_t time_msec, uint32_t modifiers) {
-    if (!decoration || !decoration->touching) return false;
-    if (id != decoration->touch_id) return true;
-    decoration->touching = false;
-    decoration_pointer_button(decoration, BTN_LEFT, false, time_msec, modifiers);
-    decoration_pointer_leave(decoration);
-    return true;
-}
-
-void decoration_touch_cancel(struct decoration *decoration) {
-    if (!decoration || !decoration->touching) return;
-    decoration->touching = false;
-    // Released away from every button, so a cancelled finger clicks nothing.
-    decoration->pointer_x = decoration->pointer_y = -10000;
-    decoration_pointer_cancel(decoration);
-    decoration_pointer_leave(decoration);
-}
-

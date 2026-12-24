@@ -399,47 +399,6 @@ int main(void) {
     helper_send(&req, sizeof(req) - 4, -1);
     CHECK(request_calls == 2);
 
-    // Touch: the first finger is the left button; others are swallowed; a drag moves; lifting leaves.
-    drain();
-    const int grabs_before = grab_calls;
-    CHECK(decoration_touch_down(decoration, 7, 200, 12, 7000, 0));
-    CHECK(decoration_touching(decoration));
-    CHECK(receive_type(buffer, sizeof(buffer), &got) == RDP_POINTER);
-    memcpy(&pointer, buffer, sizeof(pointer));
-    CHECK(pointer.kind == RDP_POINTER_MOTION && pointer.x == 200 && pointer.y == 12);
-    CHECK(receive_type(buffer, sizeof(buffer), &got) == RDP_POINTER);
-    memcpy(&pointer, buffer, sizeof(pointer));
-    CHECK(pointer.kind == RDP_POINTER_PRESS && pointer.button == RDP_BUTTON_LEFT);
-    result.button = RDP_BUTTON_LEFT;
-    result.accepted = 0;
-    result.section = RDP_SECTION_TITLEBAR;
-    helper_send(&result, sizeof(result), -1);
-    CHECK(decoration_touch_down(decoration, 8, 300, 12, 7001, 0));  // second finger: swallowed
-    CHECK(helper_receive(buffer, sizeof(buffer)) == 0);
-    CHECK(decoration_touch_motion(decoration, 8, 320, 12, 7002));   // its motion too
-    CHECK(helper_receive(buffer, sizeof(buffer)) == 0);
-    CHECK(decoration_touch_motion(decoration, 7, 230, 12, 7003));
-    CHECK(grab_calls == grabs_before + 1 && last_edges == WLR_EDGE_NONE);
-    decoration_grab_ended(decoration);
-    drain();
-    CHECK(decoration_touch_up(decoration, 7, 7004, 0));
-    CHECK(!decoration_touching(decoration));
-    CHECK(receive_type(buffer, sizeof(buffer), &got) == RDP_POINTER);
-    memcpy(&pointer, buffer, sizeof(pointer));
-    CHECK(pointer.kind == RDP_POINTER_RELEASE);
-    CHECK(receive_type(buffer, sizeof(buffer), &got) == RDP_POINTER);
-    memcpy(&pointer, buffer, sizeof(pointer));
-    CHECK(pointer.kind == RDP_POINTER_LEAVE);
-    CHECK(!decoration_touch_up(decoration, 8, 7005, 0));  // nothing held any more: not ours
-    // A cancelled finger releases away from the buttons.
-    CHECK(decoration_touch_down(decoration, 9, 200, 12, 7100, 0));
-    drain();
-    decoration_touch_cancel(decoration);
-    CHECK(receive_type(buffer, sizeof(buffer), &got) == RDP_POINTER);
-    memcpy(&pointer, buffer, sizeof(pointer));
-    CHECK(pointer.kind == RDP_POINTER_RELEASE && pointer.x < 0);
-    drain();
-
     // A one-way maximize reaches the helper as one axis only.
     struct decoration_state vertical = bigger;
     vertical.maximized_vertical = true;

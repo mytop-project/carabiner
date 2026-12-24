@@ -119,20 +119,6 @@ void decoration_pointer_button(struct decoration *decoration, uint32_t button, b
 void decoration_pointer_axis(struct decoration *decoration, bool horizontal, double delta, uint32_t time_msec);
 // Something else took the pointer mid-press (a menu opened): release every held button in the decoration.
 void decoration_pointer_cancel(struct decoration *decoration);
-// Touch on the frame, as KWin's DecorationEventFilter::touchDown/touchMotion/touchUp: the first finger is played
-// as the left button (a hover move to it, a press, then moves; lifting releases and leaves). x, y: frame
-// coordinates. Each returns true when the event belongs to the decoration (other fingers that land while one is
-// down are swallowed) and false when the caller should handle it. Only one decoration may hold a finger at a
-// time: the caller keeps which one. A move or resize that begin_grab starts from a touch must follow the finger.
-bool decoration_touch_down(struct decoration *decoration, int32_t id, double x, double y, uint32_t time_msec,
-    uint32_t modifiers);
-bool decoration_touch_motion(struct decoration *decoration, int32_t id, double x, double y, uint32_t time_msec);
-bool decoration_touch_up(struct decoration *decoration, int32_t id, uint32_t time_msec, uint32_t modifiers);
-// The finger was cancelled (the compositor took the touch sequence): release without a click.
-void decoration_touch_cancel(struct decoration *decoration);
-bool decoration_touching(const struct decoration *decoration);
-// Pens on the frame go through decoration_pointer_*, as KWin's tabletToolEvent does: proximity in and motion are
-// pointer motion, the tip is the left button, proximity out is a leave.
 // A move or resize the decoration started has ended (the button came up during the grab).
 void decoration_grab_ended(struct decoration *decoration);
 // The xcursor name for the pointer's place on the frame.
