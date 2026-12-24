@@ -806,6 +806,7 @@ static void run_screen_edge_action(struct server *server, enum screen_edge_actio
 static char *read_config_text(const char *name);
 static struct wl_client *xwayland_client(struct server *server);
 static bool xwayland_sharing_allowed(struct server *server);
+static void xwayland_settings_reload(void *data);
 static bool input_panel_should_show(struct server *server);
 static bool input_method_exited(struct server *server, pid_t pid, bool crashed);
 static void nightlight_apply(struct server *server, bool force);
