@@ -146,7 +146,7 @@ def main():
 
     # Launch feedback: did the area next to the pointer change while the app started?
     w("## Launch feedback (bouncing icon by the pointer)\n")
-    w("Pointer at 400,300. Share of pixels changed in the 64x64 area right of and below the pointer, compared with the screen before launching.\n")
+    w("Pointer at 400,300. Share of pixels changed in the 64x64 area right of and below the pointer, compared with the screen before launching. Rows starting `probe-` launch an app that never opens a window, so a change there is the startup feedback alone (it should go after the 5 s timeout).\n")
     w("| Frame | KDE Plasma | Lavender |")
     w("|---|---|---|")
     frames = {}
@@ -168,14 +168,14 @@ def main():
         cells = []
         for d in DESKTOPS:
             shot = frames.get(d, {}).get(n)
-            before = frames.get(d, {}).get("before")
+            before = frames.get(d, {}).get("probe-before" if n.startswith("probe-") else "before")
             if shot is None:
                 cells.append("not taken")
                 continue
             name = f"{d}-launch-{n}.png"
             shutil.copy(shot, report / "screens" / name)
             frac = None
-            if Image is not None and before is not None and n != "before":
+            if Image is not None and before is not None and n not in ("before", "probe-before"):
                 box = (400 + 8, 300 + 8, 400 + 72, 300 + 72)
                 a = Image.open(before).convert("RGB").crop(box)
                 b = Image.open(shot).convert("RGB").crop(box)

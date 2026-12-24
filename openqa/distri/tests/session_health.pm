@@ -23,6 +23,8 @@ sub run ($self) {
     script_run 'coredumpctl list --no-legend > /var/tmp/oqa/coredumps.txt 2>&1';
     # The first lines of each crash's backtrace, for the report.
     script_run q{for p in $(coredumpctl list --no-legend 2>/dev/null | awk '{print $5}'); do coredumpctl info "$p" 2>/dev/null | sed -n '1,/^$/p;/Stack trace/,+25p' | head -60; echo ----; done > /var/tmp/oqa/coredump-info.txt}, timeout => 120;
+    # What each crashed program printed before it died (its own journal lines, not the core dump report).
+    script_run q{for p in $(coredumpctl list --no-legend 2>/dev/null | awk '{print $5}'); do echo "== $p"; journalctl -b -o short-monotonic --no-pager _PID=$p 2>/dev/null | tail -n 40; done >> /var/tmp/oqa/coredump-info.txt}, timeout => 60;
     my $fds = script_output(q{journalctl -b --no-pager | grep -c 'Too many open files' || true}, proceed_on_failure => 1);
     $fds =~ s/\s+//g;
     record_row('bus broker never ran out of descriptors', $fds eq '0' ? 'pass' : 'fail', "$fds 'Too many open files' lines");

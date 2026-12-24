@@ -37,6 +37,9 @@ systemctl enable --force "$(basename "$unit")" || fail "systemctl enable $unit"
 systemctl set-default graphical.target
 # Tests take longer than the default idle times: no sleep, no automatic screen lock or screen off.
 systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+# Launch feedback probe (openQA launch_feedback): an app that never opens a window, so the area by the pointer
+# shows only the startup feedback until it times out.
+printf '[Desktop Entry]\nType=Application\nName=Slow Start Probe\nExec=sleep 15\nIcon=preferences-system\nStartupNotify=true\nTerminal=false\n' > /usr/share/applications/oqa-slow-start.desktop
 install -d -o tester -g tester /home/tester/.config
 printf '[Daemon]\nAutolock=false\nLockOnResume=false\n' > /home/tester/.config/kscreenlockerrc
 printf '[AC][Display]\nDimDisplayWhenIdle=false\nTurnOffDisplayWhenIdle=false\n[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n' > /home/tester/.config/powerdevilrc

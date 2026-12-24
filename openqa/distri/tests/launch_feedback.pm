@@ -46,6 +46,38 @@ sub run ($self) {
     # Close a launcher left open.
     select_console "tty$vt";
     send_key 'esc';
+
+    # The same with an app that never opens a window (oqa-slow-start.desktop, written at image build): what
+    # changes by the pointer is the startup feedback alone, until its timeout (5 s by default).
+    root_console();
+    my $have_probe = script_run('test -f /usr/share/applications/oqa-slow-start.desktop') == 0;
+    return unless $have_probe;
+    select_console "tty$vt";
+    mouse_set(400, 300);
+    sleep 2;
+    save_screenshot;
+    record_info('pointer:probe-before', 'nothing starting');
+    send_key 'alt-f1';
+    sleep 3;
+    type_string 'Slow Start Probe', max_interval => 30;
+    sleep 3;
+    save_screenshot;
+    record_info('probe-search', 'typed Slow Start Probe');
+    send_key 'ret';
+    for my $i (1 .. 8) {
+        sleep 0.4;
+        save_screenshot;
+        record_info("pointer:probe-$i", 'probe starting, no window');
+    }
+    sleep 6;
+    save_screenshot;
+    record_info('pointer:probe-after-timeout', 'feedback should be gone');
+    root_console();
+    my $probe = script_run('pgrep -u tester -f "sleep 15" >/dev/null') == 0;
+    record_info('probe', $probe ? 'probe process ran' : 'probe process not found');
+    script_run 'pkill -u tester -f "^sleep 15$"';
+    select_console "tty$vt";
+    send_key 'esc';
 }
 
 sub test_flags ($self) { {fatal => 0} }
