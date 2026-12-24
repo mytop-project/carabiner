@@ -85,6 +85,9 @@ jobs:
           grep -n -B3 -A25 'tabletToolPosition\|devicePointToGlobalPosition\|mapToOutput\|tabletTool.*position\|outputTransform' \
             /src/kwin-*/src/backends/libinput/connection.cpp /src/kwin-*/src/backends/libinput/device.cpp /src/kwin-*/src/tablet_input.cpp \
             /src/kwin-*/src/input.cpp 2>/dev/null | head -400 || true
+          echo "===== how KWin hands pen events to windows"
+          grep -n -B2 -A120 'class TabletInputFilter' /src/kwin-*/src/input.cpp | head -420 || true
+          grep -n -B2 -A40 'isClientSupported\|emulat' /src/kwin-*/src/tablet_input.cpp /src/kwin-*/src/input.cpp | head -200 || true
           echo "===== grep: touch edges, touchscreen gestures, auto rotation, virtual keyboard"
           grep -n -B2 -A12 "TouchBorderActivate\|registerTouchscreenSwipeShortcut\|touchEdge\|TouchEdges\|autoRotat\|AutoRotation\|X-KDE-Wayland-VirtualKeyboard\|devicePointToGlobalPosition\|applyScreenToDevice" \
             $(grep -E '/(screenedge|tabbox|tabboxconfig|virtualdesktops|overvieweffect|windowvieweffect|outputconfigurationstore|connection|device|gestures|globalshortcuts|placement)\.(cpp|h)$|\.kcfg$' /out/files.txt) || true
