@@ -155,6 +155,7 @@
 #include "window_switcher.h"
 #include "overview.h"
 #include "cursor_theme_runtime.h"
+#include "xwayland_listen.h"
 // Piece K (K24): every cursor image the compositor sets goes through cursor_theme_runtime.c, so a live theme
 // change knows whether to re-show a compositor cursor or leave a client's cursor alone.
 #define wlr_cursor_set_xcursor cursor_theme_set_xcursor
@@ -304,6 +305,8 @@ struct server {
     struct wlr_xcursor_manager *cursor_theme;
     struct cursor_theme_choice cursor_choice;   // theme and size in use (cursor_theme.h)
     void *cursor_theme_watch;                   // KGlobalSettings CursorChanged (piece K)
+    struct xwayland_listen *xwayland_listen;     // keys shared with X11 apps, kwinrc [Xwayland] (piece K)
+    void *xwayland_settings_watch;
     struct wlr_idle_notifier_v1 *idle_notifier;
     struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
     struct wl_listener new_idle_inhibitor;
@@ -797,6 +800,8 @@ static void start_input_method(struct server *server);
 static void update_input_panel(struct server *server);
 static void run_screen_edge_action(struct server *server, enum screen_edge_action action);
 static char *read_config_text(const char *name);
+static struct wl_client *xwayland_client(struct server *server);
+static bool xwayland_sharing_allowed(struct server *server);
 static bool input_panel_should_show(struct server *server);
 static bool input_method_exited(struct server *server, pid_t pid, bool crashed);
 static void nightlight_apply(struct server *server, bool force);
@@ -7524,6 +7529,9 @@ static void keyboard_key_deliver(struct wl_listener *listener, void *data) {
         return;
     }
     wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
+    xwayland_listen_set_client(server->xwayland_listen, xwayland_client(server));   // piece K, K25
+    xwayland_listen_key(server->xwayland_listen, keyboard, event->time_msec, event->keycode,
+        event->state == WL_KEYBOARD_KEY_STATE_PRESSED, xwayland_sharing_allowed(server));
     if (launch) start_child(device->server, device->server->launcher, LAUNCHER_CHILD);
 }
 
@@ -9529,6 +9537,9 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     }
     const uint32_t serial = wlr_seat_pointer_notify_button(server->seat,
         event->time_msec, event->button, event->state);
+    xwayland_listen_set_client(server->xwayland_listen, xwayland_client(server));   // piece K, K25
+    xwayland_listen_button(server->xwayland_listen, event->time_msec, event->button,
+        event->state == WL_POINTER_BUTTON_STATE_PRESSED, xwayland_sharing_allowed(server));
     bool finish_grab = server->seat->pointer_state.button_count == 0;
 #if WLR_HAS_XWAYLAND
     if (event->button == BTN_LEFT) {
@@ -11623,6 +11634,8 @@ static void facade_bus_attached(void *data, void *bus) {
     struct server *server = data;
     cursor_theme_unwatch(server->cursor_theme_watch);
     server->cursor_theme_watch = bus ? cursor_theme_watch(bus, cursor_theme_changed, server) : NULL;
+    xwayland_settings_unwatch(server->xwayland_settings_watch);
+    server->xwayland_settings_watch = bus ? xwayland_settings_watch(bus, xwayland_settings_reload, server) : NULL;
     attach_window_info(server, bus);
     kwin_virtual_keyboard_dbus_destroy(server->kwin_virtual_keyboard);
     server->kwin_virtual_keyboard = NULL;
@@ -11900,8 +11913,38 @@ static void window_policy_reload(struct server *server) {
     }
 }
 
+// Legacy X11 App Support (piece K, K25): kwinrc [Xwayland], read at start, on org.kde.KWin.reconfigure and on
+// KConfig's change notice for kwinrc.
+static void xwayland_settings_reload(void *data) {
+    struct server *server = data;
+    char *kwinrc = read_config_text("kwinrc");
+    struct xwayland_settings settings;
+    xwayland_settings_from_kwinrc(kwinrc, &settings);
+    free(kwinrc);
+    xwayland_listen_set_settings(server->xwayland_listen, &settings);
+}
+
+// The Xwayland server's client, so shared keys can reach it; NULL while it isn't running.
+static struct wl_client *xwayland_client(struct server *server) {
+#if WLR_HAS_XWAYLAND
+    if (server->xwayland && server->xwayland->server) return server->xwayland->server->client;
+#else
+    (void)server;
+#endif
+    return NULL;
+}
+
+// Whether keys may be shared with X11 apps now: never while locked or into a password or other secret field.
+static bool xwayland_sharing_allowed(struct server *server) {
+    if (server->locked) return false;
+    const struct text_input *field = focused_text_input(server);
+    return !field || !xwayland_settings_field_is_secret(field->input->current.content_type.hint,
+        field->input->current.content_type.purpose);
+}
+
 static void facade_reconfigure(void *data) {
     struct server *server = data;
+    xwayland_settings_reload(server);
     window_policy_reload(server);
     if (server->form_factor) {
         form_factor_load_override(server->form_factor, saved_tablet_mode_override());
@@ -12309,6 +12352,8 @@ int main(int argc, char *argv[]) {
         goto cleanup;
     }
     server.relative_pointer = wlr_relative_pointer_manager_v1_create(server.display);
+    server.xwayland_listen = xwayland_listen_create(server.seat);
+    xwayland_settings_reload(&server);
     wlr_cursor_attach_output_layout(server.cursor, server.layout);
     wlr_cursor_set_xcursor(server.cursor, server.cursor_theme, "default");
     struct wlr_xdg_shell *xdg = wlr_xdg_shell_create(server.display, 6);
@@ -13021,6 +13066,10 @@ cleanup:
     }
     cursor_theme_unwatch(server.cursor_theme_watch);
     server.cursor_theme_watch = NULL;
+    xwayland_settings_unwatch(server.xwayland_settings_watch);
+    server.xwayland_settings_watch = NULL;
+    xwayland_listen_destroy(server.xwayland_listen);
+    server.xwayland_listen = NULL;
     if (server.cursor_theme) {
         wlr_xcursor_manager_destroy(server.cursor_theme);
     }

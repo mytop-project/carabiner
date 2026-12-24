@@ -348,7 +348,7 @@ executable(
    'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
    'kwin_virtual_keyboard_dbus.c',
    'touch_edges.c',
-   'cursor_theme.c', 'cursor_theme_runtime.c',
+   'cursor_theme.c', 'cursor_theme_runtime.c', 'xwayland_settings.c', 'xwayland_listen.c',
    'touch_swipe.c',
    'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c', 'effects_gl.c', 'blur.c',
    effects_protocol_sources,
@@ -827,6 +827,16 @@ session_restore_test = executable(
   include_directories: include_directories('.'),
 )
 test('session-restore', session_restore_test, timeout: 60)
+
+# Piece K (tracker #1017): Legacy X11 App Support settings and KWin's key filter.
+xwayland_settings_test = executable(
+  'test-xwayland-settings',
+  ['tests/test_xwayland_settings.c', 'xwayland_settings.c', 'kconfig_file.c'],
+  c_args: test_c_args,
+  dependencies: [xkbcommon],
+  include_directories: include_directories('.'),
+)
+test('xwayland-settings', xwayland_settings_test, timeout: 30)
 
 # Piece K (tracker #1017): the pointer theme choice.
 cursor_theme_test = executable(
