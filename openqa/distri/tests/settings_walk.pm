@@ -22,6 +22,12 @@ sub run ($self) {
     $vt =~ s/\s+//g;
     $vt = 1 unless $vt =~ /^[1-6]$/;
     select_console "tty$vt";
+    # Nothing left open from earlier tests (a launcher popup would cover every window and make the baseline
+    # match each page): Escape twice, then wait for popups to close.
+    send_key 'esc';
+    sleep 1;
+    send_key 'esc';
+    sleep 3;
     save_screenshot;
     record_info('baseline', 'desktop before the walk');
     my $n = 0;

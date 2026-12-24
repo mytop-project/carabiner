@@ -43,8 +43,10 @@ sub run ($self) {
     my $started = script_run('( for i in $(seq 20); do pgrep -u tester -x dolphin >/dev/null && exit 0; sleep 1; done; exit 1 )', timeout => 40) == 0;
     record_row('launcher starts an app from the keyboard', $started ? 'pass' : 'fail', 'Alt+F1, type dolphin, Enter');
     script_run 'pkill -u tester -x dolphin';
-    # Close a launcher left open.
+    # Close a launcher left open (the first Escape clears its search field).
     select_console "tty$vt";
+    send_key 'esc';
+    sleep 1;
     send_key 'esc';
 
     # The same with an app that never opens a window (oqa-slow-start.desktop, written at image build): what
@@ -77,6 +79,9 @@ sub run ($self) {
     record_row('launcher starts the windowless probe app', $probe ? 'pass' : 'fail', 'Alt+F1, type Oqaprobe, Enter; sleep 31 running afterwards');
     script_run 'pkill -u tester -f "^sleep 31$"';
     select_console "tty$vt";
+    # The launcher's search field takes the first Escape; the second closes it.
+    send_key 'esc';
+    sleep 1;
     send_key 'esc';
 }
 
