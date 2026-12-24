@@ -122,6 +122,7 @@
 #include "kwin_virtual_keyboard_dbus.h"
 #include "touch_edges.h"
 #include "touch_swipe.h"
+#include "keyboard_avoid.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
@@ -465,6 +466,7 @@ struct server {
     struct kwin_virtual_keyboard_dbus *kwin_virtual_keyboard;   // org.kde.KWin /VirtualKeyboard
     struct touch_edges touch_edges;           // KDE's touchscreen edge swipes (tracker #1018, 3.5)
     struct touch_swipe touch_swipe;           // KDE's three-finger touchscreen swipes (tracker #1018, 3.5)
+    struct window *keyboard_window;           // the window the on-screen keyboard moved out of its way
     struct wlr_text_input_manager_v3 *text_input_manager;
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
@@ -678,6 +680,8 @@ struct window {
     unsigned workspace;
     struct wlr_box restored;
     struct wlr_box configured_area;
+    struct wlr_box keyboard_restore;          // saved when the on-screen keyboard appeared (keyboard_avoid.c)
+    struct wlr_box keyboard_applied;          // what the keyboard last asked this window to be
     struct wlr_box resize_anchor;
     uint32_t resize_anchor_edges, resize_final_serial;
     bool hidden_by_show_desktop;
@@ -5237,6 +5241,8 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
 
 static void unmap_window(struct window *window) {
     struct server *server = window->server;
+    if (server->keyboard_window == window) server->keyboard_window = NULL;
+    window->keyboard_restore = window->keyboard_applied = (struct wlr_box){0};
     if (window_visible(window) && !window_animation_exempt(window)) {
         effects_scene_window_closing(server->effects, window->tree, window_layout_box(window));
     }
@@ -5328,6 +5334,7 @@ static void window_commit(struct wl_listener *listener, void *data) {
 static void window_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
+    if (window->server->keyboard_window == window) window->server->keyboard_window = NULL;
     cancel_switcher_for_window(window);
     keyboard_layouts_window_gone(window->server->keyboard_layouts, window);
     overview_forget(window->server->overview, window);
@@ -6273,6 +6280,7 @@ static void xwayland_dissociate(struct wl_listener *listener, void *data) {
 static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
     (void)data;
     struct window *window = wl_container_of(listener, window, destroy);
+    if (window->server->keyboard_window == window) window->server->keyboard_window = NULL;
     cancel_switcher_for_window(window);
     keyboard_layouts_window_gone(window->server->keyboard_layouts, window);
     overview_forget(window->server->overview, window);
@@ -10697,6 +10705,89 @@ static bool input_panel_should_show(struct server *server) {
     }
 }
 
+// kwinrc [Wayland] OverlayVirtualKeyboardOnWindows: the keyboard covers windows
+// instead of moving them.
+static bool keyboard_overlays_windows(void) {
+    char path[PATH_MAX], value[16];
+    return kconfig_config_path("kwinrc", path, sizeof(path))
+        && kconfig_file_value(path, "Wayland", "OverlayVirtualKeyboardOnWindows", value, sizeof(value))
+        && strcmp(value, "true") == 0;
+}
+
+static struct keyboard_avoid_box avoid_box(struct wlr_box box) {
+    return (struct keyboard_avoid_box){box.x, box.y, box.width, box.height};
+}
+
+static void set_keyboard_window_box(struct window *window, struct wlr_box box) {
+    const struct wlr_box current = window_layout_box(window);
+    const struct wlr_box applied = window->keyboard_applied;
+    if ((current.x == box.x && current.y == box.y && current.width == box.width && current.height == box.height)
+            || (applied.x == box.x && applied.y == box.y && applied.width == box.width && applied.height == box.height)) {
+        return;
+    }
+    window->keyboard_applied = box;
+    if (window->maximized || window->tile_mode) {
+        window->configured_area = box;   // the next work area change puts it back
+    }
+    position_window(window, box.x, box.y);
+    window->ops->request_size(window, box.width, box.height);
+}
+
+// Window::setVirtualKeyboardGeometry with an empty keyboard: the saved box
+// comes back (the work area for a maximized window, which update_window_area sets).
+static void release_keyboard_window(struct server *server) {
+    struct window *window = server->keyboard_window;
+    server->keyboard_window = NULL;
+    if (!window) {
+        return;
+    }
+    const struct wlr_box restore = window->keyboard_restore;
+    window->keyboard_restore = window->keyboard_applied = (struct wlr_box){0};
+    if (restore.width <= 0 || restore.height <= 0 || window->fullscreen) {
+        return;
+    }
+    if (window->maximized || window->tile_mode) {
+        window->configured_area = (struct wlr_box){0};
+        update_window_area(window);
+        return;
+    }
+    const struct wlr_box current = window_layout_box(window);
+    if (current.x != restore.x || current.y != restore.y
+            || current.width != restore.width || current.height != restore.height) {
+        position_window(window, restore.x, restore.y);
+        window->ops->request_size(window, restore.width, restore.height);
+    }
+}
+
+// InputMethod::updateInputPanelState: the window with the text field gets out
+// of the way of a bottom keyboard, as keyboard_avoid.c says.
+static void avoid_keyboard(struct server *server, struct window *window, struct output *output,
+        struct wlr_box keyboard) {
+    if (server->keyboard_window != window) {
+        release_keyboard_window(server);
+    }
+    if (!window) {
+        return;
+    }
+    if (server->keyboard_window != window) {
+        server->keyboard_window = window;
+        window->keyboard_restore = window_layout_box(window);
+        window->keyboard_applied = (struct wlr_box){0};
+    }
+    if (window->fullscreen || keyboard_overlays_windows()) {
+        return;
+    }
+    struct wlr_box area = output->usable;
+    if (area.width <= 0 || area.height <= 0) {
+        return;
+    }
+    struct keyboard_avoid_box target;
+    if (keyboard_avoid_geometry(avoid_box(window->keyboard_restore), avoid_box(keyboard), avoid_box(area),
+            window->maximized, &target)) {
+        set_keyboard_window_box(window, (struct wlr_box){target.x, target.y, target.width, target.height});
+    }
+}
+
 // The keyboard window: shown while its text field is active and the show rule
 // said yes, never over the lock screen. Placed as KWin places it: its input
 // region centred along the bottom of the usable area of the output that holds
@@ -10705,6 +10796,7 @@ static void update_input_panel(struct server *server) {
     if (!server->input_panel_node) {
         server->input_panel_visible = false;
         kwin_virtual_keyboard_dbus_changed(server->kwin_virtual_keyboard);
+        release_keyboard_window(server);
         return;
     }
     struct wlr_surface *surface = server->input_panel_surface;
@@ -10715,6 +10807,9 @@ static void update_input_panel(struct server *server) {
     wlr_scene_node_set_enabled(&server->input_panel_node->node, visible);
     server->input_panel_visible = visible;
     kwin_virtual_keyboard_dbus_changed(server->kwin_virtual_keyboard);
+    if (!visible || input_panel_surface_mode(surface) != INPUT_PANEL_TOPLEVEL) {
+        release_keyboard_window(server);
+    }
     if (!visible) {
         return;
     }
@@ -10739,6 +10834,10 @@ static void update_input_panel(struct server *server) {
     const int x = width < area.width ? area.x + (area.width - width) / 2 : full.x + (full.width - width) / 2;
     const int y = area.y + area.height - height;
     wlr_scene_node_set_position(&server->input_panel_node->node, x - extents.x1, y - extents.y1);
+    if (input_panel_surface_mode(surface) == INPUT_PANEL_TOPLEVEL) {
+        // KWin's panel frame is the input region's bounding box where it was placed.
+        avoid_keyboard(server, window, output, (struct wlr_box){x, y, width, height});
+    }
 }
 
 // org.kde.KWin /VirtualKeyboard: the tray button, the portal and the settings page.
