@@ -62,6 +62,30 @@ static void on_cursor(void *window, const char *name) {
     snprintf(last_cursor, sizeof(last_cursor), "%s", name);
 }
 
+static struct wlr_scene_tree *tooltip_tree;
+
+static bool on_pointer_place(void *data, double *x, double *y, int *cursor_size, struct decoration_box *screen) {
+    (void)data;
+    *x = 500;
+    *y = 300;
+    *cursor_size = 24;
+    *screen = (struct decoration_box){0, 0, 1920, 1080};
+    return true;
+}
+
+static struct wlr_scene_buffer *tooltip_buffer(void) {
+    struct wlr_scene_node *node;
+    wl_list_for_each(node, &tooltip_tree->children, link) {
+        if (node->type == WLR_SCENE_NODE_BUFFER) return wlr_scene_buffer_from_node(node);
+    }
+    return NULL;
+}
+
+static bool tooltip_shown(void) {
+    const struct wlr_scene_buffer *buffer = tooltip_buffer();
+    return buffer && buffer->node.enabled;
+}
+
 static void pump(void) {
     for (int i = 0; i < 8; i++) wl_event_loop_dispatch(loop, 0);
 }
@@ -134,6 +158,16 @@ static void test_helpers(void) {
     CHECK(strcmp(decoration_section_cursor(RDP_SECTION_RIGHT), "e-resize") == 0);
     CHECK(strcmp(decoration_section_cursor(RDP_SECTION_TITLEBAR), "default") == 0);
     CHECK(strcmp(decoration_section_cursor(99), "default") == 0);
+
+    // Tooltips sit below and right of the cursor, flip at the display's edges, go beside a huge cursor.
+    const struct decoration_box screen = {0, 0, 1920, 1080};
+    int x, y;
+    decoration_place_tooltip(500, 300, 24, screen, 100, 30, &x, &y);
+    CHECK(x == 502 && y == 324);
+    decoration_place_tooltip(1900, 1070, 24, screen, 100, 30, &x, &y);
+    CHECK(x == 1798 && y == 1040);
+    decoration_place_tooltip(500, 300, 96, screen, 100, 30, &x, &y);
+    CHECK(x == 548 && y == 300);
 }
 
 int main(void) {
@@ -141,6 +175,7 @@ int main(void) {
     loop = wl_event_loop_create();
     struct wlr_scene *scene = wlr_scene_create();
     struct wlr_scene_tree *window_tree = wlr_scene_tree_create(&scene->tree);
+    tooltip_tree = wlr_scene_tree_create(&scene->tree);
     int pair[2];
     if (!loop || !scene || !window_tree || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) {
         return 1;
@@ -153,6 +188,8 @@ int main(void) {
         .request = on_request,
         .begin_grab = on_grab,
         .cursor_changed = on_cursor,
+        .tooltip_tree = tooltip_tree,
+        .pointer_place = on_pointer_place,
     };
     struct decoration_manager *manager = decoration_manager_create_for_fd(&host, pair[0]);
     CHECK(manager && !decoration_manager_ready(manager));
@@ -298,6 +335,33 @@ int main(void) {
     decoration_pointer_button(decoration, BTN_LEFT, false, 3002, 0);
     drain();
 
+    // A button's tooltip goes by the cursor, as Qt places one, and goes away when the pointer leaves.
+    struct rdp_tooltip tip = {.header = {.type = RDP_TOOLTIP, .window = id}, .present = 1,
+        .scale = RDP_SCALE_DENOMINATOR * 2, .image_width = 120, .image_height = 40, .stride = 480};
+    helper_send(&tip, sizeof(tip), memfd_with(480 * 40, false));
+    CHECK(!tooltip_shown());  // pixels in an fd that can shrink are refused
+    helper_send(&tip, sizeof(tip), memfd_with(480 * 40, true));
+    struct wlr_scene_buffer *shown = tooltip_buffer();
+    CHECK(tooltip_shown() && shown->dst_width == 60 && shown->dst_height == 20);
+    CHECK(shown && shown->node.x == 502 && shown->node.y == 324);
+    struct rdp_tooltip hide_tip = {.header = {.type = RDP_TOOLTIP, .window = id}};
+    helper_send(&hide_tip, sizeof(hide_tip), -1);
+    CHECK(!tooltip_shown());
+    helper_send(&tip, sizeof(tip), memfd_with(480 * 40, true));
+    CHECK(tooltip_shown());
+    decoration_pointer_leave(decoration);
+    CHECK(!tooltip_shown());
+    helper_send(&tip, sizeof(tip), memfd_with(480 * 40, true));  // crossed the leave: dropped
+    CHECK(!tooltip_shown());
+    decoration_pointer_motion(decoration, 160, 14, 3003);
+    helper_send(&tip, sizeof(tip), memfd_with(480 * 40, true));
+    CHECK(tooltip_shown());
+    decoration_pointer_button(decoration, BTN_LEFT, true, 3004, 0);
+    CHECK(!tooltip_shown());  // a press takes it down
+    helper_send(&result, sizeof(result), -1);
+    decoration_pointer_button(decoration, BTN_LEFT, false, 3005, 0);
+    drain();
+
     // Double click on the titlebar: maximise (TitlebarDoubleClickCommand).
     result.accepted = 0;
     decoration_pointer_button(decoration, BTN_LEFT, true, 4000, 0);
@@ -334,6 +398,16 @@ int main(void) {
     // A message of the wrong size is ignored.
     helper_send(&req, sizeof(req) - 4, -1);
     CHECK(request_calls == 2);
+
+    // A one-way maximize reaches the helper as one axis only.
+    struct decoration_state vertical = bigger;
+    vertical.maximized_vertical = true;
+    decoration_set_state(decoration, &vertical);
+    CHECK(receive_type(buffer, sizeof(buffer), &got) == RDP_WINDOW_STATE);
+    memcpy(&sent_state, buffer, sizeof(sent_state));
+    CHECK((sent_state.flags & RDP_STATE_MAXIMIZED_VERTICALLY) && !(sent_state.flags & RDP_STATE_MAXIMIZED_HORIZONTALLY));
+    decoration_set_state(decoration, &bigger);
+    drain();
 
     // Fullscreen hides the frame and gives the space back.
     struct decoration_state fullscreen = bigger;

@@ -34,6 +34,10 @@ enum decoration_request {
     DECORATION_REQUEST_SHOW_APPLICATION_MENU,
 };
 
+struct decoration_box {
+    int x, y, width, height;
+};
+
 struct decoration_host {
     void *data;
     struct wl_event_loop *loop;
@@ -61,6 +65,11 @@ struct decoration_host {
     // Return true when no move or resize may start from a drag after it (it started one, or opened a menu).
     // Unset: a right press on the titlebar asks for the window menu.
     bool (*press_command)(void *window_data, uint32_t button);
+
+    // Button tooltips. tooltip_tree: where they go, above the windows; NULL for none. pointer_place: the
+    // pointer in layout coordinates, the cursor's size and the box of the display it is on; false when unknown.
+    struct wlr_scene_tree *tooltip_tree;
+    bool (*pointer_place)(void *data, double *x, double *y, int *cursor_size, struct decoration_box *screen);
 };
 
 struct decoration_manager *decoration_manager_create(const struct decoration_host *host);
@@ -77,7 +86,9 @@ struct decoration_extents {
 struct decoration_state {
     int width, height;     // client area, logical pixels
     float scale;           // the display's scale
-    bool active, maximized, fullscreen;
+    bool active, fullscreen;
+    // KWin's MaximizeHorizontal and MaximizeVertical: both for a full maximize, one for a one-way maximize.
+    bool maximized_horizontal, maximized_vertical;
     bool closeable, maximizable, minimizable, movable, resizable, modal;
     bool keep_above, keep_below;
     uint32_t adjacent_edges;  // WLR_EDGE_* the window is tiled against
@@ -114,5 +125,8 @@ void decoration_grab_ended(struct decoration *decoration);
 const char *decoration_cursor(const struct decoration *decoration);
 
 // Pure helpers, exposed for tests.
+// Where a width x height tooltip goes for the pointer at x, y, as Qt's QTipLabel::placeTip puts one.
+void decoration_place_tooltip(double x, double y, int cursor_size, struct decoration_box screen, int width,
+    int height, int *out_x, int *out_y);
 uint32_t decoration_section_edges(uint32_t section);       // rdp_section -> WLR_EDGE_*
 const char *decoration_section_cursor(uint32_t section);  // rdp_section -> xcursor name

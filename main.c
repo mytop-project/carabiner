@@ -5684,7 +5684,9 @@ static void sync_decoration(struct window *window) {
         .height = geometry.height,
         .scale = scale,
         .active = window->ops->is_activated(window),
-        .maximized = window->maximized,
+        // Lavender maximizes both ways today; piece E's one-way maximize sets these two apart.
+        .maximized_horizontal = window->maximized,
+        .maximized_vertical = window->maximized,
         .fullscreen = window->fullscreen,
         .closeable = !window->not_closeable,
         .maximizable = !fixed,
@@ -5830,6 +5832,20 @@ static void decoration_window_cursor(void *data, const char *name) {
     if (server->decoration_pointer_window == window && !server->grabbed_window) {
         wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, name);
     }
+}
+
+// For a button's tooltip: the pointer, the cursor's size and the display it is on.
+static bool decoration_pointer_place(void *data, double *x, double *y, int *cursor_size, struct decoration_box *screen) {
+    struct server *server = data;
+    *x = server->cursor->x;
+    *y = server->cursor->y;
+    *cursor_size = server->cursor_choice.size > 0 ? server->cursor_choice.size : 24;
+    struct wlr_output *output = wlr_output_layout_output_at(server->layout, *x, *y);
+    if (!output) return false;
+    struct wlr_box box;
+    wlr_output_layout_get_box(server->layout, output, &box);
+    *screen = (struct decoration_box){box.x, box.y, box.width, box.height};
+    return true;
 }
 
 // The window whose decoration frame is at lx, ly (shadows take no input), and the point in frame coordinates.
@@ -13401,6 +13417,8 @@ int main(int argc, char *argv[]) {
             .cursor_changed = decoration_window_cursor,
             .double_click = decoration_window_double_click,
             .press_command = decoration_window_press_command,
+            .tooltip_tree = server.layers[OVERLAY],
+            .pointer_place = decoration_pointer_place,
         };
         // Optional: without the helper every client draws its own decorations.
         server.decorations = decoration_manager_create(&decoration_host);

@@ -36,6 +36,7 @@ window (no DESTROY needed); after a later `ready = 1` it announces them again.
 | `RDP_SECTION` | the frame section under the pointer changed (Qt::WindowFrameSection) | `rdp_section_message` |
 | `RDP_PRESS_RESULT` | after every `RDP_POINTER` press: whether the decoration took it, and the section | `rdp_press_result` |
 | `RDP_REQUEST` | a button or the decoration asked for close, minimise, maximise, the window menu… | `rdp_request` |
+| `RDP_TOOLTIP` | a button's tooltip, after KWin's wake-up delay (700 ms, or 20 ms right after another); `present = 0` hides it | `rdp_tooltip` + memfd (`present = 1`) |
 
 Messages for a window carabiner already destroyed are dropped; that is normal, they crossed its DESTROY.
 
@@ -54,3 +55,14 @@ A press the decoration didn't take (`accepted = 0`) starts KWin's delayed move o
 the drag distance (Manhattan length) from the press: titlebar moves, edges and corners resize. Two such left
 presses on the same section within the double-click interval run the titlebar double-click command. A right press
 on the titlebar asks for the window menu.
+
+## Tooltips (carabiner side)
+- Shown only while the pointer is on that window's frame with no button held; a tooltip that arrives after the
+  pointer left or pressed is dropped. Leaving the frame, a press, the frame being hidden or the window going
+  away takes it down without waiting for the helper.
+- Placed as Qt 6's `QTipLabel::placeTip`: 2 px right of the pointer and one cursor height below it (beside the
+  pointer when the cursor is more than twice the tooltip's height), moved left or above when it would leave the
+  display, then kept on the display. It takes no input and sits in the overlay layer.
+- The image is `image_width x image_height` pixels drawn at `scale`; it is shown at that size divided by the
+  scale. Sides over `RDP_MAX_TOOLTIP_SIDE` and fds that can shrink are refused.
+

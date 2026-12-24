@@ -55,6 +55,10 @@ struct decoration_manager {
     size_t queued;
     struct wl_list decorations;
     int64_t restarts[RESTART_LIMIT];
+    // The one button tooltip on screen, and the window whose button it belongs to.
+    struct wlr_scene_buffer *tooltip;
+    struct wl_listener tooltip_destroy;
+    struct decoration *tooltip_owner;
 };
 
 struct pixels {
@@ -218,6 +222,46 @@ static bool input_accepted_never(struct wlr_scene_buffer *buffer, double *sx, do
     return false;
 }
 
+// Qt 6's QTipLabel::placeTip (qtooltip.cpp): below and right of the cursor's hot spot, or beside a cursor much
+// taller than the tip; flipped left or above when it would leave the display, then kept on it.
+void decoration_place_tooltip(double x, double y, int cursor_size, struct decoration_box screen, int width,
+        int height, int *out_x, int *out_y) {
+    if (cursor_size <= 0) cursor_size = 16;  // QPlatformCursor::size()'s default
+    int px = (int)floor(x), py = (int)floor(y);
+    if (cursor_size > 2 * height) {
+        px += cursor_size / 2;
+    } else {
+        px += 2;
+        py += cursor_size;
+    }
+    const int right = screen.x + screen.width, bottom = screen.y + screen.height;
+    if (px + width > right) px -= 4 + width;
+    if (py + height > bottom) py -= 24 + height;
+    if (py < screen.y) py = screen.y;
+    if (px + width > right) px = right - width;
+    if (px < screen.x) px = screen.x;
+    if (py + height > bottom) py = bottom - height;
+    *out_x = px;
+    *out_y = py;
+}
+
+// Takes the tooltip down; owner NULL: whoever's it is.
+static void hide_tooltip(struct decoration_manager *manager, const struct decoration *owner) {
+    if (!manager || !manager->tooltip_owner || (owner && manager->tooltip_owner != owner)) return;
+    manager->tooltip_owner = NULL;
+    if (!manager->tooltip) return;
+    wlr_scene_buffer_set_buffer(manager->tooltip, NULL);
+    wlr_scene_node_set_enabled(&manager->tooltip->node, false);
+}
+
+static void tooltip_node_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct decoration_manager *manager = wl_container_of(listener, manager, tooltip_destroy);
+    wl_list_remove(&manager->tooltip_destroy.link);
+    manager->tooltip = NULL;
+    manager->tooltip_owner = NULL;
+}
+
 // --- Sending -------------------------------------------------------------------------------------------------
 
 static void manager_lost(struct decoration_manager *manager);
@@ -280,7 +324,8 @@ static void send_text(struct decoration *decoration, uint32_t type, const char *
 static uint32_t state_flags(const struct decoration_state *state) {
     uint32_t flags = 0;
     if (state->active) flags |= RDP_STATE_ACTIVE;
-    if (state->maximized) flags |= RDP_STATE_MAXIMIZED_HORIZONTALLY | RDP_STATE_MAXIMIZED_VERTICALLY;
+    if (state->maximized_horizontal) flags |= RDP_STATE_MAXIMIZED_HORIZONTALLY;
+    if (state->maximized_vertical) flags |= RDP_STATE_MAXIMIZED_VERTICALLY;
     if (state->closeable) flags |= RDP_STATE_CLOSEABLE;
     if (state->maximizable) flags |= RDP_STATE_MAXIMIZABLE;
     if (state->minimizable) flags |= RDP_STATE_MINIMIZABLE;
@@ -360,7 +405,10 @@ static void place_piece(struct wlr_scene_buffer *buffer, const struct rdp_rect *
 static void layout(struct decoration *decoration) {
     const bool show = drawn(decoration) && decoration->have_state;
     wlr_scene_node_set_enabled(&decoration->tree->node, show);
-    if (!show) return;
+    if (!show) {
+        hide_tooltip(decoration->manager, decoration);
+        return;
+    }
     const struct rdp_borders *b = &decoration->borders;
     const int client_width = decoration->state.width > 0 ? decoration->state.width : 1;
     const int client_height = decoration->state.height > 0 ? decoration->state.height : 1;
@@ -457,6 +505,7 @@ static void set_section(struct decoration *decoration, uint32_t section) {
 }
 
 static void reset_pointer(struct decoration *decoration) {
+    hide_tooltip(decoration->manager, decoration);
     decoration->hovering = false;
     decoration->buttons = 0;
     decoration->press_waiting = false;
@@ -617,6 +666,56 @@ static void handle_shadow(struct decoration *decoration, const struct rdp_shadow
     layout(decoration);
 }
 
+static void handle_tooltip(struct decoration *decoration, const struct rdp_tooltip *tip, int fd) {
+    struct decoration_manager *manager = decoration->manager;
+    if (!tip->present) {
+        hide_tooltip(manager, decoration);
+        return;
+    }
+    // Only for the frame under the pointer: a tooltip that crossed the pointer leaving or pressing is dropped.
+    if (!decoration->hovering || decoration->buttons || !drawn(decoration) || !manager->host.tooltip_tree
+            || !manager->host.pointer_place) {
+        return;
+    }
+    const uint32_t w = tip->image_width, h = tip->image_height;
+    const bool ok = w > 0 && h > 0 && w <= RDP_MAX_TOOLTIP_SIDE && h <= RDP_MAX_TOOLTIP_SIDE
+        && tip->stride >= w * 4u && tip->stride <= RDP_MAX_TOOLTIP_SIDE * 4u
+        && tip->scale >= RDP_SCALE_DENOMINATOR / 4 && tip->scale <= RDP_SCALE_DENOMINATOR * 16;
+    struct pixels *pixels = ok && fd >= 0 ? pixels_from_memfd(fd, w, h, tip->stride) : NULL;
+    if (!pixels) {
+        wlr_log(WLR_ERROR, "Decorations: the helper sent a tooltip that doesn't check out; ignored");
+        return;
+    }
+    double px, py;
+    int cursor_size = 0;
+    struct decoration_box screen = {0};
+    if (!manager->host.pointer_place(manager->host.data, &px, &py, &cursor_size, &screen)) {
+        wlr_buffer_drop(&pixels->base);
+        return;
+    }
+    if (!manager->tooltip) {
+        manager->tooltip = wlr_scene_buffer_create(manager->host.tooltip_tree, NULL);
+        if (!manager->tooltip) {
+            wlr_buffer_drop(&pixels->base);
+            return;
+        }
+        manager->tooltip->point_accepts_input = input_accepted_never;
+        manager->tooltip_destroy.notify = tooltip_node_destroyed;
+        wl_signal_add(&manager->tooltip->node.events.destroy, &manager->tooltip_destroy);
+    }
+    const int width = (int)ceil((double)w * RDP_SCALE_DENOMINATOR / tip->scale - 1e-6);
+    const int height = (int)ceil((double)h * RDP_SCALE_DENOMINATOR / tip->scale - 1e-6);
+    int x, y;
+    decoration_place_tooltip(px, py, cursor_size, screen, width > 0 ? width : 1, height > 0 ? height : 1, &x, &y);
+    wlr_scene_buffer_set_buffer(manager->tooltip, &pixels->base);
+    wlr_buffer_drop(&pixels->base);
+    wlr_scene_buffer_set_dest_size(manager->tooltip, width > 0 ? width : 1, height > 0 ? height : 1);
+    wlr_scene_node_set_position(&manager->tooltip->node, x, y);
+    wlr_scene_node_raise_to_top(&manager->tooltip->node);
+    wlr_scene_node_set_enabled(&manager->tooltip->node, true);
+    manager->tooltip_owner = decoration;
+}
+
 static void maybe_begin_grab(struct decoration *decoration, double x, double y) {
     if (!decoration->grab_pending) return;
     const double dx = x - decoration->press_x, dy = y - decoration->press_y;
@@ -716,6 +815,7 @@ static void handle_message(struct decoration_manager *manager, const unsigned ch
         struct rdp_section_message section;
         struct rdp_press_result press;
         struct rdp_request request;
+        struct rdp_tooltip tooltip;
     } m;
 #define TAKE(member) \
     do { \
@@ -754,6 +854,10 @@ static void handle_message(struct decoration_manager *manager, const unsigned ch
     case RDP_REQUEST:
         TAKE(request);
         if (decoration) handle_request(decoration, &m.request);
+        return;
+    case RDP_TOOLTIP:
+        TAKE(tooltip);
+        if (decoration) handle_tooltip(decoration, &m.tooltip, fd);
         return;
     default:
         break;
@@ -979,6 +1083,10 @@ void decoration_manager_destroy(struct decoration_manager *manager) {
     }
     close_connection(manager);
     if (manager->restart_timer) wl_event_source_remove(manager->restart_timer);
+    if (manager->tooltip) {
+        wl_list_remove(&manager->tooltip_destroy.link);
+        wlr_scene_node_destroy(&manager->tooltip->node);
+    }
     free(manager);
 }
 
@@ -1032,6 +1140,7 @@ void decoration_destroy(struct decoration *decoration) {
         const struct rdp_header message = {.type = RDP_WINDOW_DESTROY, .window = decoration->id};
         send_message(decoration->manager, &message, sizeof(message));
     }
+    hide_tooltip(decoration->manager, decoration);
     wl_list_remove(&decoration->link);
     wlr_scene_node_destroy(&decoration->tree->node);
     free(decoration);
@@ -1054,7 +1163,8 @@ bool decoration_wanted(const struct decoration *decoration) {
 
 static bool same_state(const struct decoration_state *a, const struct decoration_state *b) {
     return a->width == b->width && a->height == b->height && a->scale == b->scale && a->active == b->active
-        && a->maximized == b->maximized && a->fullscreen == b->fullscreen && a->closeable == b->closeable
+        && a->maximized_horizontal == b->maximized_horizontal && a->maximized_vertical == b->maximized_vertical
+        && a->fullscreen == b->fullscreen && a->closeable == b->closeable
         && a->maximizable == b->maximizable && a->minimizable == b->minimizable && a->movable == b->movable
         && a->resizable == b->resizable && a->modal == b->modal && a->adjacent_edges == b->adjacent_edges
         && a->keep_above == b->keep_above && a->keep_below == b->keep_below;
@@ -1135,6 +1245,7 @@ void decoration_pointer_motion(struct decoration *decoration, double x, double y
 void decoration_pointer_leave(struct decoration *decoration) {
     if (!decoration || !decoration->hovering) return;
     decoration->hovering = false;
+    hide_tooltip(decoration->manager, decoration);
     // A held button keeps the decoration's press going, as Qt's implicit grab does.
     if (!decoration->buttons) {
         send_pointer(decoration, RDP_POINTER_LEAVE, 0, 0, 0, 0, 0);
@@ -1148,6 +1259,7 @@ void decoration_pointer_button(struct decoration *decoration, uint32_t button, b
     const uint32_t qt_button = rdp_button_from_linux(button);
     if (!qt_button) return;
     if (pressed) {
+        hide_tooltip(decoration->manager, decoration);  // a press takes a tooltip down, as in Qt
         decoration->buttons |= qt_button;
         decoration->press_waiting = true;
         decoration->press_button = qt_button;

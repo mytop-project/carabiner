@@ -13,6 +13,7 @@
 #define RDP_MAX_TEXT 512u            // title and app id bytes, no terminator on the wire
 #define RDP_MAX_ATLAS_SIDE 16384u    // pixels
 #define RDP_MAX_SHADOW_SIDE 2048u    // pixels
+#define RDP_MAX_TOOLTIP_SIDE 4096u  // pixels
 #define RDP_MAX_BORDER 512           // logical pixels, any one border
 #define RDP_SCALE_DENOMINATOR 120u   // scales travel as scale * 120 (wp-fractional-scale's unit)
 
@@ -33,6 +34,7 @@ enum rdp_type {
     RDP_SECTION = 104,
     RDP_PRESS_RESULT = 105,
     RDP_REQUEST = 106,
+    RDP_TOOLTIP = 107,
 };
 
 struct rdp_header {
@@ -212,4 +214,14 @@ struct rdp_request {
     uint32_t kind;             // rdp_request_kind
     uint32_t buttons;          // TOGGLE_MAXIMIZE: the buttons that clicked
     struct rdp_rect rect;      // SHOW_*_MENU: the button's rect, frame coordinates
+};
+
+// A button's tooltip, drawn by the helper the way KWin shows one (QToolTip::showText at the cursor, after
+// KWin's wake-up delay; DecoratedWindowImpl::requestShowToolTip). Carabiner places it by the cursor and drops
+// it when the pointer leaves the frame or presses.
+struct rdp_tooltip {
+    struct rdp_header header;  // RDP_TOOLTIP
+    uint32_t present;          // 0: hide, no fd
+    uint32_t scale;            // drawn at this scale (* RDP_SCALE_DENOMINATOR); logical size = pixels / scale
+    uint32_t image_width, image_height, stride;  // ARGB8888 premultiplied
 };
