@@ -38,6 +38,8 @@
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_cursor_shape_v1.h>
+#include <wlr/types/wlr_tablet_tool.h>
+#include <wlr/types/wlr_tablet_v2.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_pointer_gestures_v1.h>
@@ -471,6 +473,8 @@ struct server {
     struct wl_list text_inputs;
     struct wl_listener new_text_input, keyboard_focus_change;
     struct wl_list tablet_switches;
+    struct wlr_tablet_manager_v2 *tablet_manager;   // zwp_tablet_v2: pens (tracker #1017 K15, #1018)
+    struct wl_list pen_tablets;
     struct output_config *output_config;
     struct wl_list layer_surfaces;
     struct wl_list lock_surfaces;
@@ -602,6 +606,28 @@ struct device {
     double switcher_touch_x, switcher_touch_y, switcher_touch_last_x, switcher_touch_last_y;
     struct wl_listener key, modifiers, destroy;
     struct wl_listener touch_down, touch_up, touch_motion, touch_cancel, touch_frame;
+};
+
+// A pen tablet (a pen digitizer on the screen, or a drawing tablet), handed to
+// windows through zwp_tablet_v2 as KWin's TabletInputFilter does.
+struct pen_tablet {
+    struct server *server;
+    struct wlr_input_device *handle;
+    struct wlr_tablet_v2_tablet *v2;
+    struct wl_list link;
+    bool output_unavailable;
+    struct wl_listener axis, proximity, tip, button, destroy;
+};
+
+// One pen (or eraser) of a tablet, kept as wlr_tablet_tool.data.
+struct pen_tool {
+    struct server *server;
+    struct wlr_tablet_v2_tablet_tool *v2;
+    struct pen_tablet *tablet;          // the tablet it was last seen on
+    double x, y;                        // last position on the tablet, 0..1
+    struct wlr_scene_node *node;        // the surface's node while the tip is down
+    double clip_x, clip_y;
+    struct wl_listener tool_destroy, node_destroy;
 };
 
 // A switch device (lid, tablet mode). It only counts for the form factor once
@@ -7867,6 +7893,8 @@ static void tablet_switch_destroyed(struct wl_listener *listener, void *data) {
     apply_lid_policy(server);
 }
 
+static void add_pen_tablet(struct server *server, struct wlr_input_device *handle);
+
 static void new_input(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_input);
     struct wlr_input_device *handle = data;
@@ -7891,6 +7919,10 @@ static void new_input(struct wl_listener *listener, void *data) {
             }
 #endif
         }
+        return;
+    }
+    if (handle->type == WLR_INPUT_DEVICE_TABLET) {
+        add_pen_tablet(server, handle);
         return;
     }
     if (handle->type != WLR_INPUT_DEVICE_KEYBOARD && handle->type != WLR_INPUT_DEVICE_POINTER
@@ -8054,14 +8086,18 @@ static void touch_surface_unmapped(struct wl_listener *listener, void *data) {
     cancel_touch(contact);
 }
 
-// The display a touchscreen belongs to: the one udev names, the --touch-output
-// choice, or, as KWin does, the display whose size matches or the built-in
-// panel for a built-in touchscreen. NULL means the whole layout.
-static struct output *touch_device_output(struct device *device, const char **wanted_name) {
-    struct server *server = device->server;
-    const char *name = wlr_touch_from_input_device(device->handle)->output_name;
-    if (!name || !*name) {
-        name = server->touch_output;
+// The display a touchscreen or pen tablet belongs to: the one udev names, the
+// --touch-output choice (touchscreens), or, as KWin's applyScreenToDevice does
+// for both, the display whose size matches or the built-in panel for a built-in
+// device. NULL means the whole layout.
+static struct output *absolute_device_output(struct server *server, struct wlr_input_device *handle,
+        const char **wanted_name) {
+    const char *name = NULL;
+    if (handle->type == WLR_INPUT_DEVICE_TOUCH) {
+        name = wlr_touch_from_input_device(handle)->output_name;
+        if (!name || !*name) {
+            name = server->touch_output;
+        }
     }
     *wanted_name = name && *name ? name : NULL;
     struct output *output;
@@ -8076,8 +8112,8 @@ static struct output *touch_device_output(struct device *device, const char **wa
     bool external = false, has_size = false;
     double width_mm = 0, height_mm = 0;
 #ifdef MYTOP_HAVE_LIBINPUT
-    if (wlr_input_device_is_libinput(device->handle)) {
-        struct libinput_device *native = wlr_libinput_get_device_handle(device->handle);
+    if (wlr_input_device_is_libinput(handle)) {
+        struct libinput_device *native = wlr_libinput_get_device_handle(handle);
         if (native) {
             const unsigned bus = libinput_device_get_id_bustype(native);
             external = bus == 0x03 /* BUS_USB */ || bus == 0x05 /* BUS_BLUETOOTH */;
@@ -8102,22 +8138,23 @@ static struct output *touch_device_output(struct device *device, const char **wa
     return picked >= 0 ? by_index[picked] : NULL;
 }
 
-static bool touch_layout_coordinates(struct device *device, double x, double y,
-        double *lx, double *ly) {
+// A touch or pen point (0..1 on the device) in layout coordinates, turned with
+// the display's rotation as KWin's devicePointToGlobalPosition does for both.
+static bool absolute_layout_coordinates(struct server *server, struct wlr_input_device *handle,
+        bool *output_unavailable, double x, double y, double *lx, double *ly) {
     if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) {
         return false;
     }
-    struct server *server = device->server;
-    if (wlr_input_device_is_wl(device->handle)) {
+    if (wlr_input_device_is_wl(handle)) {
         // wlroots 0.19's nested Wayland backend discards which host output was touched.
         if (wl_list_length(&server->outputs) > 1) {
             return false;
         }
     } else {
         const char *name = NULL;
-        struct output *output = touch_device_output(device, &name);
+        struct output *output = absolute_device_output(server, handle, &name);
         if (output) {
-            device->touch_output_unavailable = false;
+            *output_unavailable = false;
             // The touchscreen reports points in the panel's own orientation; turn
             // them with the display's rotation, as KWin does.
             double u, v;
@@ -8129,15 +8166,20 @@ static bool touch_layout_coordinates(struct device *device, double x, double y,
             return box.width > 0 && box.height > 0;
         }
         if (name) {
-            if (!device->touch_output_unavailable) {
-                device->touch_output_unavailable = true;
+            if (!*output_unavailable) {
+                *output_unavailable = true;
                 wlr_log(WLR_INFO, "Touch input is waiting for enabled display %s", name);
             }
             return false;
         }
     }
-    wlr_cursor_absolute_to_layout_coords(server->cursor, device->handle, x, y, lx, ly);
+    wlr_cursor_absolute_to_layout_coords(server->cursor, handle, x, y, lx, ly);
     return isfinite(*lx) && isfinite(*ly);
+}
+
+static bool touch_layout_coordinates(struct device *device, double x, double y, double *lx, double *ly) {
+    return absolute_layout_coordinates(device->server, device->handle, &device->touch_output_unavailable,
+        x, y, lx, ly);
 }
 
 static void focus_input_target(struct server *server, struct focus_target *target,
@@ -8153,6 +8195,237 @@ static void focus_input_target(struct server *server, struct focus_target *targe
                 == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
         focus_layer(server, target->layer);
     }
+}
+
+static void pen_forget_node(struct pen_tool *pen) {
+    if (pen->node) {
+        wl_list_remove(&pen->node_destroy.link);
+        pen->node = NULL;
+    }
+}
+
+static void pen_node_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct pen_tool *pen = wl_container_of(listener, pen, node_destroy);
+    pen_forget_node(pen);
+}
+
+static void pen_tool_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct pen_tool *pen = wl_container_of(listener, pen, tool_destroy);
+    pen_forget_node(pen);
+    wl_list_remove(&pen->tool_destroy.link);
+    free(pen);
+}
+
+static struct pen_tool *pen_tool_for(struct pen_tablet *tablet, struct wlr_tablet_tool *tool) {
+    struct pen_tool *pen = tool->data;
+    if (!pen) {
+        pen = calloc(1, sizeof(*pen));
+        if (!pen) {
+            return NULL;
+        }
+        pen->server = tablet->server;
+        pen->v2 = wlr_tablet_tool_create(tablet->server->tablet_manager, tablet->server->seat, tool);
+        if (!pen->v2) {
+            free(pen);
+            return NULL;
+        }
+        tool->data = pen;
+        listen_wayland(&tool->events.destroy, &pen->tool_destroy, pen_tool_destroyed);
+    }
+    pen->tablet = tablet;
+    return pen;
+}
+
+// Where the pen points, and which surface takes it. While the tip is down the
+// surface it went down on keeps every event, as with a pointer grab.
+static void pen_moved(struct pen_tool *pen, uint32_t time_msec) {
+    (void)time_msec;
+    struct server *server = pen->server;
+    struct pen_tablet *tablet = pen->tablet;
+    double lx, ly;
+    if (!absolute_layout_coordinates(server, tablet->handle, &tablet->output_unavailable, pen->x, pen->y, &lx, &ly)) {
+        return;
+    }
+    note_input_activity(server);
+    if (pen->v2->is_down && pen->v2->focused_surface) {
+        int node_x, node_y;
+        if (pen->node && wlr_scene_node_coords(pen->node, &node_x, &node_y)) {
+            wlr_tablet_v2_tablet_tool_notify_motion(pen->v2, lx - node_x + pen->clip_x, ly - node_y + pen->clip_y);
+        }
+        return;
+    }
+    struct wlr_surface *surface = NULL;
+    struct wlr_scene_node *node = NULL;
+    double sx = 0, sy = 0;
+    if (!server->sleep_veil && !prompt_up(server)) {
+        surface_target(server, lx, ly, &surface, &node, &sx, &sy);
+    }
+    // KWin hands the pen only to surfaces whose client speaks zwp_tablet_v2;
+    // its pointer emulation is off unless KWIN_WAYLAND_EMULATE_TABLET is set.
+    if (!surface || !node || !wlr_surface_accepts_tablet_v2(surface, tablet->v2)) {
+        if (pen->v2->focused_surface) {
+            wlr_tablet_v2_tablet_tool_notify_proximity_out(pen->v2);
+        }
+        pen_forget_node(pen);
+        return;
+    }
+    if (pen->v2->focused_surface != surface) {
+        if (pen->v2->focused_surface) {
+            wlr_tablet_v2_tablet_tool_notify_proximity_out(pen->v2);
+        }
+        wlr_tablet_v2_tablet_tool_notify_proximity_in(pen->v2, tablet->v2, surface);
+    }
+    if (pen->node != node) {
+        pen_forget_node(pen);
+        pen->node = node;
+        listen_wayland(&node->events.destroy, &pen->node_destroy, pen_node_destroyed);
+    }
+    int node_x = 0, node_y = 0;
+    wlr_scene_node_coords(node, &node_x, &node_y);
+    // Hit testing includes a scene-surface clip offset that raw node coordinates omit.
+    pen->clip_x = sx - (lx - node_x);
+    pen->clip_y = sy - (ly - node_y);
+    wlr_tablet_v2_tablet_tool_notify_motion(pen->v2, sx, sy);
+}
+
+static void pen_axes(struct pen_tool *pen, const struct wlr_tablet_tool_axis_event *event) {
+    struct wlr_tablet_v2_tablet_tool *v2 = pen->v2;
+    if (!v2->focused_surface) {
+        return;
+    }
+    const struct wlr_tablet_tool *tool = event->tool;
+    if ((event->updated_axes & WLR_TABLET_TOOL_AXIS_PRESSURE) && tool->pressure) {
+        wlr_tablet_v2_tablet_tool_notify_pressure(v2, event->pressure);
+    }
+    if ((event->updated_axes & WLR_TABLET_TOOL_AXIS_DISTANCE) && tool->distance) {
+        wlr_tablet_v2_tablet_tool_notify_distance(v2, event->distance);
+    }
+    if ((event->updated_axes & (WLR_TABLET_TOOL_AXIS_TILT_X | WLR_TABLET_TOOL_AXIS_TILT_Y)) && tool->tilt) {
+        wlr_tablet_v2_tablet_tool_notify_tilt(v2, event->tilt_x, event->tilt_y);
+    }
+    if ((event->updated_axes & WLR_TABLET_TOOL_AXIS_ROTATION) && tool->rotation) {
+        wlr_tablet_v2_tablet_tool_notify_rotation(v2, event->rotation);
+    }
+    if ((event->updated_axes & WLR_TABLET_TOOL_AXIS_SLIDER) && tool->slider) {
+        wlr_tablet_v2_tablet_tool_notify_slider(v2, event->slider);
+    }
+    if ((event->updated_axes & WLR_TABLET_TOOL_AXIS_WHEEL) && tool->wheel) {
+        wlr_tablet_v2_tablet_tool_notify_wheel(v2, event->wheel_delta, 0);
+    }
+}
+
+static void pen_axis(struct wl_listener *listener, void *data) {
+    struct pen_tablet *tablet = wl_container_of(listener, tablet, axis);
+    const struct wlr_tablet_tool_axis_event *event = data;
+    struct pen_tool *pen = pen_tool_for(tablet, event->tool);
+    if (!pen) return;
+    if (event->updated_axes & WLR_TABLET_TOOL_AXIS_X) pen->x = event->x;
+    if (event->updated_axes & WLR_TABLET_TOOL_AXIS_Y) pen->y = event->y;
+    if (event->updated_axes & (WLR_TABLET_TOOL_AXIS_X | WLR_TABLET_TOOL_AXIS_Y)) {
+        pen_moved(pen, event->time_msec);
+    }
+    pen_axes(pen, event);
+}
+
+static void pen_proximity(struct wl_listener *listener, void *data) {
+    struct pen_tablet *tablet = wl_container_of(listener, tablet, proximity);
+    const struct wlr_tablet_tool_proximity_event *event = data;
+    struct pen_tool *pen = pen_tool_for(tablet, event->tool);
+    if (!pen) return;
+    if (event->state == WLR_TABLET_TOOL_PROXIMITY_OUT) {
+        if (pen->v2->focused_surface) {
+            wlr_tablet_v2_tablet_tool_notify_proximity_out(pen->v2);
+        }
+        pen_forget_node(pen);
+        return;
+    }
+    pen->x = event->x;
+    pen->y = event->y;
+    pen_moved(pen, event->time_msec);
+}
+
+static void pen_tip(struct wl_listener *listener, void *data) {
+    struct pen_tablet *tablet = wl_container_of(listener, tablet, tip);
+    const struct wlr_tablet_tool_tip_event *event = data;
+    struct pen_tool *pen = pen_tool_for(tablet, event->tool);
+    if (!pen) return;
+    struct server *server = tablet->server;
+    if (event->state == WLR_TABLET_TOOL_TIP_UP) {
+        if (pen->v2->is_down) {
+            wlr_tablet_v2_tablet_tool_notify_up(pen->v2);
+        }
+        pen->x = event->x;
+        pen->y = event->y;
+        pen_moved(pen, event->time_msec);
+        return;
+    }
+    // A pen counts as touch for the on-screen keyboard (KWin's NonMouseInput).
+    server->super_tap_device = NULL;
+    server->last_input_touch = true;
+    pen->x = event->x;
+    pen->y = event->y;
+    pen_moved(pen, event->time_msec);
+    if (!pen->v2->focused_surface) {
+        return;
+    }
+    double lx, ly;
+    if (absolute_layout_coordinates(server, tablet->handle, &tablet->output_unavailable, pen->x, pen->y, &lx, &ly)) {
+        struct wlr_surface *surface = NULL;
+        struct wlr_scene_node *node = NULL;
+        double sx, sy;
+        struct focus_target *target = surface_target(server, lx, ly, &surface, &node, &sx, &sy);
+        focus_input_target(server, target, surface);
+    }
+    wlr_tablet_v2_tablet_tool_notify_down(pen->v2);
+}
+
+static void pen_button(struct wl_listener *listener, void *data) {
+    struct pen_tablet *tablet = wl_container_of(listener, tablet, button);
+    const struct wlr_tablet_tool_button_event *event = data;
+    struct pen_tool *pen = pen_tool_for(tablet, event->tool);
+    if (!pen || !pen->v2->focused_surface) return;
+    note_input_activity(tablet->server);
+    wlr_tablet_v2_tablet_tool_notify_button(pen->v2, event->button,
+        event->state == WLR_BUTTON_PRESSED ? ZWP_TABLET_PAD_V2_BUTTON_STATE_PRESSED
+            : ZWP_TABLET_PAD_V2_BUTTON_STATE_RELEASED);
+}
+
+static void pen_tablet_destroyed(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct pen_tablet *tablet = wl_container_of(listener, tablet, destroy);
+    wl_list_remove(&tablet->axis.link);
+    wl_list_remove(&tablet->proximity.link);
+    wl_list_remove(&tablet->tip.link);
+    wl_list_remove(&tablet->button.link);
+    wl_list_remove(&tablet->destroy.link);
+    wl_list_remove(&tablet->link);
+    free(tablet);
+}
+
+static void add_pen_tablet(struct server *server, struct wlr_input_device *handle) {
+    if (!server->tablet_manager) {
+        return;
+    }
+    struct pen_tablet *tablet = calloc(1, sizeof(*tablet));
+    if (!tablet) {
+        return;
+    }
+    tablet->server = server;
+    tablet->handle = handle;
+    tablet->v2 = wlr_tablet_create(server->tablet_manager, server->seat, handle);
+    if (!tablet->v2) {
+        free(tablet);
+        return;
+    }
+    struct wlr_tablet *wlr_tablet = wlr_tablet_from_input_device(handle);
+    listen_wayland(&wlr_tablet->events.axis, &tablet->axis, pen_axis);
+    listen_wayland(&wlr_tablet->events.proximity, &tablet->proximity, pen_proximity);
+    listen_wayland(&wlr_tablet->events.tip, &tablet->tip, pen_tip);
+    listen_wayland(&wlr_tablet->events.button, &tablet->button, pen_button);
+    listen_wayland(&handle->events.destroy, &tablet->destroy, pen_tablet_destroyed);
+    wl_list_insert(&server->pen_tablets, &tablet->link);
 }
 
 /* Taps and swipes inside a window chooser opened by touch (a touch edge bound
@@ -12378,6 +12651,7 @@ int main(int argc, char *argv[]) {
     char preferred_connector[128];
     wl_list_init(&server.devices);
     wl_list_init(&server.tablet_switches);
+    wl_list_init(&server.pen_tablets);
     wl_list_init(&server.text_inputs);
     wl_list_init(&server.touch_contacts);
     wl_list_init(&server.mapped_windows);
@@ -12815,6 +13089,10 @@ int main(int argc, char *argv[]) {
     listen_wayland(&server.cursor->events.button, &server.button, cursor_button);
     listen_wayland(&server.cursor->events.axis, &server.axis, cursor_axis);
     listen_wayland(&server.cursor->events.frame, &server.frame, cursor_frame);
+    server.tablet_manager = wlr_tablet_v2_create(server.display);
+    if (!server.tablet_manager) {
+        wlr_log(WLR_ERROR, "Could not offer pen tablets to windows");
+    }
     server.pointer_gestures = wlr_pointer_gestures_v1_create(server.display);
     if (server.pointer_gestures) {
         listen_wayland(&server.cursor->events.swipe_begin, &server.swipe_begin, gesture_swipe_begin);
