@@ -2,7 +2,7 @@
 # log out through the desktop's own Log Out, log back in, and see whether the apps come back. Then the same with
 # "Start with an empty session" set, where nothing may come back. Stock KDE is the reference.
 # Log out: KDE through ksmserver's org.kde.Shutdown.logout (what Leave > Log Out ends in, without the prompt);
-# Lavender through its launcher's Log Out and the confirmation dialog, from the keyboard.
+# Lavender by quitting plasmashell cleanly, which is what its Log Out action does.
 use Mojo::Base 'basetest', -signatures;
 use testapi;
 use rainbowutils;
@@ -34,12 +34,11 @@ sub log_out ($vt) {
         root_console();
         script_run 'busctl --user -M tester@ call org.kde.Shutdown /Shutdown org.kde.Shutdown logout', timeout => 30;
     } else {
-        launch($vt, 'Log Out');
-        save_screenshot;
-        record_info('logout-prompt', 'after choosing Log Out in the launcher');
-        # Lavender's confirmation dialog opens on Cancel; Tab moves to Log Out.
-        send_key 'tab';
-        send_key 'spc';
+        # Lavender's Log Out action quits plasmashell (lavender-workspace shell/main.cpp, quitMytopSession),
+        # and the compositor ends the session when the shell exits cleanly. plasmashell quits the same way on
+        # SIGTERM ("Quit on SIGTERM to properly save state"), which avoids driving the dialog blind.
+        root_console();
+        script_run 'pkill -TERM -u tester -x plasmashell';
     }
     root_console();
     return script_run("( for i in \$(seq 60); do pgrep -u tester -x $comp >/dev/null || exit 0; sleep 1; done; exit 1 )", timeout => 90) == 0;

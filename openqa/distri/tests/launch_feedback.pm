@@ -59,10 +59,10 @@ sub run ($self) {
     record_info('pointer:probe-before', 'nothing starting');
     send_key 'alt-f1';
     sleep 3;
-    type_string 'Slow Start Probe', max_interval => 30;
+    type_string 'Oqaprobe', max_interval => 30;
     sleep 3;
     save_screenshot;
-    record_info('probe-search', 'typed Slow Start Probe');
+    record_info('probe-search', 'typed Oqaprobe');
     send_key 'ret';
     for my $i (1 .. 8) {
         sleep 0.4;
@@ -73,9 +73,9 @@ sub run ($self) {
     save_screenshot;
     record_info('pointer:probe-after-timeout', 'feedback should be gone');
     root_console();
-    my $probe = script_run('pgrep -u tester -f "sleep 15" >/dev/null') == 0;
-    record_info('probe', $probe ? 'probe process ran' : 'probe process not found');
-    script_run 'pkill -u tester -f "^sleep 15$"';
+    my $probe = script_run('pgrep -u tester -f "sleep 31" >/dev/null') == 0;
+    record_row('launcher starts the windowless probe app', $probe ? 'pass' : 'fail', 'Alt+F1, type Oqaprobe, Enter; sleep 31 running afterwards');
+    script_run 'pkill -u tester -f "^sleep 31$"';
     select_console "tty$vt";
     send_key 'esc';
 }
