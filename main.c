@@ -157,6 +157,7 @@
 #include "virtual_desktops.h"
 #include "window_desktops.h"
 #include "custom_tiles.h"
+#include "tile_editor.h"
 #include "workspace_server.h"
 #include "window_switcher.h"
 #include "overview.h"
@@ -414,6 +415,19 @@ struct server {
     struct wl_event_source *tile_save_timer;
     int custom_snap_tile;             // the custom tile a Shift-drag would drop the window into, or -1
     struct output *custom_snap_output;
+    // The tile editor (Meta+T, tile_editor.h): one view per display, as KWin's effect shows it on every screen.
+    bool tile_editor_open;
+    struct tile_editor_display {
+        struct output *output;
+        struct wlr_scene_buffer *surface;
+        bool layouts_open;
+        struct tile_editor_hit hover;
+    } tile_editor_displays[16];
+    size_t tile_editor_display_count;
+    struct tile_editor_hit tile_editor_drag;  // a handle or floating tile being dragged (TILE_EDITOR_NONE: none)
+    struct output *tile_editor_drag_output;
+    double tile_editor_drag_x, tile_editor_drag_y;
+    uint32_t tile_editor_button, tile_editor_key; // a press the editor took, whose release it takes too
     // Window behaviour from kwinrc (window_options.h). `policy_button` is a press the compositor kept for a
     // Meta+button command, so its release is kept too. Focus follows the pointer through `focus_timer`, after
     // KWin's DelayFocusInterval; `focus_without_raise` lets that focus leave the stacking as it is.
@@ -1721,6 +1735,11 @@ static void setups_load(struct server *server) {
 static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
+    close_tile_editor(output->server);
+    if (output->server->custom_snap_output == output) {
+        output->server->custom_snap_output = NULL;
+        output->server->custom_snap_tile = -1;
+    }
     if (output->portal_capture_count) {
         reset_portal_for_output_change(output->server);
     }
@@ -2688,6 +2707,8 @@ static void desktop_removed(void *data, unsigned position, const char *id) {
     if (switched) restore_focus(server);
 }
 
+static void close_tile_editor(struct server *server);
+
 static void focus_lock_surface(struct server *server, struct wlr_surface *preferred) {
     struct lock_surface *surface;
     struct wlr_surface *candidate = NULL;
@@ -2899,6 +2920,7 @@ static void stop_volume_repeat(struct server *server) {
 
 static void set_locked(struct server *server, bool locked) {
     overview_close(server->overview);
+    if (locked) close_tile_editor(server); // TilesEditorEffect closes on screenAboutToLock
     cancel_switcher(server);
     if (locked && !server->locked) server->locker_recovery_attempted = false;
     if (locked) {
@@ -7807,6 +7829,7 @@ static void keyboard_key_deliver(struct wl_listener *listener, void *data) {
     }
     if (prompt_key(server, keyboard, event)) return;
     if (window_menu_handle_key(server, keyboard, event)) return;
+    if (tile_editor_handle_key(server, keyboard, event)) return;
     if (overview_key_event(device, keyboard, event)) return;
     if (server->switcher_device && (server->switcher_device != device
             || (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_TAB
@@ -9415,6 +9438,297 @@ static void finish_window_menu(struct server *server, struct window_menu_result 
     }
 }
 
+// The tile editor (piece E6 of tracker #1017, tile_editor.h): KWin's tileseditor effect, drawn by the compositor
+// over every display on the switcher's layer, taking the physical seat's pointer and keys while it is open.
+static struct tile_editor_display *tile_editor_display_at(struct server *server, double x, double y) {
+    struct wlr_output *at = wlr_output_layout_output_at(server->layout, x, y);
+    for (size_t i = 0; i < server->tile_editor_display_count; i++) {
+        if (server->tile_editor_displays[i].output->handle == at) return &server->tile_editor_displays[i];
+    }
+    return NULL;
+}
+
+static bool tile_editor_view_of(struct server *server, struct tile_editor_display *display,
+        struct tile_editor_view *view, struct wlr_box *bounds) {
+    wlr_output_layout_get_box(server->layout, display->output->handle, bounds);
+    if (bounds->width <= 0 || bounds->height <= 0) return false;
+    const struct wlr_box usable = display->output->usable;
+    *view = (struct tile_editor_view){
+        .width = bounds->width, .height = bounds->height,
+        .area = {usable.x - bounds->x, usable.y - bounds->y, usable.width, usable.height},
+        .layouts_open = display->layouts_open, .hover = display->hover,
+    };
+    return usable.width > 0 && usable.height > 0;
+}
+
+static void tile_editor_redraw(struct server *server) {
+    for (size_t i = 0; i < server->tile_editor_display_count; i++) {
+        struct tile_editor_display *display = &server->tile_editor_displays[i];
+        struct tile_editor_view view;
+        struct wlr_box bounds;
+        struct tile_layout *layout = tile_layout_for(server, server->workspace, display->output);
+        if (!layout || !tile_editor_view_of(server, display, &view, &bounds)) continue;
+        const double scale = display->output->handle->scale;
+        struct wlr_buffer *pixels = tile_editor_render(&layout->tiles, &view, scale > 4 ? 4 : scale < 1 ? 1 : scale);
+        if (!pixels) continue;
+        if (!display->surface) {
+            display->surface = wlr_scene_buffer_create(server->layers[WINDOW_SWITCHER], pixels);
+        } else {
+            wlr_scene_buffer_set_buffer(display->surface, pixels);
+        }
+        wlr_buffer_drop(pixels);
+        if (!display->surface) continue;
+        wlr_scene_buffer_set_dest_size(display->surface, bounds.width, bounds.height);
+        wlr_scene_node_set_position(&display->surface->node, bounds.x, bounds.y);
+    }
+}
+
+static void close_tile_editor(struct server *server) {
+    if (!server->tile_editor_open) return;
+    for (size_t i = 0; i < server->tile_editor_display_count; i++) {
+        if (server->tile_editor_displays[i].surface) {
+            wlr_scene_node_destroy(&server->tile_editor_displays[i].surface->node);
+        }
+    }
+    server->tile_editor_display_count = 0;
+    server->tile_editor_open = false;
+    server->tile_editor_drag = (struct tile_editor_hit){.action = TILE_EDITOR_NONE, .tile = -1};
+    // A layout changed in the editor is saved now rather than in two seconds.
+    if (server->tile_save_timer) save_tile_layouts(server);
+}
+
+static void open_tile_editor(struct server *server) {
+    if (server->tile_editor_open || server->locked || prompt_up(server) || server->grabbed_window
+            || server->window_menu_open || server->picking_window) {
+        return;
+    }
+    cancel_switcher(server);
+    overview_close(server->overview);
+    server->tile_editor_display_count = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!output->handle->enabled || output->usable.width <= 0 || output->usable.height <= 0) continue;
+        if (server->tile_editor_display_count == sizeof(server->tile_editor_displays) / sizeof(server->tile_editor_displays[0])) {
+            break;
+        }
+        server->tile_editor_displays[server->tile_editor_display_count++] = (struct tile_editor_display){
+            .output = output, .hover = {.action = TILE_EDITOR_NONE, .tile = -1},
+        };
+    }
+    if (server->tile_editor_display_count == 0) return;
+    server->tile_editor_open = true;
+    server->tile_editor_drag = (struct tile_editor_hit){.action = TILE_EDITOR_NONE, .tile = -1};
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+    tile_editor_redraw(server);
+}
+
+// What a press on the editor does.
+static void tile_editor_press(struct server *server, struct tile_editor_display *display, struct tile_editor_hit hit) {
+    struct tile_layout *layout = tile_layout_for(server, server->workspace, display->output);
+    if (!layout) return;
+    struct custom_tiles *tiles = &layout->tiles;
+    bool changed = false;
+    switch (hit.action) {
+    case TILE_EDITOR_BACKGROUND:
+        close_tile_editor(server);
+        return;
+    case TILE_EDITOR_SPLIT_HORIZONTAL:
+        changed = custom_tiles_split(tiles, hit.tile, CUSTOM_TILE_HORIZONTAL) >= 0;
+        break;
+    case TILE_EDITOR_SPLIT_VERTICAL:
+        changed = custom_tiles_split(tiles, hit.tile, CUSTOM_TILE_VERTICAL) >= 0;
+        break;
+    case TILE_EDITOR_ADD_FLOATING:
+        changed = custom_tiles_split(tiles, hit.tile, CUSTOM_TILE_FLOATING) >= 0;
+        break;
+    case TILE_EDITOR_DELETE:
+        changed = custom_tiles_remove(tiles, hit.tile);
+        break;
+    case TILE_EDITOR_PADDING_LESS:
+    case TILE_EDITOR_PADDING_MORE: {
+        const double padding = tiles->padding + (hit.action == TILE_EDITOR_PADDING_MORE ? 1 : -1);
+        if (padding >= 0 && padding <= TILE_EDITOR_PADDING_MAX) {
+            tiles->padding = padding;
+            changed = true;
+        }
+        break;
+    }
+    case TILE_EDITOR_LOAD_LAYOUT:
+        display->layouts_open = true;
+        break;
+    case TILE_EDITOR_CLOSE_LAYOUTS:
+        display->layouts_open = false;
+        break;
+    case TILE_EDITOR_PRESET_TWO_COLUMNS:
+    case TILE_EDITOR_PRESET_THREE_COLUMNS:
+    case TILE_EDITOR_PRESET_TWO_COLUMNS_SPLIT:
+        changed = tile_editor_apply_preset(tiles, hit.action);
+        display->layouts_open = false;
+        break;
+    case TILE_EDITOR_EDGE:
+    case TILE_EDITOR_MOVE:
+        server->tile_editor_drag = hit;
+        server->tile_editor_drag_output = display->output;
+        server->tile_editor_drag_x = server->cursor->x;
+        server->tile_editor_drag_y = server->cursor->y;
+        break;
+    case TILE_EDITOR_PANEL:
+    case TILE_EDITOR_NONE:
+        break;
+    }
+    if (changed) {
+        tile_layout_changed(server, layout);
+        relayout_custom_tiles(server);
+    }
+    tile_editor_redraw(server);
+}
+
+// A handle drag moves the tile's edge to the pointer (ResizeHandle.qml, Tile::resizeByPixels); a floating tile
+// follows the pointer inside its layout (CustomTile::moveByPixels).
+static void tile_editor_drag_to(struct server *server) {
+    struct output *output = server->tile_editor_drag_output;
+    struct tile_layout *layout = output ? tile_layout_for(server, server->workspace, output) : NULL;
+    if (!layout || !custom_tiles_valid(&layout->tiles, server->tile_editor_drag.tile)) return;
+    struct custom_tiles *tiles = &layout->tiles;
+    const struct wlr_box area = output->usable;
+    const int tile = server->tile_editor_drag.tile;
+    bool changed;
+    if (server->tile_editor_drag.action == TILE_EDITOR_EDGE) {
+        const enum custom_tile_edge edge = server->tile_editor_drag.edge;
+        const double position = edge == CUSTOM_TILE_LEFT || edge == CUSTOM_TILE_RIGHT
+            ? (server->cursor->x - area.x) / area.width : (server->cursor->y - area.y) / area.height;
+        changed = custom_tiles_move_edge(tiles, tile, edge, position);
+    } else {
+        struct custom_tile_rect r = tiles->tiles[tile].rect;
+        const struct custom_tile_rect bounds = tiles->tiles[tiles->tiles[tile].parent].rect;
+        double dx = (server->cursor->x - server->tile_editor_drag_x) / area.width;
+        double dy = (server->cursor->y - server->tile_editor_drag_y) / area.height;
+        dx = fmax(dx, bounds.x - r.x);
+        dx = fmin(dx, bounds.x + bounds.width - (r.x + r.width));
+        dy = fmax(dy, bounds.y - r.y);
+        dy = fmin(dy, bounds.y + bounds.height - (r.y + r.height));
+        r.x += dx;
+        r.y += dy;
+        changed = custom_tiles_set_rect(tiles, tile, r);
+    }
+    server->tile_editor_drag_x = server->cursor->x;
+    server->tile_editor_drag_y = server->cursor->y;
+    if (changed) {
+        tile_layout_changed(server, layout);
+        relayout_custom_tiles(server);
+        tile_editor_redraw(server);
+    }
+}
+
+static bool tile_editor_pointer_moved(struct server *server) {
+    if (!server->tile_editor_open) return false;
+    if (server->locked) {
+        close_tile_editor(server);
+        return false;
+    }
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    if (server->tile_editor_drag.action != TILE_EDITOR_NONE) {
+        tile_editor_drag_to(server);
+        return true;
+    }
+    struct tile_editor_display *display = tile_editor_display_at(server, server->cursor->x, server->cursor->y);
+    bool redraw = false;
+    for (size_t i = 0; i < server->tile_editor_display_count; i++) {
+        struct tile_editor_display *other = &server->tile_editor_displays[i];
+        struct tile_editor_hit hover = {.action = TILE_EDITOR_NONE, .tile = -1};
+        struct tile_editor_view view;
+        struct wlr_box bounds;
+        struct tile_layout *layout = tile_layout_for(server, server->workspace, other->output);
+        if (other == display && layout && tile_editor_view_of(server, other, &view, &bounds)) {
+            hover = tile_editor_hit_test(&layout->tiles, &view, server->cursor->x - bounds.x,
+                server->cursor->y - bounds.y);
+        }
+        if (!tile_editor_hit_same(hover, other->hover)) {
+            other->hover = hover;
+            redraw = true;
+        }
+    }
+    const char *cursor = "default";
+    if (display && display->hover.action == TILE_EDITOR_EDGE) {
+        cursor = display->hover.edge == CUSTOM_TILE_LEFT || display->hover.edge == CUSTOM_TILE_RIGHT
+            ? "ew-resize" : "ns-resize";
+    } else if (display && display->hover.action == TILE_EDITOR_MOVE) {
+        cursor = "move";
+    }
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, cursor);
+    if (redraw) tile_editor_redraw(server);
+    return true;
+}
+
+static bool tile_editor_button_event(struct server *server, const struct wlr_pointer_button_event *event) {
+    if (server->tile_editor_button && event->state == WL_POINTER_BUTTON_STATE_RELEASED
+            && event->button == server->tile_editor_button) {
+        server->tile_editor_button = 0;
+        server->tile_editor_drag = (struct tile_editor_hit){.action = TILE_EDITOR_NONE, .tile = -1};
+        return true;
+    }
+    if (!server->tile_editor_open) return false;
+    if (event->state != WL_POINTER_BUTTON_STATE_PRESSED) return true;
+    server->tile_editor_button = event->button;
+    if (event->button != BTN_LEFT) return true;
+    struct tile_editor_display *display = tile_editor_display_at(server, server->cursor->x, server->cursor->y);
+    struct tile_layout *layout = display ? tile_layout_for(server, server->workspace, display->output) : NULL;
+    struct tile_editor_view view;
+    struct wlr_box bounds;
+    if (!layout || !tile_editor_view_of(server, display, &view, &bounds)) return true;
+    tile_editor_press(server, display,
+        tile_editor_hit_test(&layout->tiles, &view, server->cursor->x - bounds.x, server->cursor->y - bounds.y));
+    return true;
+}
+
+// Meta+T (KWin's "Edit Tiles") opens and closes the editor; while it is open, Escape closes the Load Layout
+// dialog or the editor, Alt+L opens the dialog, and every other key stays with the editor.
+static bool tile_editor_handle_key(struct server *server, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    if (server->tile_editor_key && event->keycode == server->tile_editor_key
+            && event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        server->tile_editor_key = 0;
+        return true;
+    }
+    const uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard)
+        & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL);
+    const bool pressed = event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
+    const xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->xkb_state, event->keycode + 8);
+    const bool toggle = pressed && modifiers == WLR_MODIFIER_LOGO && (sym == XKB_KEY_t || sym == XKB_KEY_T);
+    if (!server->tile_editor_open) {
+        if (!toggle || server->locked || server->focused_layer) return false;
+        open_tile_editor(server);
+        if (!server->tile_editor_open) return false;
+        server->tile_editor_key = event->keycode;
+        return true;
+    }
+    if (server->locked) {
+        close_tile_editor(server);
+        return false;
+    }
+    if (!pressed) return true;
+    server->tile_editor_key = event->keycode;
+    if (toggle) {
+        close_tile_editor(server);
+    } else if (sym == XKB_KEY_Escape) {
+        struct tile_editor_display *display = tile_editor_display_at(server, server->cursor->x, server->cursor->y);
+        if (display && display->layouts_open) {
+            display->layouts_open = false;
+            tile_editor_redraw(server);
+        } else {
+            close_tile_editor(server);
+        }
+    } else if (modifiers == WLR_MODIFIER_ALT && (sym == XKB_KEY_l || sym == XKB_KEY_L)) {
+        struct tile_editor_display *display = tile_editor_display_at(server, server->cursor->x, server->cursor->y);
+        if (display) {
+            display->layouts_open = true;
+            tile_editor_redraw(server);
+        }
+    }
+    return true;
+}
+
 static bool window_menu_pointer_moved(struct server *server) {
     if (server->picking_window) {
         // Picking a window for the Window Rules page: no client sees the pointer until the click.
@@ -9569,6 +9883,9 @@ static void pointer_motion(struct server *server, uint32_t time) {
         return;
     }
     if (window_menu_pointer_moved(server)) {
+        return;
+    }
+    if (tile_editor_pointer_moved(server)) {
         return;
     }
     check_screen_edges(server, time);
@@ -10090,6 +10407,9 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         cancel_switcher(server);
     }
     if (window_menu_button(server, event)) {
+        return;
+    }
+    if (tile_editor_button_event(server, event)) {
         return;
     }
     if (server->picking_window && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {

@@ -352,7 +352,9 @@ above/below, skip taskbar, closeable and virtual desktops (regular expressions a
 POSIX extended).
 Holding Shift while dragging a window drops it into a custom tile of the layout
 KWin keeps in kwinrc `[Tiling]` (three columns until one is edited), shared with
-KDE. Alt+F3, an app's own window-menu request (right click on a titlebar it draws) and
+KDE. Meta+T opens KWin's tile editor over every display: split, add floating
+tiles, delete, drag the handles between tiles, set the padding, or load one of
+KWin's three ready layouts; windows in tiles follow as the layout changes. Alt+F3, an app's own window-menu request (right click on a titlebar it draws) and
 the `Operations menu` mouse command open KWin's window menu, drawn by the
 compositor: Desktops (All Desktops, each desktop to add or remove the window,
 Move to each desktop, Add to New Desktop), Move to Screen, Maximize, Minimize,

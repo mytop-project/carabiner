@@ -343,7 +343,8 @@ decoration_helper_path = get_option('prefix') / get_option('libexecdir') / 'rain
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
 window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c', 'kwin_window_info.c',
-  'window_desktops.c', 'custom_tiles.c', 'json_reader.c')
+  'window_desktops.c', 'custom_tiles.c', 'json_reader.c',
+  'tile_editor.c')
 
 executable(
   'mytop-compositor',
@@ -975,6 +976,15 @@ custom_tiles_test = executable(
   dependencies: [libm],
 )
 test('custom-tiles', custom_tiles_test, timeout: 30)
+
+tile_editor_test = executable(
+  'test-tile-editor',
+  ['tests/test_tile_editor.c', 'tile_editor.c', 'custom_tiles.c', 'json_reader.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+  dependencies: [wayland_server, wlroots, libdrm, pangocairo, libm],
+)
+test('tile-editor', tile_editor_test, timeout: 30)
 
 window_menu_test = executable(
   'test-window-menu',

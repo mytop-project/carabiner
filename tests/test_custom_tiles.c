@@ -107,19 +107,28 @@ static void test_split_remove(void) {
     CHECK(lower > 0 && custom_tiles_is_layout(&t, middle));
     CHECK(custom_tiles_leaves(&t, leaves, CUSTOM_TILES_MAX) == 4);
     CHECK(rect_is(&t, leaves[1], 0.25, 0, 0.5, 0.5) && rect_is(&t, lower, 0.25, 0.5, 0.5, 0.5));
-    // Splitting the left column left and right adds a column beside it in the root's row.
-    const int beside = custom_tiles_split(&t, leaves[0], CUSTOM_TILE_HORIZONTAL);
-    CHECK(rect_is(&t, leaves[0], 0, 0, 0.125, 1) && rect_is(&t, beside, 0.125, 0, 0.125, 1));
-    CHECK(t.tiles[0].child_count == 4);
-    // Removing the column beside gives its room to both neighbours, half each.
-    CHECK(custom_tiles_remove(&t, beside));
-    CHECK(t.tiles[0].child_count == 3 && !custom_tiles_valid(&t, beside));
-    CHECK(rect_is(&t, leaves[0], 0, 0, 0.1875, 1));
-    CHECK(rect_is(&t, middle, 0.1875, 0, 0.5625, 1));
     // Removing one of the two rows leaves the middle column a plain tile again.
     CHECK(custom_tiles_remove(&t, lower));
     CHECK(!custom_tiles_is_layout(&t, middle) && custom_tiles_leaves(&t, leaves, CUSTOM_TILES_MAX) == 3);
+    CHECK(rect_is(&t, middle, 0.25, 0, 0.5, 1));
     CHECK(!custom_tiles_remove(&t, 0)); // the root stays
+
+    // Two columns: splitting the left one left and right adds a column beside it in the root's row.
+    CHECK(custom_tiles_load(&t, "{\"layoutDirection\":\"horizontal\",\"tiles\":[{\"width\":0.5},{\"width\":0.5}]}", 4));
+    custom_tiles_leaves(&t, leaves, CUSTOM_TILES_MAX);
+    const int left = leaves[0], right = leaves[1];
+    const int beside = custom_tiles_split(&t, left, CUSTOM_TILE_HORIZONTAL);
+    CHECK(rect_is(&t, left, 0, 0, 0.25, 1) && rect_is(&t, beside, 0.25, 0, 0.25, 1));
+    CHECK(t.tiles[0].child_count == 3 && t.tiles[0].children[1] == beside);
+    // Removing it gives its room to both neighbours, half each.
+    CHECK(custom_tiles_remove(&t, beside));
+    CHECK(t.tiles[0].child_count == 2 && !custom_tiles_valid(&t, beside));
+    CHECK(rect_is(&t, left, 0, 0, 0.375, 1) && rect_is(&t, right, 0.375, 0, 0.625, 1));
+    // A quarter column can't be split in two: KWin's minimum tile size is 15% of the display.
+    custom_tiles_default(&t);
+    custom_tiles_leaves(&t, leaves, CUSTOM_TILES_MAX);
+    custom_tiles_split(&t, leaves[0], CUSTOM_TILE_HORIZONTAL);
+    CHECK(t.tiles[leaves[0]].rect.width >= CUSTOM_TILE_MINIMUM - 1e-9);
 }
 
 static void test_resize(void) {
