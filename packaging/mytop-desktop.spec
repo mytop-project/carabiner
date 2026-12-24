@@ -31,9 +31,19 @@ BuildRequires:  pkgconfig(wlroots-0.19)
 BuildRequires:  pkgconfig(xcb-icccm)
 BuildRequires:  pkgconfig(xcb-ewmh)
 BuildRequires:  pkgconfig(xkbcommon)
+BuildRequires:  pkgconfig(egl)
+BuildRequires:  pkgconfig(glesv2)
 # Launch feedback's icon helper draws the icon with Qt, outside the compositor.
 BuildRequires:  gcc-c++
 BuildRequires:  pkgconfig(Qt6Gui)
+%if 0%{?with_lavender_session}
+# Server-side window decorations (rainbow-decoration, tracker #1017 K21): KDE's decoration API and plug-in loading.
+BuildRequires:  cmake
+BuildRequires:  cmake(KDecoration3)
+BuildRequires:  cmake(KF6CoreAddons)
+BuildRequires:  cmake(KF6Config)
+BuildRequires:  cmake(KF6ColorScheme)
+%endif
 Suggests:       xorg-x11-server-Xwayland
 Provides:       mytop-compositor = %{version}-%{release}
 Provides:       mytop-compositor%{?_isa} = %{version}-%{release}
@@ -102,6 +112,9 @@ Requires:       /usr/libexec/kf6/polkit-kde-authentication-agent-1
 Requires:       xdg-desktop-portal-gtk
 Recommends:     fuzzel
 Recommends:     plasma-nm
+# The window decoration plug-ins rainbow-decoration loads, as KWin does (tracker #1017 K21).
+Recommends:     plasma-breeze
+Recommends:     aurorae
 Requires:       xorg-x11-server-Xwayland
 
 %description -n lavender-session
@@ -195,8 +208,14 @@ tar -xf %{SOURCE3}
 mkdir -p wlroots/protocol
 cp %{SOURCE2} wlroots/protocol/
 
+%if 0%{?with_lavender_session}
+%global decoration_helper_option enabled
+%else
+%global decoration_helper_option disabled
+%endif
+
 %build
-%meson -Dwlroots_source_dir="$PWD/wlroots" -Dlaunch_icon_helper=enabled
+%meson -Dwlroots_source_dir="$PWD/wlroots" -Dlaunch_icon_helper=enabled -Ddecoration_helper=%{decoration_helper_option}
 %meson_build
 
 %install
@@ -246,6 +265,7 @@ test -x %{buildroot}%{_bindir}/mytop-session
 test -x %{buildroot}%{_bindir}/mytop-compositor
 test -x %{buildroot}%{_libexecdir}/mytop-screenshot
 test -x %{buildroot}%{_libexecdir}/rainbow-launch-icon
+test -x %{buildroot}%{_libexecdir}/rainbow-decoration
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-launcher
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-lock
@@ -317,6 +337,7 @@ fi
 %files -n lavender-session
 %license lavender-session/LICENSE
 %{_bindir}/lavender-display-layout
+%{_libexecdir}/rainbow-decoration
 %{_datadir}/mytop-session/mytop-lavender-env
 %{_datadir}/mytop-session/mytop-lavender-shell
 %{_datadir}/mytop-session/mytop-lavender-launcher

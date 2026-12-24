@@ -73,6 +73,11 @@ void effects_scene_window_activated(struct effects_scene *fx, struct wlr_scene_t
 void effects_scene_desktop_switching(struct effects_scene *fx, struct wlr_scene_tree *const *layers,
     size_t layer_count, int direction, struct wlr_box layout);
 
+// A new xdg popup (menus, tooltips) drawn by `tree`: it fades in when shown and out when
+// hidden, as KWin's fadingpopups does. Follows the popup by itself until it is destroyed.
+struct wlr_xdg_popup;
+void effects_scene_popup_created(struct effects_scene *fx, struct wlr_xdg_popup *popup, struct wlr_scene_tree *tree);
+
 // True while any animation runs.
 bool effects_scene_animating(const struct effects_scene *fx);
 // Ends every animation now (lock, shutdown).

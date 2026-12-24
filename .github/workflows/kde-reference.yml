@@ -68,10 +68,37 @@ jobs:
           show '/inputpanelv1window\.cpp$'
           show 'kwin-[^/]*/src/inputmethod\.h$'
           show 'virtualkeyboard_dbus\.(cpp|h)$'
+          echo "===== touch edges and touchscreen gestures"
+          cat /src/kwin-*/src/screenedgegestures.cpp /src/kwin-*/src/screenedgegestures.h 2>/dev/null | head -400 || true
+          grep -n -A40 'SwipeGesture::\|TouchscreenSwipe\|minimumDelta\|distance' /src/kwin-*/src/gestures.cpp | head -250 || true
+          grep -n -B3 -A25 'Touch\|touch\|Gesture\|gesture' /src/kwin-*/src/screenedge.cpp | head -400 || true
+          grep -n -B2 -A30 'class SwipeGesture\|minimumDelta\|setMinimumFingerCount\|setStartGeometry\|DistanceThreshold\|minimumX' /src/kwin-*/src/gestures.cpp /src/kwin-*/src/gestures.h | head -300 || true
+          grep -n -B5 -A40 'registerTouchscreenSwipeShortcut\|TouchscreenSwipe' /src/kwin-*/src/input.cpp /src/kwin-*/src/globalshortcuts.cpp | head -200 || true
           grep -rn 'VirtualKeyboardMode\|VirtualKeyboardVisibility\|virtualKeyboardMode' /src/kwin-*/src /src/plasma-*/ 2>/dev/null | head -60 || true
+          echo "===== windows the on-screen keyboard covers"
+          grep -n -B2 -A60 'void Window::setVirtualKeyboardGeometry' /src/kwin-*/src/window.cpp || true
+          grep -n -B2 -A20 'MaximizeArea' /src/kwin-*/src/workspace.cpp | grep -n -i -B3 -A12 'keyboard\|inputPanel\|panel' | head -120 || true
+          grep -rn -B3 -A6 'overlayVirtualKeyboardOnWindows\|OverlayVirtualKeyboardOnWindows\|VirtualKeyboardOverlay' /src/kwin-*/src --include=*.cpp --include=*.h --include=*.kcfg | head -80 || true
+          grep -n -i -B4 -A4 'overlay' /src/kwin-*/src/kwin.kcfg || true
+          grep -n '<group' /src/kwin-*/src/kwin.kcfg || true
+          echo "===== pen and tablet positions"
+          grep -n -B3 -A25 'tabletToolPosition\|devicePointToGlobalPosition\|mapToOutput\|tabletTool.*position\|outputTransform' \
+            /src/kwin-*/src/backends/libinput/connection.cpp /src/kwin-*/src/backends/libinput/device.cpp /src/kwin-*/src/tablet_input.cpp \
+            /src/kwin-*/src/input.cpp 2>/dev/null | head -400 || true
+          echo "===== how KWin hands pen events to windows"
+          grep -n -B2 -A120 'class TabletInputFilter' /src/kwin-*/src/input.cpp | head -420 || true
+          grep -n -B2 -A40 'isClientSupported\|emulat' /src/kwin-*/src/tablet_input.cpp /src/kwin-*/src/input.cpp | head -200 || true
           echo "===== grep: touch edges, touchscreen gestures, auto rotation, virtual keyboard"
           grep -n -B2 -A12 "TouchBorderActivate\|registerTouchscreenSwipeShortcut\|touchEdge\|TouchEdges\|autoRotat\|AutoRotation\|X-KDE-Wayland-VirtualKeyboard\|devicePointToGlobalPosition\|applyScreenToDevice" \
             $(grep -E '/(screenedge|tabbox|tabboxconfig|virtualdesktops|overvieweffect|windowvieweffect|outputconfigurationstore|connection|device|gestures|globalshortcuts|placement)\.(cpp|h)$|\.kcfg$' /out/files.txt) || true
+      - name: Print the wlroots tablet headers Lavender's pen support is written against
+        run: |
+          dnf -y install 'pkgconfig(wlroots-0.19)'
+          inc=$(pkg-config --variable=includedir wlroots-0.19)/wlroots-0.19
+          for h in wlr_tablet_v2.h wlr_tablet_tool.h wlr_tablet_pad.h; do
+            f=$(find "$inc" -name "$h" | grep -v interfaces | head -1)
+            echo "===== $f"; [ -n "$f" ] && cat "$f"
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: kde-reference

@@ -209,6 +209,10 @@ void form_factor_set_inputs(struct form_factor *form_factor, const struct form_f
     wl_event_source_timer_update(form_factor->timer, delay);
 }
 
+bool form_factor_profile_chosen(const struct form_factor *form_factor) {
+    return form_factor && form_factor->profile_choice != MYTOP_FORM_FACTOR_V1_PROFILE_AUTO;
+}
+
 enum form_factor_profile form_factor_profile(const struct form_factor *form_factor) {
     return form_factor->profile;
 }

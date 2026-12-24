@@ -1,0 +1,81 @@
+name: KDE reference sources (displays, cursor, XWayland)
+# Prints the KDE 6.8 and wlroots 0.19 source files that Lavender's colour management, HDR, live cursor theme
+# and XWayland settings follow (tracker #1017, piece K), from Fedora 45's own packages, so the design is checked
+# against what ships, not from memory. Read-only: it builds nothing and publishes nothing; output is the job log.
+on:
+  push:
+    branches: [develop]
+    paths: ['.github/workflows/kde-reference-displays.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 30
+    steps:
+      - name: Download and unpack source packages
+        run: |
+          dnf -y install dnf-plugins-core rpm-build cpio xz tar findutils 'pkgconfig(wlroots-0.19)'
+          mkdir -p /srpm /src
+          cd /srpm
+          for pkg in kwin kscreen libkscreen plasma-workspace plasma-wayland-protocols wlroots0.19 powerdevil; do
+            dnf -y --enablerepo='*-source' download --source "$pkg" || echo "no source package for $pkg"
+          done
+          cd /src
+          for srpm in /srpm/*.src.rpm; do rpm2cpio "$srpm" | cpio -idm --quiet; done
+          for tarball in *.tar.xz *.tar.gz *.tar.bz2; do
+            [ -f "$tarball" ] && { tar -xf "$tarball" || echo "could not unpack $tarball"; }
+          done
+          ls
+      - name: wlroots 0.19 headers
+        run: |
+          rpm -q wlroots0.19-devel wlroots-devel 2>/dev/null || true
+          inc=$(pkg-config --variable=includedir wlroots-0.19)/wlroots-0.19
+          ls "$inc/wlr/types" "$inc/wlr/render"
+          for f in render/color.h types/wlr_color_management_v1.h types/wlr_output.h types/wlr_scene.h \
+                   types/wlr_xcursor_manager.h xcursor.h xwayland/xwayland.h xwayland/server.h \
+                   types/wlr_cursor_shape_v1.h; do
+            [ -f "$inc/wlr/$f" ] && { echo "===== FILE wlr/$f"; cat "$inc/wlr/$f"; echo; }
+          done
+          echo "===== GREP backend drm hdr"
+          grep -rn "image_description\|color_transform\|hdr\|HDR" "$inc" | head -200
+      - name: wlroots 0.19 colour support in the renderers and the DRM backend
+        run: |
+          dnf -q list --available 'wlroots*-devel' || true
+          cd /src
+          w=$(ls -d wlroots-0.19* | head -1)
+          grep -rn "color_transform\|lut3d\|LUT_3D\|COLOR_TRANSFORM\|lcms" "$w/render" "$w/types/scene" "$w/backend/drm" "$w/meson.build" "$w/render/meson.build" | head -150
+          for f in render/color.c render/color_lcms2.c types/output/output.c; do
+            [ -f "$w/$f" ] && { echo "===== FILE $w/$f"; cat "$w/$f"; echo; }
+          done
+          echo "===== GREP scene output color transform use"
+          grep -n -B3 -A25 "color_transform" "$w/types/scene/wlr_scene.c" | head -200
+      - name: KDE files
+        run: |
+          cd /src
+          find . -type f \( -path '*/kcms/xwayland/*' -o -name 'kwin.kcfg' -o -name 'xwayland.cpp' -o -name 'xwayland.h' \
+            -o -name 'cursor.cpp' -o -name 'cursor.h' -o -name 'cursorsource.cpp' -o -name 'xcursortheme.cpp' \
+            -o -name 'outputconfigurationstore.cpp' -o -name 'outputconfigurationstore.h' -o -name 'outputconfiguration.h' \
+            -o -name 'colormanager.cpp' -o -name 'colormanager.h' -o -name 'colordevice.cpp' -o -name 'colordevice.h' \
+            -o -name 'output.h' -o -name 'kde-output-management-v2.xml' -o -name 'kde-output-device-v2.xml' \
+            -o -path '*/kcms/cursortheme/*.cpp' -o -path '*/kcms/cursortheme/*.h' -o -path '*/kcms/cursortheme/*.kcfg' \
+            -o -path '*/kscreen*/kcm/ui/OutputPanel.qml' -o -path '*/kscreen*/kcm/output_model.cpp' \
+            -o -path '*/libkscreen*/src/output.h' -o -name 'ddcutildisplay.cpp' -o -name 'backlightdevice.cpp' \
+            -o -name 'iccprofile.cpp' -o -name 'iccprofile.h' -o -name 'ddcutildevice.cpp' -o -name 'ddcutildevice.h' \
+            -o -name 'backlight*.cpp' -o -name 'externalbrightness*.cpp' -o -name 'kde-external-brightness-v1.xml' \) \
+            -not -path '*/po/*' -not -path '*/autotests/*' -not -path '*/tests/*' | sort > /tmp/files.txt
+          cat /tmp/files.txt
+          for f in $(cat /tmp/files.txt); do echo "===== FILE $f"; cat "$f"; echo; done
+          echo "===== GREP Xwayland and cursor config keys in kwin"
+          grep -rn "XwaylandEavesdrops\|xwaylandEavesdrops\|XwaylandClientsScale\|xwaylandClientsScale\|cursorTheme\|cursorSize\|kcminputrc" \
+            kwin-*/src --include=*.cpp --include=*.h | grep -v '/autotests/' || true
+          echo "===== GREP vcgt and gamma in kwin"
+          grep -rn "vcgt\|VCGT\|setGammaRamp\|GammaRamp" kwin-*/src --include=*.cpp --include=*.h | grep -v '/autotests/' | head -60 || true
+          echo "===== GREP brightness in powerdevil"
+          grep -rln "ddcutil\|external_brightness\|ExternalBrightness" powerdevil-*/ | head -40 || true
+          echo "===== GREP cursor kcm notify"
+          grep -rn "notifyKcmChange\|KGlobalSettings\|setenv\|XCURSOR\|org.kde.KWin\|reconfigure\|Notify" plasma-workspace-*/kcms/cursortheme || true
