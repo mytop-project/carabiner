@@ -659,7 +659,7 @@ struct pen_tool {
     double x, y;                        // last position on the tablet, 0..1
     struct wlr_scene_node *node;        // the surface's node while the tip is down
     double clip_x, clip_y;
-    struct wl_listener tool_destroy, node_destroy;
+    struct wl_listener tool_destroy, node_destroy, set_cursor;
 };
 
 // A switch device (lid, tablet mode). It only counts for the form factor once
@@ -8501,7 +8501,22 @@ static void pen_tool_destroyed(struct wl_listener *listener, void *data) {
     struct pen_tool *pen = wl_container_of(listener, pen, tool_destroy);
     pen_forget_node(pen);
     wl_list_remove(&pen->tool_destroy.link);
+    wl_list_remove(&pen->set_cursor.link);
     free(pen);
+}
+
+// The client under the pen may set the pen's cursor image, as it can the pointer's.
+static bool client_has_pen(const struct wlr_tablet_v2_tablet_tool *tool, const struct wlr_seat_client *seat_client) {
+    return tool && tool->focused_surface && seat_client
+        && seat_client->client == wl_resource_get_client(tool->focused_surface->resource);
+}
+
+static void pen_set_cursor(struct wl_listener *listener, void *data) {
+    struct pen_tool *pen = wl_container_of(listener, pen, set_cursor);
+    const struct wlr_tablet_v2_event_cursor *event = data;
+    if (client_has_pen(pen->v2, event->seat_client)) {
+        wlr_cursor_set_surface(pen->server->cursor, event->surface, event->hotspot_x, event->hotspot_y);
+    }
 }
 
 static struct pen_tool *pen_tool_for(struct pen_tablet *tablet, struct wlr_tablet_tool *tool) {
@@ -8519,6 +8534,7 @@ static struct pen_tool *pen_tool_for(struct pen_tablet *tablet, struct wlr_table
         }
         tool->data = pen;
         listen_wayland(&tool->events.destroy, &pen->tool_destroy, pen_tool_destroyed);
+        listen_wayland(&pen->v2->events.set_cursor, &pen->set_cursor, pen_set_cursor);
     }
     pen->tablet = tablet;
     return pen;
@@ -8535,6 +8551,8 @@ static void pen_moved(struct pen_tool *pen, uint32_t time_msec) {
         return;
     }
     note_input_activity(server);
+    // The cursor follows a hovering pen, as KWin's tablet cursor does.
+    wlr_cursor_warp_closest(server->cursor, NULL, lx, ly);
     if (pen->v2->is_down && pen->v2->focused_surface) {
         int node_x, node_y;
         if (pen->node && wlr_scene_node_coords(pen->node, &node_x, &node_y)) {
@@ -8553,6 +8571,7 @@ static void pen_moved(struct pen_tool *pen, uint32_t time_msec) {
     if (!surface || !node || !wlr_surface_accepts_tablet_v2(surface, tablet->v2)) {
         if (pen->v2->focused_surface) {
             wlr_tablet_v2_tablet_tool_notify_proximity_out(pen->v2);
+            wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
         }
         pen_forget_node(pen);
         return;
@@ -10726,8 +10745,10 @@ static void set_cursor(struct wl_listener *listener, void *data) {
 static void set_cursor_shape(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, set_cursor_shape);
     const struct wlr_cursor_shape_manager_v1_request_set_shape_event *event = data;
-    if (event->device_type == WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER
-            && client_controls_cursor(server, event->seat_client)) {
+    if ((event->device_type == WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER
+                && client_controls_cursor(server, event->seat_client))
+            || (event->device_type == WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_TABLET_TOOL
+                && client_has_pen(event->tablet_tool, event->seat_client))) {
         wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, wlr_cursor_shape_v1_name(event->shape));
     }
 }
