@@ -22,6 +22,9 @@ struct kwin_window_info_data {
     bool skip_taskbar, skip_pager, skip_switcher, maximize_horizontal, maximize_vertical;
     bool has_transient_parent;
     int pid;
+    // Window::desktopIds(): the ids of the desktops it is on; none when it is on every desktop.
+    char desktops[25][40];
+    int desktop_count;
 };
 
 struct kwin_window_info_callbacks {

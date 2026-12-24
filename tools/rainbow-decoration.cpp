@@ -32,9 +32,11 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
 #include <QFont>
+#include <QFontMetricsF>
 #include <QGuiApplication>
 #include <QHoverEvent>
 #include <QIcon>
@@ -170,6 +172,7 @@ struct Config {
     bool borderSizeAuto = true;
     QString borderSize;
     QFont font;
+    QFont toolTipFont;
     uint32_t doubleClickMsec = 400;
     uint32_t dragDistance = 10;
     uint32_t titlebarDoubleClick = RDP_DOUBLE_CLICK_MAXIMIZE;
@@ -213,6 +216,8 @@ Config readConfig() {
     QFont defaultFont(QStringLiteral("Noto Sans"), 10);
     defaultFont.setBold(true);
     config.font = globals->group(QStringLiteral("WM")).readEntry("activeFont", defaultFont);
+    // QToolTip's font: KDE's platform theme gives Qt the general font for it.
+    config.toolTipFont = globals->group(QStringLiteral("General")).readEntry("font", QFont(QStringLiteral("Noto Sans"), 10));
     const KConfigGroup kde = globals->group(QStringLiteral("KDE"));
     config.doubleClickMsec = static_cast<uint32_t>(std::clamp(kde.readEntry("DoubleClickInterval", 400), 100, 5000));
     config.dragDistance = static_cast<uint32_t>(std::clamp(kde.readEntry("StartDragDist", 10), 1, 200));
@@ -361,9 +366,8 @@ public:
     }
     qreal scale() const override { return m_window->scale(); }
     qreal nextScale() const override { return m_window->scale(); }
-    // Tooltips need a surface of their own on screen; they come later (piece I's design, #1017).
-    void requestShowToolTip(const QString &text) override { (void)text; }
-    void requestHideToolTip() override {}
+    void requestShowToolTip(const QString &text) override;
+    void requestHideToolTip() override;
     void requestClose() override { request(RDP_REQUEST_CLOSE); }
     void requestToggleMaximization(Qt::MouseButtons buttons) override {
         request(RDP_REQUEST_TOGGLE_MAXIMIZE, static_cast<uint32_t>(buttons.toInt()));
@@ -438,8 +442,21 @@ public:
     QFileSystemWatcher watcher;
     QTimer reloadTimer;
     std::map<QString, QDateTime> stamps;
+    // Button tooltips, as KWin's DecoratedWindowImpl times them: shown after the style's wake-up delay
+    // (SH_ToolTip_WakeUpDelay, 700 ms in QCommonStyle and Breeze), or after 20 ms while the last tooltip's
+    // fall-asleep time (SH_ToolTip_FallAsleepDelay, 2000 ms) hasn't run out.
+    QTimer toolTipWakeUp;
+    QDeadlineTimer toolTipFallAsleep;
+    uint32_t toolTipWindow = 0;
+    QString toolTipText;
+    bool toolTipShowing = false;
 
     void start() {
+        toolTipWakeUp.setSingleShot(true);
+        QObject::connect(&toolTipWakeUp, &QTimer::timeout, &context, [this] {
+            toolTipFallAsleep.setRemainingTime(2000);
+            showToolTipNow();
+        });
         config = readConfig();
         palette.update();
         QIcon::setThemeName(config.iconTheme);
@@ -632,6 +649,12 @@ public:
 
     void destroyDecoration(Window *window) {
         if (!window->decoration) return;
+        if (toolTipWindow == window->id) {
+            // Carabiner takes the tooltip down with the frame.
+            toolTipWakeUp.stop();
+            toolTipShowing = false;
+            toolTipWindow = 0;
+        }
         QObject::disconnect(window->decoration, nullptr, &context, nullptr);
         delete window->decoration;
         window->decoration = nullptr;
@@ -719,6 +742,101 @@ public:
         window->appId = appId;
         window->icon = iconFor(appId);
         if (window->decoration) Q_EMIT window->decoration->window()->iconChanged(window->icon);
+    }
+
+    // --- Tooltips ------------------------------------------------------------------------------------------------
+
+    void requestShowToolTip(Window *window, const QString &text) {
+        if (!config.showToolTips) return;  // kwinrc [org.kde.kdecoration2] ShowToolTips, as KWin checks
+        toolTipWindow = window->id;
+        toolTipText = text;
+        toolTipWakeUp.start(toolTipFallAsleep.hasExpired() ? 700 : 20);
+    }
+
+    void requestHideToolTip() {
+        toolTipWakeUp.stop();
+        if (toolTipShowing) {
+            rdp_tooltip message = {};
+            message.header = {RDP_TOOLTIP, toolTipWindow};
+            sendPacket(&message, sizeof(message));
+        }
+        toolTipShowing = false;
+    }
+
+    static QColor mix(const QColor &a, const QColor &b, qreal bias) {  // KColorUtils::mix
+        if (!(bias > 0)) return a;
+        if (bias >= 1) return b;
+        const qreal alpha = a.alphaF() + (b.alphaF() - a.alphaF()) * bias;
+        if (alpha <= 0) return Qt::transparent;
+        auto channel = [&](qreal x, qreal y) {
+            return std::clamp((x * a.alphaF() + (y * b.alphaF() - x * a.alphaF()) * bias) / alpha, 0.0, 1.0);
+        };
+        return QColor::fromRgbF(channel(a.redF(), b.redF()), channel(a.greenF(), b.greenF()),
+            channel(a.blueF(), b.blueF()), alpha);
+    }
+
+    // A QToolTip as Breeze draws one: the tooltip colours of the colour scheme, Breeze's menu frame
+    // (drawPanelTipLabelPrimitive: Frame_FrameRadius 5, a 1 px outline mixed by the frame contrast) and
+    // QTipLabel's margin of 1 + PM_ToolTipLabelFrameWidth (3).
+    QImage renderToolTip(const QString &text, qreal scale) const {
+        KSharedConfig::Ptr globals = KSharedConfig::openConfig(QStringLiteral("kdeglobals"));
+        const KColorScheme scheme(QPalette::Active, KColorScheme::Tooltip, globals);
+        const QColor background = scheme.background().color();
+        const QColor foreground = scheme.foreground().color();
+        const QColor outline = mix(background, foreground, KColorScheme::frameContrast());
+        const QString shown = text.left(1000);
+        const qreal margin = 4;
+        const QFontMetricsF metrics(config.toolTipFont);
+        const QRectF textRect = metrics.boundingRect(QRectF(0, 0, 600, 4000), Qt::AlignLeft | Qt::TextWordWrap, shown);
+        const QSizeF logical(std::ceil(textRect.width()) + 2 * margin, std::ceil(textRect.height()) + 2 * margin);
+        const QSize pixels(ceilInt(logical.width() * scale), ceilInt(logical.height() * scale));
+        if (pixels.isEmpty() || pixels.width() > int(RDP_MAX_TOOLTIP_SIDE) || pixels.height() > int(RDP_MAX_TOOLTIP_SIDE)) {
+            return QImage();
+        }
+        QImage image(pixels, QImage::Format_ARGB32_Premultiplied);
+        image.setDevicePixelRatio(scale);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setRenderHint(QPainter::TextAntialiasing);
+        painter.setBrush(background);
+        painter.setPen(outline);
+        painter.drawRoundedRect(QRectF(QPointF(0, 0), logical).adjusted(0.5, 0.5, -0.5, -0.5), 4.5, 4.5);
+        painter.setPen(foreground);
+        painter.setFont(config.toolTipFont);
+        painter.drawText(QRectF(margin, margin, std::ceil(textRect.width()), std::ceil(textRect.height())),
+            Qt::AlignLeft | Qt::TextWordWrap, shown);
+        painter.end();
+        return image;
+    }
+
+    void showToolTipNow() {
+        auto it = windows.find(toolTipWindow);
+        if (it == windows.end() || !it->second->decoration || toolTipText.isEmpty()) return;
+        const QImage image = renderToolTip(toolTipText, it->second->scale());
+        if (image.isNull()) return;
+        rdp_tooltip message = {};
+        message.header = {RDP_TOOLTIP, toolTipWindow};
+        message.present = 1;
+        message.scale = it->second->state.scale ? it->second->state.scale : RDP_SCALE_DENOMINATOR;
+        message.image_width = static_cast<uint32_t>(image.width());
+        message.image_height = static_cast<uint32_t>(image.height());
+        message.stride = message.image_width * 4u;
+        const size_t bytes = size_t(message.stride) * message.image_height;
+        const int fd = sealedMemfd(bytes);
+        if (fd < 0) return;
+        void *map = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) {
+            close(fd);
+            return;
+        }
+        for (int y = 0; y < image.height(); y++) {
+            std::memcpy(static_cast<unsigned char *>(map) + size_t(y) * message.stride, image.constScanLine(y), message.stride);
+        }
+        munmap(map, bytes);
+        sendPacket(&message, sizeof(message), fd);
+        close(fd);
+        toolTipShowing = true;
     }
 
     // --- Borders, shadow, drawing --------------------------------------------------------------------------------
@@ -1053,6 +1171,14 @@ public:
         }
     }
 };
+
+void WindowImpl::requestShowToolTip(const QString &text) {
+    g_helper->requestShowToolTip(m_window, text);
+}
+
+void WindowImpl::requestHideToolTip() {
+    g_helper->requestHideToolTip();
+}
 
 QPalette WindowImpl::palette() const {
     return g_helper->palette.palette();

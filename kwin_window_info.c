@@ -81,7 +81,9 @@ static int append_window(sd_bus_message *m, const struct kwin_window_info_data *
     r = sd_bus_message_open_container(m, 'e', "sv");
     if (r >= 0) r = sd_bus_message_append(m, "s", "desktops");
     if (r >= 0) r = sd_bus_message_open_container(m, 'v', "as");
-    if (r >= 0) r = sd_bus_message_append_strv(m, (char *[]){NULL});
+    char *ids[26] = {0};
+    for (int i = 0; i < w->desktop_count && i < 25; i++) ids[i] = (char *)w->desktops[i];
+    if (r >= 0) r = sd_bus_message_append_strv(m, ids);
     if (r >= 0) r = sd_bus_message_close_container(m);
     if (r >= 0) r = sd_bus_message_close_container(m);
     if (r < 0) return r;

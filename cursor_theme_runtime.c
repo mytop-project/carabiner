@@ -19,12 +19,24 @@
 static struct wlr_cursor *shown_cursor;
 static char shown_name[64];
 static bool shown_is_xcursor;
+static cursor_theme_image_observer image_observer;
+static void *image_observer_data;
+
+void cursor_theme_observe_image(cursor_theme_image_observer observer, void *data) {
+    image_observer = observer;
+    image_observer_data = data;
+}
+
+const char *cursor_theme_shown_xcursor(void) {
+    return shown_is_xcursor ? shown_name : NULL;
+}
 
 void cursor_theme_set_xcursor(struct wlr_cursor *cursor, struct wlr_xcursor_manager *manager, const char *name) {
     shown_cursor = cursor;
     shown_is_xcursor = name != NULL;
     snprintf(shown_name, sizeof(shown_name), "%s", name ? name : "");
     wlr_cursor_set_xcursor(cursor, manager, name);
+    if (image_observer) image_observer(image_observer_data, name, NULL, 0, 0);
 }
 
 void cursor_theme_set_surface(struct wlr_cursor *cursor, struct wlr_surface *surface, int32_t hotspot_x,
@@ -33,6 +45,7 @@ void cursor_theme_set_surface(struct wlr_cursor *cursor, struct wlr_surface *sur
     shown_is_xcursor = false;
     shown_name[0] = '\0';
     wlr_cursor_set_surface(cursor, surface, hotspot_x, hotspot_y);
+    if (image_observer) image_observer(image_observer_data, NULL, surface, hotspot_x, hotspot_y);
 }
 
 static bool has_default_cursor(struct wlr_xcursor_manager *manager) {
@@ -86,6 +99,7 @@ bool cursor_theme_apply(struct wlr_cursor *cursor, struct wlr_xcursor_manager **
     // The old manager may only go once the cursor no longer draws from it. A client's cursor surface doesn't.
     if (cursor && shown_cursor == cursor && shown_is_xcursor) {
         wlr_cursor_set_xcursor(cursor, next, shown_name);
+        if (image_observer) image_observer(image_observer_data, shown_name, NULL, 0, 0);
     }
     if (previous) wlr_xcursor_manager_destroy(previous);
     *current = *choice;

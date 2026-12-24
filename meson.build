@@ -342,7 +342,9 @@ launch_icon_helper_path = get_option('prefix') / get_option('libexecdir') / 'rai
 decoration_helper_path = get_option('prefix') / get_option('libexecdir') / 'rainbow-decoration'
 
 # Window policy (tracker #1017, piece E): quick tiles, window behaviour, screen edges, window rules, window menu.
-window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c', 'kwin_window_info.c')
+window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 'window_rules.c', 'window_menu.c', 'kwin_window_info.c',
+  'window_desktops.c', 'custom_tiles.c', 'json_reader.c',
+  'tile_editor.c')
 
 executable(
   'mytop-compositor',
@@ -364,6 +366,7 @@ executable(
    'cursor_theme.c', 'cursor_theme_runtime.c', 'xwayland_settings.c', 'xwayland_listen.c',
    'touch_swipe.c',
    'keyboard_avoid.c',
+   'input_panel_place.c',
    'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c', 'effects_gl.c', 'blur.c',
    effects_protocol_sources,
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
@@ -794,6 +797,14 @@ keyboard_avoid_test = executable(
 )
 test('keyboard-avoid', keyboard_avoid_test, timeout: 30)
 
+input_panel_place_test = executable(
+  'test-input-panel-place',
+  ['tests/test_input_panel_place.c', 'input_panel_place.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-panel-place', input_panel_place_test, timeout: 30)
+
 if systemd.found()
   screensaver_host_test = executable(
     'test-screensaver-host',
@@ -948,6 +959,32 @@ window_rules_test = executable(
   include_directories: include_directories('.'),
 )
 test('window-rules', window_rules_test, timeout: 30)
+
+window_desktops_test = executable(
+  'test-window-desktops',
+  ['tests/test_window_desktops.c', 'window_desktops.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('window-desktops', window_desktops_test, timeout: 30)
+
+custom_tiles_test = executable(
+  'test-custom-tiles',
+  ['tests/test_custom_tiles.c', 'custom_tiles.c', 'json_reader.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+  dependencies: [libm],
+)
+test('custom-tiles', custom_tiles_test, timeout: 30)
+
+tile_editor_test = executable(
+  'test-tile-editor',
+  ['tests/test_tile_editor.c', 'tile_editor.c', 'custom_tiles.c', 'json_reader.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+  dependencies: [wayland_server, wlroots, libdrm, pangocairo, libm],
+)
+test('tile-editor', tile_editor_test, timeout: 30)
 
 window_menu_test = executable(
   'test-window-menu',

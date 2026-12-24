@@ -255,6 +255,10 @@ void window_thumbnail_set_enabled(struct window_thumbnail *thumbnail, bool enabl
     if (thumbnail && thumbnail->tree) wlr_scene_node_set_enabled(&thumbnail->tree->node, enabled);
 }
 
+void window_thumbnail_raise(struct window_thumbnail *thumbnail) {
+    if (thumbnail && thumbnail->tree) wlr_scene_node_raise_to_top(&thumbnail->tree->node);
+}
+
 bool window_thumbnail_live(const struct window_thumbnail *thumbnail) {
     return thumbnail && thumbnail->live;
 }

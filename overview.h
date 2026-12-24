@@ -34,7 +34,8 @@ struct overview_window {
     struct wlr_surface *surface;           // its root surface
     struct wlr_box (*geometry)(void *handle); // surface-local window geometry
     struct wlr_box box;                    // where it is, layout coordinates
-    unsigned desktop;
+    unsigned desktop;                      // the one desktop that stands for it
+    uint32_t desktops;                     // every desktop it is on, a bit per position; 0 means all of them
     bool minimized;
     const char *title, *app_id;            // copied
 };
@@ -42,6 +43,10 @@ struct overview_window {
 struct overview_output {
     struct wlr_box box;                    // layout coordinates
     double scale;
+    // The desktop's wallpaper surface on this output (the shell's background layer), shown dimmed behind
+    // the overview, and where it is. Optional.
+    struct wlr_surface *background;
+    struct wlr_box background_box;
 };
 
 struct overview_desktops {
@@ -57,6 +62,8 @@ struct overview_callbacks {
     // A desktop was picked. With `stay_open` (Overview's desktop bar) the compositor reopens the overview on
     // the new desktop; otherwise the overview has already closed.
     void (*select_desktop)(void *data, unsigned desktop, bool stay_open);
+    // A window was dragged onto another desktop (desktop bar or Grid View). The overview stays open.
+    void (*move_to_desktop)(void *data, void *window, unsigned desktop);
     // The overview closed, for any reason.
     void (*closed)(void *data);
 };
@@ -82,6 +89,8 @@ void overview_tap(struct overview *overview, double x, double y);
 void overview_key(struct overview *overview, uint32_t keysym, uint32_t codepoint);
 
 // Pure helpers, exposed for the tests.
+// True once a press has moved far enough to be a drag (KDE's DragHandler threshold).
+bool overview_drag_started(double press_x, double press_y, double x, double y);
 // Case-insensitive (ASCII) substring match of `filter` in the title or app id; an empty filter matches all.
 bool overview_text_matches(const char *title, const char *app_id, const char *filter);
 // The box KDE's WindowHeap would move to from `from` in direction (dx, dy); `count` when there is none.

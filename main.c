@@ -125,6 +125,7 @@
 #include "touch_edges.h"
 #include "touch_swipe.h"
 #include "keyboard_avoid.h"
+#include "input_panel_place.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
@@ -154,6 +155,9 @@
 #include "sleep_logind.h"
 #include "sleep_veil.h"
 #include "virtual_desktops.h"
+#include "window_desktops.h"
+#include "custom_tiles.h"
+#include "tile_editor.h"
 #include "workspace_server.h"
 #include "window_switcher.h"
 #include "overview.h"
@@ -404,6 +408,26 @@ struct server {
     struct tiling_drag_zone snap_zone;
     uint64_t snap_zone_since_ms;
     struct wl_event_source *snap_delay_timer;
+    // Custom tile layouts (tracker #1017, piece E6), one per desktop and display, read from kwinrc [Tiling] when
+    // first needed and written back two seconds after a change, as KWin's TileManager does.
+    struct tile_layout *tile_layouts;
+    size_t tile_layout_count;
+    struct wl_event_source *tile_save_timer;
+    int custom_snap_tile;             // the custom tile a Shift-drag would drop the window into, or -1
+    struct output *custom_snap_output;
+    // The tile editor (Meta+T, tile_editor.h): one view per display, as KWin's effect shows it on every screen.
+    bool tile_editor_open;
+    struct tile_editor_display {
+        struct output *output;
+        struct wlr_scene_buffer *surface;
+        bool layouts_open;
+        struct tile_editor_hit hover;
+    } tile_editor_displays[16];
+    size_t tile_editor_display_count;
+    struct tile_editor_hit tile_editor_drag;  // a handle or floating tile being dragged (TILE_EDITOR_NONE: none)
+    struct output *tile_editor_drag_output;
+    double tile_editor_drag_x, tile_editor_drag_y;
+    uint32_t tile_editor_button, tile_editor_key; // a press the editor took, whose release it takes too
     // Window behaviour from kwinrc (window_options.h). `policy_button` is a press the compositor kept for a
     // Meta+button command, so its release is kept too. Focus follows the pointer through `focus_timer`, after
     // KWin's DelayFocusInterval; `focus_without_raise` lets that focus leave the stacking as it is.
@@ -588,7 +612,15 @@ struct output {
     // Switched off because the lid is closed and another display is in use.
     bool lid_disabled;
     int lid_x, lid_y;
+    char tile_uuid[64];               // KWin's name for this display in kwinrc [Tiling]; empty until looked up
     struct wl_listener frame, present, request_state, destroy;
+};
+
+struct tile_layout {
+    char desktop[VIRTUAL_DESKTOP_ID_SIZE];
+    char output[64];
+    struct custom_tiles tiles;
+    bool dirty;
 };
 
 struct device {
@@ -703,7 +735,8 @@ struct window {
     struct wlr_scene_tree *tree;
     struct focus_target target;
     struct wl_list mapped_link;
-    unsigned workspace;
+    window_desktop_set desktops;              // the desktops it is on; empty = every desktop (piece E7)
+    bool desktops_forced;                     // a window rule forces its desktops (Rules::checkDesktops)
     struct wlr_box restored;
     struct wlr_box configured_area;
     struct wlr_box keyboard_restore;          // saved when the on-screen keyboard appeared (keyboard_avoid.c)
@@ -716,6 +749,7 @@ struct window {
     // Quick tile (tiling.h): a half or quarter of the work area as KWin's QuickTileFlag bits, TILE_NONE when
     // floating or maximized. `restored` holds the floating box.
     uint32_t tile_mode;
+    int custom_tile;                          // with TILE_CUSTOM: the tile in its desktop's layout on its display
     // Keep above / keep below others (KWin's "Keep Above Others", "Keep Below Others"): only reorders windows
     // among themselves, never above panels, fullscreen, the capture indicator, the prompt or the lock screen.
     bool keep_above, keep_below;
@@ -1102,6 +1136,9 @@ static void finish_window_grab(struct server *server);
 static bool prompt_up(const struct server *server);
 static void prompt_refresh(struct server *server);
 static bool prompt_key(struct server *server, struct wlr_keyboard *keyboard, const struct wlr_keyboard_key_event *event);
+static void close_tile_editor(struct server *server);
+static bool tile_editor_handle_key(struct server *server, struct wlr_keyboard *keyboard,
+    const struct wlr_keyboard_key_event *event);
 static bool window_menu_handle_key(struct server *server, struct wlr_keyboard *keyboard,
     const struct wlr_keyboard_key_event *event);
 static void window_menu_hide(struct server *server);
@@ -1701,6 +1738,11 @@ static void setups_load(struct server *server) {
 static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct output *output = wl_container_of(listener, output, destroy);
+    close_tile_editor(output->server);
+    if (output->server->custom_snap_output == output) {
+        output->server->custom_snap_output = NULL;
+        output->server->custom_snap_tile = -1;
+    }
     if (output->portal_capture_count) {
         reset_portal_for_output_change(output->server);
     }
@@ -2118,10 +2160,21 @@ static void focus_layer(struct server *server, struct layer *layer) {
     keyboard_enter(server, layer->handle->surface);
 }
 
+// Whether the window is on the desktop being shown (KWin's Window::isOnCurrentDesktop).
+static bool window_on_current_desktop(const struct window *window) {
+    return window_desktops_contains(window->desktops, window->server->workspace);
+}
+
+// The one desktop that stands for the window where only one fits (the switcher, the overview, session restore,
+// activation): its last desktop, or the current one when it is on all of them (Window::desktops().constLast()).
+static unsigned window_desktop(const struct window *window) {
+    return window_desktops_last(window->desktops, window->server->workspace);
+}
+
 static struct window *next_workspace_window(struct server *server, struct wl_list *after) {
     for (struct wl_list *link = after->next; link != &server->mapped_windows; link = link->next) {
         struct window *window = wl_container_of(link, window, mapped_link);
-        if (window->workspace == server->workspace && !window->minimized) {
+        if (window_on_current_desktop(window) && !window->minimized) {
             return window;
         }
     }
@@ -2253,7 +2306,7 @@ static void restore_focus(struct server *server) {
 }
 
 static bool window_visible(const struct window *window) {
-    return window->workspace == window->server->workspace && !window->minimized;
+    return window_on_current_desktop(window) && !window->minimized;
 }
 
 static struct window *keyboard_focused_window(struct server *server) {
@@ -2547,7 +2600,7 @@ static void restore_window(struct window *window) {
 static void restore_minimized_window(struct server *server) {
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        if (window->workspace == server->workspace && window->minimized) {
+        if (window_on_current_desktop(window) && window->minimized) {
             restore_window(window);
             focus_window(server, window);
             return;
@@ -2578,14 +2631,15 @@ static void select_workspace(struct server *server, unsigned workspace, bool mov
     }
     struct window *current = move_window ? keyboard_focused_window(server)
         : next_workspace_window(server, &server->mapped_windows);
-    if (move_window && !current) {
+    if (move_window && (!current || current->desktops_forced)) {
         return;
     }
     cancel_touches(server);
     if (current) {
         set_window_activated(current, false);
         if (move_window) {
-            current->workspace = workspace;
+            // "Window to Desktop N": that desktop only (Workspace::slotWindowToDesktop).
+            current->desktops = window_desktops_only(workspace);
         }
     }
     struct wlr_box slide_layout;
@@ -2627,7 +2681,7 @@ static void desktop_created(void *data, unsigned position) {
     struct server *server = data;
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        if (window->workspace >= position) window->workspace++;
+        window->desktops = window_desktops_inserted(window->desktops, position);
     }
     server->workspace = virtual_desktops_current(server->desktops);
 }
@@ -2641,19 +2695,19 @@ static void desktop_removed(void *data, unsigned position, const char *id) {
     const unsigned fallback = virtual_desktops_fallback(server->desktops, position);
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
-        if (window->workspace == position) window->workspace = fallback;
-        else if (window->workspace > position) window->workspace--;
+        window->desktops = window_desktops_removed(window->desktops, position, fallback);
     }
     const unsigned current = virtual_desktops_current(server->desktops);
-    if (current == server->workspace && position != current) return;
+    const bool switched = current != server->workspace || position == current;
     server->workspace = current;
+    // Windows that came over to the current desktop show even when it stayed current.
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
         wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
         update_window_suspension(window);
     }
     sync_taskbar_windows(server);
     update_idle_inhibition(server);
-    restore_focus(server);
+    if (switched) restore_focus(server);
 }
 
 static void focus_lock_surface(struct server *server, struct wlr_surface *preferred) {
@@ -2867,6 +2921,7 @@ static void stop_volume_repeat(struct server *server) {
 
 static void set_locked(struct server *server, bool locked) {
     overview_close(server->overview);
+    if (locked) close_tile_editor(server); // TilesEditorEffect closes on screenAboutToLock
     cancel_switcher(server);
     if (locked && !server->locked) server->locker_recovery_attempted = false;
     if (locked) {
@@ -4124,7 +4179,7 @@ static struct output *window_output(struct server *server, double x, double y) {
 static bool task_in_scope(const struct window *window) {
     const struct server *server = window->server;
     return server->taskbar && server->panel_client && !server->locked
-        && window->workspace == server->workspace && window->surface->mapped && !window->skip_taskbar
+        && window_on_current_desktop(window) && window->surface->mapped && !window->skip_taskbar
         && !plasma_shell_is_applet_popup(server->plasma_shell, window->surface);
 }
 
@@ -4393,6 +4448,118 @@ static void recover_floating_windows(struct server *server) {
     }
 }
 
+// KWin's name for a display in kwinrc [Tiling]: its uuid from kwinoutputconfig.json, or else the connector name
+// carabiner already reports to KDE's display settings.
+static const char *output_tile_uuid(struct output *output) {
+    if (!output->tile_uuid[0]) {
+        char path[PATH_MAX];
+        char *text = kconfig_config_path("kwinoutputconfig.json", path, sizeof(path)) ? kconfig_file_read(path) : NULL;
+        if (!custom_tiles_output_uuid(text, output->handle->name, output->tile_uuid, sizeof(output->tile_uuid))) {
+            snprintf(output->tile_uuid, sizeof(output->tile_uuid), "%s", output->handle->name);
+        }
+        free(text);
+    }
+    return output->tile_uuid;
+}
+
+// The custom tile layout of a desktop on a display (TileManager::rootTile), read from kwinrc the first time.
+static struct tile_layout *tile_layout_for(struct server *server, unsigned desktop, struct output *output) {
+    const char *id = virtual_desktops_id(server->desktops, desktop);
+    if (!id || !output) return NULL;
+    const char *uuid = output_tile_uuid(output);
+    for (size_t i = 0; i < server->tile_layout_count; i++) {
+        struct tile_layout *layout = &server->tile_layouts[i];
+        if (!strcmp(layout->desktop, id) && !strcmp(layout->output, uuid)) return layout;
+    }
+    struct tile_layout *grown = realloc(server->tile_layouts, (server->tile_layout_count + 1) * sizeof(*grown));
+    if (!grown) return NULL;
+    server->tile_layouts = grown;
+    struct tile_layout *layout = &grown[server->tile_layout_count++];
+    memset(layout, 0, sizeof(*layout));
+    snprintf(layout->desktop, sizeof(layout->desktop), "%s", id);
+    snprintf(layout->output, sizeof(layout->output), "%s", uuid);
+    // TileManager::readSettings: the padding of [Tiling], then of the display's own group.
+    char *kwinrc = read_config_text("kwinrc");
+    char group[160], value[CUSTOM_TILES_JSON_MAX];
+    double padding = CUSTOM_TILES_DEFAULT_PADDING;
+    if (kconfig_text_value(kwinrc, "Tiling", "padding", value, sizeof(value))) padding = strtod(value, NULL);
+    snprintf(group, sizeof(group), "Tiling][%s][%s", id, uuid);
+    if (kconfig_text_value(kwinrc, group, "padding", value, sizeof(value))) padding = strtod(value, NULL);
+    if (padding < 0 || padding > 100) padding = CUSTOM_TILES_DEFAULT_PADDING;
+    const bool saved = kconfig_text_value(kwinrc, group, "tiles", value, sizeof(value));
+    if (!custom_tiles_load(&layout->tiles, saved ? value : NULL, padding)) {
+        wlr_log(WLR_INFO, "kwinrc [%s] tiles= does not parse; using KWin's default three columns", group);
+    }
+    free(kwinrc);
+    return layout;
+}
+
+// TileManager::saveSettings, for every layout that changed.
+static int save_tile_layouts(void *data) {
+    struct server *server = data;
+    char path[PATH_MAX];
+    if (!kconfig_config_path("kwinrc", path, sizeof(path))) return 0;
+    char *text = kconfig_file_read(path);
+    bool changed = false;
+    for (size_t i = 0; i < server->tile_layout_count; i++) {
+        struct tile_layout *layout = &server->tile_layouts[i];
+        if (!layout->dirty) continue;
+        char group[160], json[CUSTOM_TILES_JSON_MAX], padding[32];
+        if (!custom_tiles_save(&layout->tiles, json, sizeof(json))) continue;
+        snprintf(group, sizeof(group), "Tiling][%s][%s", layout->desktop, layout->output);
+        snprintf(padding, sizeof(padding), "%g", layout->tiles.padding);
+        char *next = kconfig_text_with_value(text, group, "tiles", json);
+        if (next) {
+            free(text);
+            text = next;
+        }
+        next = kconfig_text_with_value(text, group, "padding", padding);
+        if (next) {
+            free(text);
+            text = next;
+        }
+        layout->dirty = false;
+        changed = true;
+    }
+    if (changed && text && !kconfig_file_write(path, text)) wlr_log(WLR_ERROR, "Could not save tile layouts to kwinrc");
+    free(text);
+    return 0;
+}
+
+static void tile_layout_changed(struct server *server, struct tile_layout *layout) {
+    layout->dirty = true;
+    if (!server->tile_save_timer) {
+        server->tile_save_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+            save_tile_layouts, server);
+    }
+    if (server->tile_save_timer) wl_event_source_timer_update(server->tile_save_timer, 2000);
+}
+
+static struct custom_tile_box tile_area(const struct output *output) {
+    return (struct custom_tile_box){output->usable.x, output->usable.y, output->usable.width, output->usable.height};
+}
+
+static unsigned window_desktop(const struct window *window);
+static void keep_tile_on(struct window *window, struct output *target);
+
+// Where a window in a custom tile goes (Tile::windowGeometry). A tile that is gone or became a layout hands
+// the window to the tile under its centre, as CustomTile::remove does.
+static bool custom_tile_window_area(struct window *window, struct output *output, struct wlr_box *out) {
+    struct tile_layout *layout = tile_layout_for(window->server, window_desktop(window), output);
+    if (!layout) return false;
+    struct custom_tiles *tiles = &layout->tiles;
+    if (!custom_tiles_valid(tiles, window->custom_tile) || window->custom_tile == 0
+            || custom_tiles_is_layout(tiles, window->custom_tile)) {
+        const struct wlr_box box = window_layout_box(window);
+        window->custom_tile = custom_tiles_pick(tiles, tile_area(output), box.x + box.width / 2.0,
+            box.y + box.height / 2.0);
+        if (window->custom_tile < 0) return false;
+    }
+    const struct custom_tile_box b = custom_tiles_window_box(tiles, window->custom_tile, tile_area(output));
+    *out = (struct wlr_box){b.x, b.y, b.width, b.height};
+    return true;
+}
+
 static void configure_window_on_output(struct window *window, struct output *output) {
     struct wlr_box area = output->usable;
     if (window->fullscreen) {
@@ -4401,7 +4568,9 @@ static void configure_window_on_output(struct window *window, struct output *out
     if (area.width <= 0 || area.height <= 0) {
         return;
     }
-    if (window->tile_mode && !window->fullscreen && !window->maximized) {
+    if (window->tile_mode == TILE_CUSTOM && !window->fullscreen && !window->maximized) {
+        if (!custom_tile_window_area(window, output, &area)) return;
+    } else if (window->tile_mode && !window->fullscreen && !window->maximized) {
         struct tile_box tile;
         if (!tiling_geometry(window->tile_mode, (struct tile_box){area.x, area.y, area.width, area.height}, &tile)) {
             return;
@@ -4496,7 +4665,7 @@ static void move_window_to_display(struct window *window, bool backwards) {
     window->resize_anchor_edges = WLR_EDGE_NONE;
     if (window->tile_mode && !window->fullscreen && !window->maximized) {
         // A tiled window keeps its tile on the other display, as KWin's Window::sendToOutput does.
-        tile_window_on(window, window->tile_mode, target);
+        keep_tile_on(window, target);
         return;
     }
     const bool has_restore = window->maximized || window->fullscreen;
@@ -4643,6 +4812,57 @@ static void tile_window_on(struct window *window, uint32_t mode, struct output *
     sync_taskbar_window(window);
 }
 
+// A custom tile (Window::setQuickTileMode(QuickTileFlag::Custom)): the window fills `tile` of its desktop's
+// layout on `output`.
+static void tile_window_custom(struct window *window, struct output *output, int tile) {
+    if (window->fullscreen || !output || output->usable.width <= 0 || output->usable.height <= 0) return;
+    if (window_visible(window) && window->surface && window->surface->mapped) {
+        effects_scene_window_geometry_changing(window->server->effects, window->tree, window_layout_box(window));
+    }
+    if (window->maximized) {
+        window->maximized = false;
+        window->ops->set_maximized(window, false);
+    } else if (!window->tile_mode) {
+        remember_floating_window(window);
+    }
+    window->tile_mode = TILE_CUSTOM;
+    window->custom_tile = tile;
+    window->resize_anchor_edges = WLR_EDGE_NONE;
+    window->configured_area = (struct wlr_box){0};
+    configure_window_on_output(window, output);
+    sync_taskbar_window(window);
+}
+
+// A tiled window going to another display keeps its tile there: the same quick tile, or the same custom tile
+// when that layout has it (otherwise the one in the same place).
+static void keep_tile_on(struct window *window, struct output *target) {
+    if (window->tile_mode != TILE_CUSTOM) {
+        tile_window_on(window, window->tile_mode, target);
+        return;
+    }
+    struct tile_layout *layout = tile_layout_for(window->server, window_desktop(window), target);
+    if (!layout) return;
+    int tile = window->custom_tile;
+    if (!custom_tiles_valid(&layout->tiles, tile) || tile == 0 || custom_tiles_is_layout(&layout->tiles, tile)) {
+        tile = custom_tiles_pick(&layout->tiles, tile_area(target), target->usable.x + target->usable.width / 2.0,
+            target->usable.y + target->usable.height / 2.0);
+    }
+    if (tile >= 0) tile_window_custom(window, target, tile);
+}
+
+// Every window in a custom tile takes its tile's place again, after the layout changed.
+static void relayout_custom_tiles(struct server *server) {
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->tile_mode != TILE_CUSTOM || window->fullscreen || window->maximized) continue;
+        const struct wlr_box box = window_layout_box(window);
+        struct output *output = usable_window_output(server, box.x + box.width / 2.0, box.y + box.height / 2.0);
+        if (!output) continue;
+        window->configured_area = (struct wlr_box){0};
+        configure_window_on_output(window, output);
+    }
+}
+
 #define TILING_MAX_DISPLAYS 16
 
 // Meta+Left/Right/Up/Down (KWin's "Window Quick Tile ..." shortcuts): Window::handleQuickTileShortcut through
@@ -4675,7 +4895,8 @@ static void quick_tile_shortcut(struct window *window, uint32_t requested) {
         return;
     }
     struct tiling_shortcut_input input = {
-        .requested = requested, .current = window->tile_mode, .maximized = window->maximized,
+        .requested = requested, .current = window->tile_mode == TILE_CUSTOM ? TILE_NONE : window->tile_mode,
+        .maximized = window->maximized,
     };
     size_t next[4];
     for (int direction = TILING_WEST; direction <= TILING_SOUTH; direction++) {
@@ -4818,7 +5039,7 @@ static bool begin_window_grab(struct window *window, struct wlr_seat_client *sea
     struct server *server = window->server;
     struct wlr_surface *origin = server->seat->pointer_state.focused_surface;
     if (server->locked || server->focused_layer || server->grabbed_window
-            || window->fullscreen || window->maximized || window->workspace != server->workspace
+            || window->fullscreen || window->maximized || !window_on_current_desktop(window)
             || !window->surface->mapped || seat->seat != server->seat
             || !origin || wlr_surface_get_root_surface(origin) != window->surface
             || !wlr_seat_validate_pointer_grab_serial(server->seat, origin, serial)) {
@@ -4960,7 +5181,7 @@ static bool capture_session_state(struct window *window, struct session_window_s
     state->maximized = window->maximized;
     state->fullscreen = window->fullscreen;
     state->minimized = window->minimized;
-    state->workspace = window->workspace;
+    state->workspace = window_desktop(window);
     return true;
 }
 
@@ -5013,9 +5234,10 @@ static void apply_restored_place(struct window *window, const struct session_win
         }
     }
     if (state->minimized && !server->locked) minimize_window(window);
-    if (state->workspace < virtual_desktops_count(server->desktops) && state->workspace != window->workspace) {
+    if (state->workspace < virtual_desktops_count(server->desktops)
+            && window->desktops != window_desktops_only(state->workspace)) {
         const bool focused = keyboard_focused_window(server) == window;
-        window->workspace = state->workspace;
+        window->desktops = window_desktops_only(state->workspace);
         wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
         if (focused) {
             set_window_activated(window, false);
@@ -5076,8 +5298,30 @@ static void make_window_uuid(struct window *window) {
 // Window rules (piece E of tracker #1017): what kwinrulesrc decides for this window, applied when it first maps
 // (`initial`) and again when the rules are reloaded, where only Force, ApplyNow and ForceTemporarily act.
 // Desktops wait for piece D's desktop ids, no-titlebar for piece I's decorations, opacity for piece F.
+static void set_window_desktops(struct window *window, window_desktop_set desktops, bool from_rules);
+
+// Rules::applyDesktops: the listed desktop ids that exist; when none does, every desktop.
+static window_desktop_set rule_desktops(struct server *server, const char *ids) {
+    window_desktop_set desktops = WINDOW_DESKTOPS_ALL;
+    while (ids && *ids) {
+        while (*ids == ' ' || *ids == ',') ids++;
+        size_t length = strcspn(ids, ",");
+        while (length && ids[length - 1] == ' ') length--;
+        char id[VIRTUAL_DESKTOP_ID_SIZE];
+        if (length && length < sizeof(id)) {
+            memcpy(id, ids, length);
+            id[length] = '\0';
+            const int position = virtual_desktops_find(server->desktops, id);
+            if (position >= 0) desktops = window_desktops_add(desktops, (unsigned)position);
+        }
+        ids += strcspn(ids, ",");
+    }
+    return desktops;
+}
+
 static void apply_window_rules(struct window *window, bool initial) {
     struct server *server = window->server;
+    if (server->window_rules.count == 0) window->desktops_forced = false;
     if (server->window_rules.count == 0 || !window->surface->mapped || server->locked) {
         return;
     }
@@ -5143,13 +5387,19 @@ static void apply_window_rules(struct window *window, bool initial) {
     if (d.minimize.set && d.minimize.value && !window->minimized) {
         minimize_window(window);
     }
+    if (d.desktops.set) {
+        set_window_desktops(window, rule_desktops(server, d.desktops.ids), true);
+    }
+    window->desktops_forced = d.desktops.set && d.desktops.force;
 }
 
 static void map_window(struct window *window, struct window *parent_window,
         bool initially_maximized, bool initially_fullscreen) {
     struct wlr_box box;
     struct server *server = window->server;
-    window->workspace = parent_window ? parent_window->workspace : server->workspace;
+    // Dialogs open on their parent's desktops; other windows on the current one (Window::setDesktops).
+    window->desktops = parent_window ? parent_window->desktops : window_desktops_only(server->workspace);
+    window->desktops_forced = false;
     window->minimized = false;
     wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
     double x = parent_window ? parent_window->tree->node.x : server->cursor->x;
@@ -5608,7 +5858,7 @@ static void decorations_ready_changed(void *data, bool ready) {
 
 // The screen edges a quick-tiled window touches (DecoratedWindowImpl::adjacentScreenEdges: the tile's anchors).
 static uint32_t tile_adjacent_edges(uint32_t mode) {
-    if (mode == TILE_NONE) return WLR_EDGE_NONE;
+    if (mode == TILE_NONE || mode == TILE_CUSTOM) return WLR_EDGE_NONE;
     uint32_t edges = 0;
     // A half touches three edges, a quarter two: the sides it names, and the full length of the other axis.
     if (mode & TILE_LEFT) edges |= WLR_EDGE_LEFT;
@@ -5640,7 +5890,9 @@ static void sync_decoration(struct window *window) {
         .height = geometry.height,
         .scale = scale,
         .active = window->ops->is_activated(window),
-        .maximized = window->maximized,
+        // Lavender maximizes both ways today; piece E's one-way maximize sets these two apart.
+        .maximized_horizontal = window->maximized,
+        .maximized_vertical = window->maximized,
         .fullscreen = window->fullscreen,
         .closeable = !window->not_closeable,
         .maximizable = !fixed,
@@ -5758,7 +6010,7 @@ static void decoration_window_begin_grab(void *data, uint32_t edges) {
     struct window *window = data;
     struct server *server = window->server;
     if (server->grabbed_window || server->locked || server->focused_layer || window->fullscreen
-            || window->workspace != server->workspace || !window->surface->mapped) {
+            || !window_on_current_desktop(window) || !window->surface->mapped) {
         return;
     }
     if (edges) {
@@ -5786,6 +6038,20 @@ static void decoration_window_cursor(void *data, const char *name) {
     if (server->decoration_pointer_window == window && !server->grabbed_window) {
         wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, name);
     }
+}
+
+// For a button's tooltip: the pointer, the cursor's size and the display it is on.
+static bool decoration_pointer_place(void *data, double *x, double *y, int *cursor_size, struct decoration_box *screen) {
+    struct server *server = data;
+    *x = server->cursor->x;
+    *y = server->cursor->y;
+    *cursor_size = server->cursor_choice.size > 0 ? server->cursor_choice.size : 24;
+    struct wlr_output *output = wlr_output_layout_output_at(server->layout, *x, *y);
+    if (!output) return false;
+    struct wlr_box box;
+    wlr_output_layout_get_box(server->layout, output, &box);
+    *screen = (struct decoration_box){box.x, box.y, box.width, box.height};
+    return true;
 }
 
 // The window whose decoration frame is at lx, ly (shadows take no input), and the point in frame coordinates.
@@ -6356,7 +6622,7 @@ static void xwayland_request_minimize(struct wl_listener *listener, void *data) 
     if (event->minimize) {
         minimize_window(window);
     } else if (window->minimized && !window->server->locked && !window->server->focused_layer
-            && window->workspace == window->server->workspace) {
+            && window_on_current_desktop(window)) {
         activate_task(window);
     }
 }
@@ -6956,7 +7222,7 @@ static bool step_switcher_on_output_for(struct device *device, bool backward, st
                     || plasma_shell_is_applet_popup(server->plasma_shell, window->surface)) continue;
             candidates_windows[count] = window;
             candidates[count] = (struct switcher_candidate){.app_id = window->ops->get_identity(window).app_id,
-                .minimized = window->minimized, .current_desktop = window->workspace == server->workspace,
+                .minimized = window->minimized, .current_desktop = window_on_current_desktop(window),
                 .stacking = stacking++};
             if (++count == SWITCHER_MAX_WINDOWS) break;
         }
@@ -7027,8 +7293,8 @@ static void commit_switcher(struct server *server) {
     if (server->locked || server->sleep_veil || exclusive_layer(server)
             || !window->surface || !window->surface->mapped) return;
     // [TabBox] DesktopMode=0 lists other desktops' windows; picking one goes to its desktop, as KWin does.
-    if (window->workspace != server->workspace) select_workspace(server, window->workspace, false);
-    if (window->workspace != server->workspace) return;
+    if (!window_on_current_desktop(window)) select_workspace(server, window_desktop(window), false);
+    if (!window_on_current_desktop(window)) return;
     restore_window(window);
     focus_window(server, window);
 }
@@ -7049,8 +7315,9 @@ static bool open_overview(struct server *server, enum overview_mode mode) {
                 || plasma_shell_is_applet_popup(server->plasma_shell, window->surface)) continue;
         const struct window_identity identity = window->ops->get_identity(window);
         windows[count++] = (struct overview_window){.handle = window, .surface = window->surface,
-            .geometry = switcher_window_geometry, .box = window_layout_box(window), .desktop = window->workspace,
-            .minimized = window->minimized, .title = identity.title, .app_id = identity.app_id};
+            .geometry = switcher_window_geometry, .box = window_layout_box(window), .desktop = window_desktop(window),
+            .desktops = window->desktops, .minimized = window->minimized, .title = identity.title,
+            .app_id = identity.app_id};
     }
     struct overview_output outputs[OVERVIEW_MAX_OUTPUTS];
     size_t output_count = 0;
@@ -7060,7 +7327,18 @@ static bool open_overview(struct server *server, enum overview_mode mode) {
         if (!output->handle->enabled || !wlr_output_layout_get(server->layout, output->handle)) continue;
         struct wlr_box box;
         wlr_output_layout_get_box(server->layout, output->handle, &box);
-        outputs[output_count++] = (struct overview_output){.box = box, .scale = output->handle->scale};
+        struct overview_output *entry = &outputs[output_count++];
+        *entry = (struct overview_output){.box = box, .scale = output->handle->scale};
+        // The shell's wallpaper on this output, shown dimmed behind the overview.
+        struct layer *layer;
+        wl_list_for_each(layer, &server->layer_surfaces, link) {
+            struct wlr_surface *surface = layer->handle->surface;
+            if (layer->output != output || layer_of(layer) != BACKGROUND || !surface->mapped) continue;
+            entry->background = surface;
+            entry->background_box = (struct wlr_box){layer->scene->tree->node.x, layer->scene->tree->node.y,
+                surface->current.width, surface->current.height};
+            break;
+        }
     }
     struct window *focused = keyboard_focused_window(server);
     const char *app = focused ? focused->ops->get_identity(focused).app_id : NULL;
@@ -7086,8 +7364,8 @@ static void overview_activate(void *data, void *handle) {
     struct server *server = data;
     struct window *window = handle;
     if (server->locked || !window->surface || !window->surface->mapped) return;
-    if (window->workspace != server->workspace) select_workspace(server, window->workspace, false);
-    if (window->workspace != server->workspace) return;
+    if (!window_on_current_desktop(window)) select_workspace(server, window_desktop(window), false);
+    if (!window_on_current_desktop(window)) return;
     restore_window(window);
     focus_window(server, window);
 }
@@ -7096,6 +7374,13 @@ static void overview_close_window(void *data, void *handle) {
     (void)data;
     struct window *window = handle;
     window->ops->request_close(window);
+}
+
+// A window dropped on a desktop goes to that desktop only (KWin's Workspace.sendClientToDesktop).
+static void overview_move_to_desktop(void *data, void *handle, unsigned desktop) {
+    struct server *server = data;
+    if (desktop >= virtual_desktops_count(server->desktops)) return;
+    set_window_desktops(handle, window_desktops_only(desktop), false);
 }
 
 static void overview_select_desktop(void *data, unsigned desktop, bool stay_open) {
@@ -7545,6 +7830,7 @@ static void keyboard_key_deliver(struct wl_listener *listener, void *data) {
     }
     if (prompt_key(server, keyboard, event)) return;
     if (window_menu_handle_key(server, keyboard, event)) return;
+    if (tile_editor_handle_key(server, keyboard, event)) return;
     if (overview_key_event(device, keyboard, event)) return;
     if (server->switcher_device && (server->switcher_device != device
             || (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode != KEY_TAB
@@ -8960,7 +9246,9 @@ static void show_window_menu(struct server *server, struct window *window, int x
     cancel_switcher(server);
     if (server->grabbed_window) finish_window_grab(server);
     struct window_menu_window_state state = {
-        .desktop_count = WORKSPACE_COUNT, .current_desktop = (int)window->workspace,
+        .desktop_count = (int)virtual_desktops_count(server->desktops),
+        .on_desktops = window->desktops, .on_all_desktops = window_desktops_on_all(window->desktops),
+        .can_add_desktop = virtual_desktops_count(server->desktops) < VIRTUAL_DESKTOPS_MAX,
         .maximizable = window->ops->set_maximized != NULL, .maximized = window->maximized,
         .minimizable = true, .closeable = !window->not_closeable,
         .movable = !window->fullscreen && !window->maximized, .resizable = !window->fullscreen && !window->maximized,
@@ -8969,6 +9257,10 @@ static void show_window_menu(struct server *server, struct window *window, int x
         .rules_supported = server->settings_app != NULL,
         .no_border_supported = window_server_side(window), .no_border = window->no_border,
     };
+    for (int i = 0; i < state.desktop_count && i < WINDOW_MENU_MAX_DESKTOPS; i++) {
+        const char *name = virtual_desktops_name(server->desktops, (unsigned)i);
+        snprintf(state.desktop_names[i], sizeof(state.desktop_names[i]), "%s", name ? name : "");
+    }
     const struct wlr_box box = window_layout_box(window);
     struct output *current = usable_window_output(server, box.x + box.width / 2.0, box.y + box.height / 2.0);
     struct output *output;
@@ -8991,18 +9283,52 @@ static void show_window_menu(struct server *server, struct window *window, int x
     window_menu_redraw(server);
 }
 
-static void send_window_to_workspace(struct window *window, unsigned workspace) {
+// The window a dialog belongs to, if it is mapped.
+static struct window *window_parent(const struct window *window) {
+    struct window *parent = NULL;
+    if (window->handle && window->handle->parent) {
+        struct wlr_scene_tree *contents = window->handle->parent->base->data;
+        const struct focus_target *target = contents ? contents->node.parent->node.data : NULL;
+        parent = target ? target->window : NULL;
+    } else if (window->xsurface && window->xsurface->parent) {
+        parent = window->xsurface->parent->data;
+    }
+    return parent && parent->tree && !wl_list_empty(&parent->mapped_link) ? parent : NULL;
+}
+
+// Workspace::sendWindowToDesktops and Window::setDesktops: the window and its dialogs go to `desktops`
+// (empty: every desktop). A window that leaves the current desktop hides and hands focus on; one that arrives
+// shows. A rule that forces the window's desktops wins over everything but the rules themselves.
+static void set_window_desktops(struct window *window, window_desktop_set desktops, bool from_rules) {
     struct server *server = window->server;
-    if (workspace >= WORKSPACE_COUNT || workspace == window->workspace) return;
-    const bool was_focused = keyboard_focused_window(server) == window;
-    window->workspace = workspace;
-    wlr_scene_node_set_enabled(&window->tree->node, window_visible(window));
-    update_window_suspension(window);
-    sync_taskbar_window(window);
-    if (was_focused && !window_visible(window)) {
-        set_window_activated(window, false);
+    if (window->desktops_forced && !from_rules) return;
+    desktops = window_desktops_clamp(desktops, virtual_desktops_count(server->desktops), server->workspace);
+    if (desktops == window->desktops) return;
+    struct window *focused = keyboard_focused_window(server);
+    window->desktops = desktops;
+    struct window *other;
+    wl_list_for_each(other, &server->mapped_windows, mapped_link) {
+        if (other != window && window_parent(other) == window && !other->desktops_forced) other->desktops = desktops;
+    }
+    wl_list_for_each(other, &server->mapped_windows, mapped_link) {
+        wlr_scene_node_set_enabled(&other->tree->node, window_visible(other));
+        update_window_suspension(other);
+    }
+    sync_taskbar_windows(server);
+    update_idle_inhibition(server);
+    if (focused && !window_visible(focused)) {
+        set_window_activated(focused, false);
         restore_focus(server);
     }
+}
+
+// The window menu's Add to New Desktop: a desktop at the end, and the window joins it.
+static void add_window_to_new_desktop(struct window *window) {
+    struct server *server = window->server;
+    if (window->desktops_forced) return;
+    const int position = virtual_desktops_insert(server->desktops, virtual_desktops_count(server->desktops), NULL);
+    if (position < 0) return;
+    set_window_desktops(window, window_desktops_add(window->desktops, (unsigned)position), false);
 }
 
 static void send_window_to_screen(struct window *window, int index) {
@@ -9018,7 +9344,7 @@ static void send_window_to_screen(struct window *window, int index) {
     }
     if (!target || target->usable.width <= 0 || target->usable.height <= 0) return;
     if (window->tile_mode && !window->fullscreen && !window->maximized) {
-        tile_window_on(window, window->tile_mode, target);
+        keep_tile_on(window, target);
         return;
     }
     const struct wlr_box box = window_layout_box(window);
@@ -9053,7 +9379,17 @@ static void run_window_menu_command(struct server *server, struct window *window
     if (!window || !window->surface->mapped || server->locked) return;
     switch (command) {
     case WINDOW_MENU_MOVE_TO_DESKTOP:
-        send_window_to_workspace(window, (unsigned)argument);
+        if (argument >= 0) set_window_desktops(window, window_desktops_only((unsigned)argument), false);
+        break;
+    case WINDOW_MENU_TOGGLE_DESKTOP:
+        if (argument >= 0) set_window_desktops(window, window_desktops_toggle(window->desktops, (unsigned)argument), false);
+        break;
+    case WINDOW_MENU_ALL_DESKTOPS:
+        set_window_desktops(window, window_desktops_set_on_all(window->desktops,
+            !window_desktops_on_all(window->desktops), server->workspace), false);
+        break;
+    case WINDOW_MENU_ADD_TO_NEW_DESKTOP:
+        add_window_to_new_desktop(window);
         break;
     case WINDOW_MENU_MOVE_TO_SCREEN:
         send_window_to_screen(window, argument);
@@ -9101,6 +9437,297 @@ static void finish_window_menu(struct server *server, struct window_menu_result 
     } else if (result.redraw) {
         window_menu_redraw(server);
     }
+}
+
+// The tile editor (piece E6 of tracker #1017, tile_editor.h): KWin's tileseditor effect, drawn by the compositor
+// over every display on the switcher's layer, taking the physical seat's pointer and keys while it is open.
+static struct tile_editor_display *tile_editor_display_at(struct server *server, double x, double y) {
+    struct wlr_output *at = wlr_output_layout_output_at(server->layout, x, y);
+    for (size_t i = 0; i < server->tile_editor_display_count; i++) {
+        if (server->tile_editor_displays[i].output->handle == at) return &server->tile_editor_displays[i];
+    }
+    return NULL;
+}
+
+static bool tile_editor_view_of(struct server *server, struct tile_editor_display *display,
+        struct tile_editor_view *view, struct wlr_box *bounds) {
+    wlr_output_layout_get_box(server->layout, display->output->handle, bounds);
+    if (bounds->width <= 0 || bounds->height <= 0) return false;
+    const struct wlr_box usable = display->output->usable;
+    *view = (struct tile_editor_view){
+        .width = bounds->width, .height = bounds->height,
+        .area = {usable.x - bounds->x, usable.y - bounds->y, usable.width, usable.height},
+        .layouts_open = display->layouts_open, .hover = display->hover,
+    };
+    return usable.width > 0 && usable.height > 0;
+}
+
+static void tile_editor_redraw(struct server *server) {
+    for (size_t i = 0; i < server->tile_editor_display_count; i++) {
+        struct tile_editor_display *display = &server->tile_editor_displays[i];
+        struct tile_editor_view view;
+        struct wlr_box bounds;
+        struct tile_layout *layout = tile_layout_for(server, server->workspace, display->output);
+        if (!layout || !tile_editor_view_of(server, display, &view, &bounds)) continue;
+        const double scale = display->output->handle->scale;
+        struct wlr_buffer *pixels = tile_editor_render(&layout->tiles, &view, scale > 4 ? 4 : scale < 1 ? 1 : scale);
+        if (!pixels) continue;
+        if (!display->surface) {
+            display->surface = wlr_scene_buffer_create(server->layers[WINDOW_SWITCHER], pixels);
+        } else {
+            wlr_scene_buffer_set_buffer(display->surface, pixels);
+        }
+        wlr_buffer_drop(pixels);
+        if (!display->surface) continue;
+        wlr_scene_buffer_set_dest_size(display->surface, bounds.width, bounds.height);
+        wlr_scene_node_set_position(&display->surface->node, bounds.x, bounds.y);
+    }
+}
+
+static void close_tile_editor(struct server *server) {
+    if (!server->tile_editor_open) return;
+    for (size_t i = 0; i < server->tile_editor_display_count; i++) {
+        if (server->tile_editor_displays[i].surface) {
+            wlr_scene_node_destroy(&server->tile_editor_displays[i].surface->node);
+        }
+    }
+    server->tile_editor_display_count = 0;
+    server->tile_editor_open = false;
+    server->tile_editor_drag = (struct tile_editor_hit){.action = TILE_EDITOR_NONE, .tile = -1};
+    // A layout changed in the editor is saved now rather than in two seconds.
+    if (server->tile_save_timer) save_tile_layouts(server);
+}
+
+static void open_tile_editor(struct server *server) {
+    if (server->tile_editor_open || server->locked || prompt_up(server) || server->grabbed_window
+            || server->window_menu_open || server->picking_window) {
+        return;
+    }
+    cancel_switcher(server);
+    overview_close(server->overview);
+    server->tile_editor_display_count = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!output->handle->enabled || output->usable.width <= 0 || output->usable.height <= 0) continue;
+        if (server->tile_editor_display_count == sizeof(server->tile_editor_displays) / sizeof(server->tile_editor_displays[0])) {
+            break;
+        }
+        server->tile_editor_displays[server->tile_editor_display_count++] = (struct tile_editor_display){
+            .output = output, .hover = {.action = TILE_EDITOR_NONE, .tile = -1},
+        };
+    }
+    if (server->tile_editor_display_count == 0) return;
+    server->tile_editor_open = true;
+    server->tile_editor_drag = (struct tile_editor_hit){.action = TILE_EDITOR_NONE, .tile = -1};
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+    tile_editor_redraw(server);
+}
+
+// What a press on the editor does.
+static void tile_editor_press(struct server *server, struct tile_editor_display *display, struct tile_editor_hit hit) {
+    struct tile_layout *layout = tile_layout_for(server, server->workspace, display->output);
+    if (!layout) return;
+    struct custom_tiles *tiles = &layout->tiles;
+    bool changed = false;
+    switch (hit.action) {
+    case TILE_EDITOR_BACKGROUND:
+        close_tile_editor(server);
+        return;
+    case TILE_EDITOR_SPLIT_HORIZONTAL:
+        changed = custom_tiles_split(tiles, hit.tile, CUSTOM_TILE_HORIZONTAL) >= 0;
+        break;
+    case TILE_EDITOR_SPLIT_VERTICAL:
+        changed = custom_tiles_split(tiles, hit.tile, CUSTOM_TILE_VERTICAL) >= 0;
+        break;
+    case TILE_EDITOR_ADD_FLOATING:
+        changed = custom_tiles_split(tiles, hit.tile, CUSTOM_TILE_FLOATING) >= 0;
+        break;
+    case TILE_EDITOR_DELETE:
+        changed = custom_tiles_remove(tiles, hit.tile);
+        break;
+    case TILE_EDITOR_PADDING_LESS:
+    case TILE_EDITOR_PADDING_MORE: {
+        const double padding = tiles->padding + (hit.action == TILE_EDITOR_PADDING_MORE ? 1 : -1);
+        if (padding >= 0 && padding <= TILE_EDITOR_PADDING_MAX) {
+            tiles->padding = padding;
+            changed = true;
+        }
+        break;
+    }
+    case TILE_EDITOR_LOAD_LAYOUT:
+        display->layouts_open = true;
+        break;
+    case TILE_EDITOR_CLOSE_LAYOUTS:
+        display->layouts_open = false;
+        break;
+    case TILE_EDITOR_PRESET_TWO_COLUMNS:
+    case TILE_EDITOR_PRESET_THREE_COLUMNS:
+    case TILE_EDITOR_PRESET_TWO_COLUMNS_SPLIT:
+        changed = tile_editor_apply_preset(tiles, hit.action);
+        display->layouts_open = false;
+        break;
+    case TILE_EDITOR_EDGE:
+    case TILE_EDITOR_MOVE:
+        server->tile_editor_drag = hit;
+        server->tile_editor_drag_output = display->output;
+        server->tile_editor_drag_x = server->cursor->x;
+        server->tile_editor_drag_y = server->cursor->y;
+        break;
+    case TILE_EDITOR_PANEL:
+    case TILE_EDITOR_NONE:
+        break;
+    }
+    if (changed) {
+        tile_layout_changed(server, layout);
+        relayout_custom_tiles(server);
+    }
+    tile_editor_redraw(server);
+}
+
+// A handle drag moves the tile's edge to the pointer (ResizeHandle.qml, Tile::resizeByPixels); a floating tile
+// follows the pointer inside its layout (CustomTile::moveByPixels).
+static void tile_editor_drag_to(struct server *server) {
+    struct output *output = server->tile_editor_drag_output;
+    struct tile_layout *layout = output ? tile_layout_for(server, server->workspace, output) : NULL;
+    if (!layout || !custom_tiles_valid(&layout->tiles, server->tile_editor_drag.tile)) return;
+    struct custom_tiles *tiles = &layout->tiles;
+    const struct wlr_box area = output->usable;
+    const int tile = server->tile_editor_drag.tile;
+    bool changed;
+    if (server->tile_editor_drag.action == TILE_EDITOR_EDGE) {
+        const enum custom_tile_edge edge = server->tile_editor_drag.edge;
+        const double position = edge == CUSTOM_TILE_LEFT || edge == CUSTOM_TILE_RIGHT
+            ? (server->cursor->x - area.x) / area.width : (server->cursor->y - area.y) / area.height;
+        changed = custom_tiles_move_edge(tiles, tile, edge, position);
+    } else {
+        struct custom_tile_rect r = tiles->tiles[tile].rect;
+        const struct custom_tile_rect bounds = tiles->tiles[tiles->tiles[tile].parent].rect;
+        double dx = (server->cursor->x - server->tile_editor_drag_x) / area.width;
+        double dy = (server->cursor->y - server->tile_editor_drag_y) / area.height;
+        dx = fmax(dx, bounds.x - r.x);
+        dx = fmin(dx, bounds.x + bounds.width - (r.x + r.width));
+        dy = fmax(dy, bounds.y - r.y);
+        dy = fmin(dy, bounds.y + bounds.height - (r.y + r.height));
+        r.x += dx;
+        r.y += dy;
+        changed = custom_tiles_set_rect(tiles, tile, r);
+    }
+    server->tile_editor_drag_x = server->cursor->x;
+    server->tile_editor_drag_y = server->cursor->y;
+    if (changed) {
+        tile_layout_changed(server, layout);
+        relayout_custom_tiles(server);
+        tile_editor_redraw(server);
+    }
+}
+
+static bool tile_editor_pointer_moved(struct server *server) {
+    if (!server->tile_editor_open) return false;
+    if (server->locked) {
+        close_tile_editor(server);
+        return false;
+    }
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    if (server->tile_editor_drag.action != TILE_EDITOR_NONE) {
+        tile_editor_drag_to(server);
+        return true;
+    }
+    struct tile_editor_display *display = tile_editor_display_at(server, server->cursor->x, server->cursor->y);
+    bool redraw = false;
+    for (size_t i = 0; i < server->tile_editor_display_count; i++) {
+        struct tile_editor_display *other = &server->tile_editor_displays[i];
+        struct tile_editor_hit hover = {.action = TILE_EDITOR_NONE, .tile = -1};
+        struct tile_editor_view view;
+        struct wlr_box bounds;
+        struct tile_layout *layout = tile_layout_for(server, server->workspace, other->output);
+        if (other == display && layout && tile_editor_view_of(server, other, &view, &bounds)) {
+            hover = tile_editor_hit_test(&layout->tiles, &view, server->cursor->x - bounds.x,
+                server->cursor->y - bounds.y);
+        }
+        if (!tile_editor_hit_same(hover, other->hover)) {
+            other->hover = hover;
+            redraw = true;
+        }
+    }
+    const char *cursor = "default";
+    if (display && display->hover.action == TILE_EDITOR_EDGE) {
+        cursor = display->hover.edge == CUSTOM_TILE_LEFT || display->hover.edge == CUSTOM_TILE_RIGHT
+            ? "ew-resize" : "ns-resize";
+    } else if (display && display->hover.action == TILE_EDITOR_MOVE) {
+        cursor = "move";
+    }
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, cursor);
+    if (redraw) tile_editor_redraw(server);
+    return true;
+}
+
+static bool tile_editor_button_event(struct server *server, const struct wlr_pointer_button_event *event) {
+    if (server->tile_editor_button && event->state == WL_POINTER_BUTTON_STATE_RELEASED
+            && event->button == server->tile_editor_button) {
+        server->tile_editor_button = 0;
+        server->tile_editor_drag = (struct tile_editor_hit){.action = TILE_EDITOR_NONE, .tile = -1};
+        return true;
+    }
+    if (!server->tile_editor_open) return false;
+    if (event->state != WL_POINTER_BUTTON_STATE_PRESSED) return true;
+    server->tile_editor_button = event->button;
+    if (event->button != BTN_LEFT) return true;
+    struct tile_editor_display *display = tile_editor_display_at(server, server->cursor->x, server->cursor->y);
+    struct tile_layout *layout = display ? tile_layout_for(server, server->workspace, display->output) : NULL;
+    struct tile_editor_view view;
+    struct wlr_box bounds;
+    if (!layout || !tile_editor_view_of(server, display, &view, &bounds)) return true;
+    tile_editor_press(server, display,
+        tile_editor_hit_test(&layout->tiles, &view, server->cursor->x - bounds.x, server->cursor->y - bounds.y));
+    return true;
+}
+
+// Meta+T (KWin's "Edit Tiles") opens and closes the editor; while it is open, Escape closes the Load Layout
+// dialog or the editor, Alt+L opens the dialog, and every other key stays with the editor.
+static bool tile_editor_handle_key(struct server *server, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    if (server->tile_editor_key && event->keycode == server->tile_editor_key
+            && event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        server->tile_editor_key = 0;
+        return true;
+    }
+    const uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard)
+        & (WLR_MODIFIER_LOGO | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL);
+    const bool pressed = event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
+    const xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->xkb_state, event->keycode + 8);
+    const bool toggle = pressed && modifiers == WLR_MODIFIER_LOGO && (sym == XKB_KEY_t || sym == XKB_KEY_T);
+    if (!server->tile_editor_open) {
+        if (!toggle || server->locked || server->focused_layer) return false;
+        open_tile_editor(server);
+        if (!server->tile_editor_open) return false;
+        server->tile_editor_key = event->keycode;
+        return true;
+    }
+    if (server->locked) {
+        close_tile_editor(server);
+        return false;
+    }
+    if (!pressed) return true;
+    server->tile_editor_key = event->keycode;
+    if (toggle) {
+        close_tile_editor(server);
+    } else if (sym == XKB_KEY_Escape) {
+        struct tile_editor_display *display = tile_editor_display_at(server, server->cursor->x, server->cursor->y);
+        if (display && display->layouts_open) {
+            display->layouts_open = false;
+            tile_editor_redraw(server);
+        } else {
+            close_tile_editor(server);
+        }
+    } else if (modifiers == WLR_MODIFIER_ALT && (sym == XKB_KEY_l || sym == XKB_KEY_L)) {
+        struct tile_editor_display *display = tile_editor_display_at(server, server->cursor->x, server->cursor->y);
+        if (display) {
+            display->layouts_open = true;
+            tile_editor_redraw(server);
+        }
+    }
+    return true;
 }
 
 static bool window_menu_pointer_moved(struct server *server) {
@@ -9259,6 +9886,9 @@ static void pointer_motion(struct server *server, uint32_t time) {
     if (window_menu_pointer_moved(server)) {
         return;
     }
+    if (tile_editor_pointer_moved(server)) {
+        return;
+    }
     check_screen_edges(server, time);
     if (overview_current_mode(server->overview) != OVERVIEW_CLOSED) {
         overview_pointer_motion(server->overview, server->cursor->x, server->cursor->y);
@@ -9368,7 +9998,7 @@ static struct tiling_drag_zone snap_zone_at_pointer(struct server *server, struc
     const struct tiling_drag_zone none = {0};
     struct window *window = server->grabbed_window;
     if (!window || server->resize_edges || window->fullscreen || window->maximized || !window->surface->mapped
-            || window->workspace != server->workspace) {
+            || !window_on_current_desktop(window)) {
         return none;
     }
     const double x = server->cursor->x, y = server->cursor->y;
@@ -9429,7 +10059,48 @@ static void hide_snap_preview(struct server *server) {
     }
 }
 
+static bool shift_held(struct server *server) {
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    return keyboard && (wlr_keyboard_get_modifiers(keyboard) & WLR_MODIFIER_SHIFT);
+}
+
+static void show_snap_preview(struct server *server, struct wlr_box box) {
+    if (!server->snap_preview) {
+        const float color[4] = {0.07f, 0.17f, 0.31f, 0.35f};   // premultiplied blue
+        server->snap_preview = wlr_scene_rect_create(server->layers[OVERLAY], 0, 0, color);
+        if (!server->snap_preview) return;
+    }
+    wlr_scene_node_set_position(&server->snap_preview->node, box.x, box.y);
+    wlr_scene_rect_set_size(server->snap_preview, box.width, box.height);
+    wlr_scene_node_set_enabled(&server->snap_preview->node, true);
+}
+
+// Shift while moving a window (Window::handleInteractiveMoveResize): the outline shows the custom tile under the
+// pointer, and quick tiling's zones are off. True while Shift is held.
+static bool update_custom_snap(struct server *server) {
+    server->custom_snap_tile = -1;
+    server->custom_snap_output = NULL;
+    struct window *window = server->grabbed_window;
+    if (!window || server->resize_edges || window->fullscreen || !shift_held(server)) return false;
+    server->snap_zone = (struct tiling_drag_zone){0};
+    const double x = server->cursor->x, y = server->cursor->y;
+    struct output *output = output_for(server, wlr_output_layout_output_at(server->layout, x, y));
+    struct tile_layout *layout = output && output->usable.width > 0
+        ? tile_layout_for(server, server->workspace, output) : NULL;
+    const int tile = layout ? custom_tiles_pick(&layout->tiles, tile_area(output), x, y) : -1;
+    if (tile < 0) {
+        hide_snap_preview(server);
+        return true;
+    }
+    const struct custom_tile_box b = custom_tiles_window_box(&layout->tiles, tile, tile_area(output));
+    show_snap_preview(server, (struct wlr_box){b.x, b.y, b.width, b.height});
+    server->custom_snap_tile = tile;
+    server->custom_snap_output = output;
+    return true;
+}
+
 static void update_snap_preview(struct server *server) {
+    if (update_custom_snap(server)) return;
     struct output *output = NULL;
     const struct tiling_drag_zone zone = settled_snap_zone(server, &output);
     const struct wlr_box area = output ? output->usable : (struct wlr_box){0};
@@ -9438,21 +10109,22 @@ static void update_snap_preview(struct server *server) {
         hide_snap_preview(server);
         return;
     }
-    if (!server->snap_preview) {
-        const float color[4] = {0.07f, 0.17f, 0.31f, 0.35f};   // premultiplied blue
-        server->snap_preview = wlr_scene_rect_create(server->layers[OVERLAY], 0, 0, color);
-        if (!server->snap_preview) {
-            return;
-        }
-    }
-    wlr_scene_node_set_position(&server->snap_preview->node, box.x, box.y);
-    wlr_scene_rect_set_size(server->snap_preview, box.width, box.height);
-    wlr_scene_node_set_enabled(&server->snap_preview->node, true);
+    show_snap_preview(server, (struct wlr_box){box.x, box.y, box.width, box.height});
 }
 
 static void snap_released_window(struct server *server) {
     struct window *window = server->grabbed_window;
     hide_snap_preview(server);
+    // Released with Shift held: into the custom tile under the pointer.
+    if (update_custom_snap(server)) {
+        hide_snap_preview(server);
+        if (server->custom_snap_tile >= 0) {
+            tile_window_custom(window, server->custom_snap_output, server->custom_snap_tile);
+        }
+        server->custom_snap_tile = -1;
+        server->custom_snap_output = NULL;
+        return;
+    }
     struct output *output = NULL;
     const struct tiling_drag_zone zone = settled_snap_zone(server, &output);
     server->snap_zone = (struct tiling_drag_zone){0};
@@ -9562,7 +10234,10 @@ static bool run_window_operation(struct window *window, enum window_operation op
         return run_mouse_command(server, window, WINDOW_MOUSE_MOVE);
     case WINDOW_OP_RESIZE:
         return run_mouse_command(server, window, WINDOW_MOUSE_RESIZE);
-    case WINDOW_OP_ON_ALL_DESKTOPS:     // waits for piece D's desktops
+    case WINDOW_OP_ON_ALL_DESKTOPS:
+        set_window_desktops(window, window_desktops_set_on_all(window->desktops,
+            !window_desktops_on_all(window->desktops), server->workspace), false);
+        return true;
     case WINDOW_OP_MAXIMIZE_VERTICAL:   // Lavender maximizes both ways at once; one-way maximize is not built yet
     case WINDOW_OP_MAXIMIZE_HORIZONTAL:
     case WINDOW_OP_NONE:
@@ -9733,6 +10408,9 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         cancel_switcher(server);
     }
     if (window_menu_button(server, event)) {
+        return;
+    }
+    if (tile_editor_button_event(server, event)) {
         return;
     }
     if (server->picking_window && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
@@ -10031,7 +10709,7 @@ static void request_activation(struct wl_listener *listener, void *data) {
     struct wlr_scene_tree *contents = toplevel ? toplevel->base->data : NULL;
     const struct focus_target *target = contents ? contents->node.parent->node.data : NULL;
     struct window *window = target ? target->window : NULL;
-    if (window && window->workspace == server->workspace) {
+    if (window && window_on_current_desktop(window)) {
         restore_window(window);
         focus_window(server, window);
     }
@@ -11062,6 +11740,71 @@ static void avoid_keyboard(struct server *server, struct window *window, struct 
     }
 }
 
+struct surface_origin_search {
+    const struct wlr_surface *surface;
+    bool found;
+    double x, y;
+};
+
+static void find_surface_origin(struct wlr_scene_buffer *buffer, int sx, int sy, void *data) {
+    (void)sx;
+    (void)sy;
+    struct surface_origin_search *search = data;
+    struct wlr_scene_surface *scene_surface = search->found ? NULL : wlr_scene_surface_try_from_buffer(buffer);
+    int node_x, node_y;
+    if (!scene_surface || scene_surface->surface != search->surface
+            || !wlr_scene_node_coords(&buffer->node, &node_x, &node_y)) {
+        return;
+    }
+    // A clipped surface is drawn from an offset into its buffer; take it off to
+    // get where the surface's own (0, 0) is.
+    double offset_x = 0, offset_y = 0;
+    if (buffer->src_box.width > 0 && buffer->src_box.height > 0 && buffer->dst_width > 0 && buffer->dst_height > 0) {
+        offset_x = buffer->src_box.x * buffer->dst_width / buffer->src_box.width;
+        offset_y = buffer->src_box.y * buffer->dst_height / buffer->src_box.height;
+    }
+    search->found = true;
+    search->x = node_x - offset_x;
+    search->y = node_y - offset_y;
+}
+
+// Where a client surface's (0, 0) is in layout coordinates, if it is on screen.
+static bool surface_layout_origin(struct server *server, const struct wlr_surface *surface, double *x, double *y) {
+    struct surface_origin_search search = {.surface = surface};
+    for (int layer = 0; layer < SCENE_LAYER_COUNT && !search.found; layer++) {
+        if (server->layers[layer]) {
+            wlr_scene_node_for_each_buffer(&server->layers[layer]->node, find_surface_origin, &search);
+        }
+    }
+    *x = search.x;
+    *y = search.y;
+    return search.found;
+}
+
+// An overlay panel (a candidate list) goes by the text cursor, as KWin's
+// InputPanelV1Window::resetPosition places it (input_panel_place.c).
+static void place_overlay_panel(struct server *server, struct wlr_surface *surface) {
+    const struct wlr_text_input_v3 *input = server->input_method_target->input;
+    double origin_x, origin_y;
+    if (!input->focused_surface || !surface_layout_origin(server, input->focused_surface, &origin_x, &origin_y)) {
+        return;
+    }
+    const struct wlr_box rect = input->current.cursor_rectangle;
+    const struct input_panel_place_box cursor = {(int)origin_x + rect.x, (int)origin_y + rect.y, rect.width, rect.height};
+    struct output *output = nearest_output(server, cursor.x, cursor.y + cursor.height, false);
+    if (!output) {
+        return;
+    }
+    struct wlr_box area = output->usable;
+    if (area.width <= 0 || area.height <= 0) {
+        wlr_output_layout_get_box(server->layout, output->handle, &area);
+    }
+    int x, y;
+    input_panel_place_overlay(cursor, (struct input_panel_place_box){area.x, area.y, area.width, area.height},
+        surface->current.width, surface->current.height, &x, &y);
+    wlr_scene_node_set_position(&server->input_panel_node->node, x, y);
+}
+
 // The keyboard window: shown while its text field is active and the show rule
 // said yes, never over the lock screen. Placed as KWin places it: its input
 // region centred along the bottom of the usable area of the output that holds
@@ -11074,9 +11817,11 @@ static void update_input_panel(struct server *server) {
         return;
     }
     struct wlr_surface *surface = server->input_panel_surface;
-    const bool visible = surface && surface->mapped
-        && input_panel_surface_mode(surface) != INPUT_PANEL_NONE
-        && server->input_method_target && server->input_panel_wanted
+    const enum input_panel_mode mode = surface ? input_panel_surface_mode(surface) : INPUT_PANEL_NONE;
+    // An overlay panel shows whenever the input method is active, as in KWin's
+    // InputPanelV1Window::maybeShow; the keyboard itself also needs the show rule.
+    const bool visible = surface && surface->mapped && mode != INPUT_PANEL_NONE
+        && server->input_method_target && (mode == INPUT_PANEL_OVERLAY || server->input_panel_wanted)
         && !server->locked && !server->sleep_veil;
     wlr_scene_node_set_enabled(&server->input_panel_node->node, visible);
     server->input_panel_visible = visible;
@@ -11085,6 +11830,10 @@ static void update_input_panel(struct server *server) {
         release_keyboard_window(server);
     }
     if (!visible) {
+        return;
+    }
+    if (mode == INPUT_PANEL_OVERLAY) {
+        place_overlay_panel(server, surface);
         return;
     }
     struct window *window = keyboard_focused_window(server);
@@ -11900,6 +12649,13 @@ static void fill_window_info(struct window *window, struct kwin_window_info_data
     out->keep_below = window->keep_below;
     out->skip_taskbar = window->skip_taskbar;
     out->maximize_horizontal = out->maximize_vertical = window->maximized;
+    const unsigned desktop_count = virtual_desktops_count(window->server->desktops);
+    for (unsigned i = 0; i < desktop_count && out->desktop_count < 25; i++) {
+        const char *id = virtual_desktops_id(window->server->desktops, i);
+        if (id && window_desktops_lists(window->desktops, i)) {
+            snprintf(out->desktops[out->desktop_count++], sizeof(out->desktops[0]), "%s", id);
+        }
+    }
     if (window->surface && window->surface->resource) {
         pid_t pid = 0;
         wl_client_get_credentials(wl_resource_get_client(window->surface->resource), &pid, NULL, NULL);
@@ -12353,7 +13109,7 @@ static void facade_set_showing_desktop(void *data, bool showing) {
     struct window *window;
     wl_list_for_each(window, &server->mapped_windows, mapped_link) {
         if (count < MAX_SHOWN && (showing
-                ? window->workspace == server->workspace && !window->minimized && window->surface->mapped
+                ? window_on_current_desktop(window) && !window->minimized && window->surface->mapped
                 : window->hidden_by_show_desktop)) {
             affected[count++] = window;
         }
@@ -12599,7 +13355,7 @@ static void launch_track_child(void *data, pid_t pid) {
 }
 
 int main(int argc, char *argv[]) {
-    struct server server = {.compartment_socket = -1};
+    struct server server = {.compartment_socket = -1, .custom_snap_tile = -1};
     tiling_config_defaults(&server.tiling);
     window_options_defaults(&server.window_options);
     {
@@ -12705,7 +13461,8 @@ int main(int argc, char *argv[]) {
 
     {
         const struct overview_callbacks overview_callbacks = {.data = &server, .activate = overview_activate,
-            .close_window = overview_close_window, .select_desktop = overview_select_desktop};
+            .close_window = overview_close_window, .select_desktop = overview_select_desktop,
+            .move_to_desktop = overview_move_to_desktop};
         server.overview = overview_create(wl_display_get_event_loop(server.display),
             server.layers[WINDOW_SWITCHER], &overview_callbacks);
     }
@@ -13206,6 +13963,8 @@ int main(int argc, char *argv[]) {
             .cursor_changed = decoration_window_cursor,
             .double_click = decoration_window_double_click,
             .press_command = decoration_window_press_command,
+            .tooltip_tree = server.layers[OVERLAY],
+            .pointer_place = decoration_pointer_place,
         };
         // Optional: without the helper every client draws its own decorations.
         server.decorations = decoration_manager_create(&decoration_host);
@@ -13373,6 +14132,12 @@ cleanup:
     if (server.snap_delay_timer) {
         wl_event_source_remove(server.snap_delay_timer);
     }
+    if (server.tile_save_timer) {
+        save_tile_layouts(&server); // a layout changed in the last two seconds is still saved
+        wl_event_source_remove(server.tile_save_timer);
+    }
+    free(server.tile_layouts);
+    server.tile_layouts = NULL;
     if (server.focus_timer) {
         wl_event_source_remove(server.focus_timer);
     }

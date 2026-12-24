@@ -35,6 +35,16 @@ static struct window_menu_entry *add(struct window_menu_panel *panel, const char
     return entry;
 }
 
+// A desktop's name shown as is: each '&' is doubled so it shows as a '&' and makes no mnemonic.
+static void literal(const char *text, char *out, size_t size) {
+    size_t n = 0;
+    for (const char *p = text; *p && n + 2 < size; p++) {
+        if (*p == '&') out[n++] = '&';
+        out[n++] = *p;
+    }
+    out[n] = '\0';
+}
+
 static void separator(struct window_menu_panel *panel) {
     struct window_menu_entry *entry = add(panel, "", WINDOW_MENU_NONE, 0);
     if (entry) {
@@ -61,23 +71,30 @@ void window_menu_build(struct window_menu *menu, const struct window_menu_window
 
     // UserActionsMenu::init and desktopPopupAboutToShow / screenPopupAboutToShow, in KWin's order and words.
     if (s->desktop_count > 1) {
-        struct window_menu_entry *entry = add(main, "Move to &Desktop", WINDOW_MENU_NONE, 0);
+        // initDesktopPopup and desktopPopupAboutToShow (KWin 6.8).
+        struct window_menu_entry *entry = add(main, "&Desktops", WINDOW_MENU_NONE, 0);
         if (entry) entry->submenu = WINDOW_MENU_DESKTOPS;
         struct window_menu_panel *desktops = &menu->panels[WINDOW_MENU_DESKTOPS];
-        if (s->all_desktops_supported) {
-            check(add(desktops, "&All Desktops", WINDOW_MENU_ALL_DESKTOPS, 0), s->on_all_desktops, true);
-            separator(desktops);
-        }
-        for (int i = 0; i < s->desktop_count && desktops->count < WINDOW_MENU_MAX_ENTRIES; i++) {
+        check(add(desktops, "&All Desktops", WINDOW_MENU_ALL_DESKTOPS, 0), s->on_all_desktops, true);
+        separator(desktops);
+        const int count = s->desktop_count < WINDOW_MENU_MAX_DESKTOPS ? s->desktop_count : WINDOW_MENU_MAX_DESKTOPS;
+        for (int i = 0; i < count; i++) {
             char label[WINDOW_MENU_LABEL_MAX];
-            if (i < 9) {
-                snprintf(label, sizeof(label), "&%d Desktop %d", i + 1, i + 1);
-            } else {
-                snprintf(label, sizeof(label), "%d Desktop %d", i + 1, i + 1);
-            }
-            check(add(desktops, label, WINDOW_MENU_MOVE_TO_DESKTOP, i),
-                !s->on_all_desktops && i == s->current_desktop, true);
+            literal(s->desktop_names[i], label, sizeof(label));
+            const bool listed = (s->on_desktops >> i) & 1u;
+            check(add(desktops, label, WINDOW_MENU_TOGGLE_DESKTOP, i), !s->on_all_desktops && listed, true);
         }
+        separator(desktops);
+        for (int i = 0; i < count; i++) {
+            char name[WINDOW_MENU_LABEL_MAX];
+            literal(s->desktop_names[i], name, sizeof(name));
+            char label[WINDOW_MENU_LABEL_MAX];
+            snprintf(label, sizeof(label), "Move to %s", name);
+            add(desktops, label, WINDOW_MENU_MOVE_TO_DESKTOP, i);
+        }
+        separator(desktops);
+        struct window_menu_entry *add_new = add(desktops, "Add to &New Desktop", WINDOW_MENU_ADD_TO_NEW_DESKTOP, 0);
+        if (add_new) add_new->enabled = s->can_add_desktop;
     }
     if (s->screen_count > 1) {
         struct window_menu_entry *entry = add(main, "Move to &Screen", WINDOW_MENU_NONE, 0);

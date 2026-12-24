@@ -17,6 +17,7 @@ enum tile_flag {
     TILE_RIGHT = 1 << 1,
     TILE_TOP = 1 << 2,
     TILE_BOTTOM = 1 << 3,
+    TILE_CUSTOM = 1 << 4,   // a custom tile from the tile editor's layout (custom_tiles.h); never combined
     TILE_HORIZONTAL = TILE_LEFT | TILE_RIGHT,
     TILE_VERTICAL = TILE_TOP | TILE_BOTTOM,
 };
