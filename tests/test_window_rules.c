@@ -21,10 +21,11 @@ static const char *kwinrulesrc =
     "[a1b2]\nDescription=Konsole at the top left\nwmclass=org.kde.konsole\nwmclassmatch=1\n"
     "position=10,20\npositionrule=3\nsize=800,600\nsizerule=2\nabove=true\naboverule=2\n\n"
     "[c3d4]\nDescription=Any Konsole\nwmclass=konsole\nwmclassmatch=2\nposition=500,500\npositionrule=2\n"
-    "minimize=true\nminimizerule=3\nbelow=true\nbelowrule=1\n\n"
+    "minimize=true\nminimizerule=3\nbelow=true\nbelowrule=1\n"
+    "desktops=0f0e8d0c-1111-4222-8333-944455556666,aa11bb22-cc33-4d44-8e55-ff6677889900\ndesktopsrule=2\n\n"
     "[e5f6]\nDescription=Firefox private windows\nwmclass=firefox\nwmclassmatch=1\ntitle=Private Browsing$\n"
     "titlematch=3\nfullscreen=true\nfullscreenrule=5\nskiptaskbar=true\nskiptaskbarrule=4\ntypes=1\n"
-    "screen=1\nscreenrule=2\nclosable=false\n";
+    "screen=1\nscreenrule=2\nclosable=false\ndesktops=\ndesktopsrule=3\n";
 
 static void test_parse(void) {
     struct window_rules rules;
@@ -103,6 +104,9 @@ static void test_evaluate(void) {
     CHECK(d.minimize.set && d.minimize.value && !d.minimize.force);
     CHECK(!d.below.set); // DontAffect: decided, with no effect
     CHECK(!d.fullscreen.set && !d.screen.set);
+    // Desktops: the second rule forces two desktops by id.
+    CHECK(d.desktops.set && d.desktops.force
+        && !strcmp(d.desktops.ids, "0f0e8d0c-1111-4222-8333-944455556666,aa11bb22-cc33-4d44-8e55-ff6677889900"));
 
     // Later evaluations: Apply no longer takes effect; Force still does, and the first rule still decides
     // position, so the second rule's forced position does not come through.
@@ -119,7 +123,9 @@ static void test_evaluate(void) {
     CHECK(d.fullscreen.set && d.fullscreen.value && !d.fullscreen.force); // ApplyNow: any time
     CHECK(!d.skip_taskbar.set);                                          // Remember: only when it first maps
     CHECK(d.screen.set && d.screen.force && d.screen.value == 1);
+    CHECK(!d.desktops.set); // Apply: only when it first maps
     window_rules_evaluate(&rules, &private_firefox, true, &d);
+    CHECK(d.desktops.set && !d.desktops.force && d.desktops.ids[0] == '\0'); // empty list: every desktop
     CHECK(d.skip_taskbar.set && d.skip_taskbar.value);
     window_rules_free(&rules);
 }

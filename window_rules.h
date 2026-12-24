@@ -69,7 +69,7 @@ struct window_rule {
     struct window_rule_bool maximize_horizontal, maximize_vertical, minimize, fullscreen;
     struct window_rule_bool above, below, skip_taskbar, skip_pager, skip_switcher, no_border;
     struct window_rule_bool accept_focus, closeable;
-    char desktops[WINDOW_RULE_TEXT_MAX]; // desktop ids, comma-separated, applied once virtual desktops have ids
+    char desktops[WINDOW_RULE_TEXT_MAX]; // desktop ids, comma-separated; empty: every desktop
     enum window_rule_policy desktops_policy;
     // Compiled once on parse when the match kind is a regular expression; NULL otherwise.
     void *wmclass_regex, *title_regex;
@@ -107,8 +107,15 @@ struct window_rule_decision_int {
     bool set, force;
     int value;
 };
+// Desktops (Rules::applyDesktops): `ids` points into the rule (valid while the rules are), comma-separated
+// desktop ids; an empty list means every desktop. Ids of desktops that no longer exist are dropped by the caller.
+struct window_rule_decision_desktops {
+    bool set, force;
+    const char *ids;
+};
 struct window_rules_decision {
     struct window_rule_decision_point position, size, minsize, maxsize;
+    struct window_rule_decision_desktops desktops;
     struct window_rule_decision_int screen;
     struct window_rule_decision_bool maximize_horizontal, maximize_vertical, minimize, fullscreen;
     struct window_rule_decision_bool above, below, skip_taskbar, skip_pager, skip_switcher, no_border;

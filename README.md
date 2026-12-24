@@ -348,11 +348,13 @@ page writes them. Screen edges and hot corners follow kwinrc `[ElectricBorders]`
 one-pixel resistance and cooldown. Window rules from `~/.config/kwinrulesrc`, as
 KDE's Window Rules page writes them, are applied when a window opens and again on
 reconfigure: position, size, screen, maximize, fullscreen, minimize, keep
-above/below, skip taskbar and closeable (regular expressions are POSIX extended).
+above/below, skip taskbar, closeable and virtual desktops (regular expressions are
+POSIX extended).
 Alt+F3, an app's own window-menu request (right click on a titlebar it draws) and
 the `Operations menu` mouse command open KWin's window menu, drawn by the
-compositor: Move to Desktop, Move to Screen, Maximize, Minimize, Keep Above
-Others, More Actions (Move, Resize, Keep Below Others, Fullscreen, Configure
+compositor: Desktops (All Desktops, each desktop to add or remove the window,
+Move to each desktop, Add to New Desktop), Move to Screen, Maximize, Minimize,
+Keep Above Others, More Actions (Move, Resize, Keep Below Others, Fullscreen, Configure
 Special Window Settings…) and Close. Night Light follows the `[NightColor]` group of `~/.config/kwinrc`
 (`Active`, `Mode` 0 constant or 1 day and night, `DayTemperature`,
 `NightTemperature`) and is applied as a gamma ramp on every output that has
