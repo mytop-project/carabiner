@@ -156,6 +156,7 @@
 #include "sleep_veil.h"
 #include "virtual_desktops.h"
 #include "window_desktops.h"
+#include "custom_tiles.h"
 #include "workspace_server.h"
 #include "window_switcher.h"
 #include "overview.h"
@@ -406,6 +407,13 @@ struct server {
     struct tiling_drag_zone snap_zone;
     uint64_t snap_zone_since_ms;
     struct wl_event_source *snap_delay_timer;
+    // Custom tile layouts (tracker #1017, piece E6), one per desktop and display, read from kwinrc [Tiling] when
+    // first needed and written back two seconds after a change, as KWin's TileManager does.
+    struct tile_layout *tile_layouts;
+    size_t tile_layout_count;
+    struct wl_event_source *tile_save_timer;
+    int custom_snap_tile;             // the custom tile a Shift-drag would drop the window into, or -1
+    struct output *custom_snap_output;
     // Window behaviour from kwinrc (window_options.h). `policy_button` is a press the compositor kept for a
     // Meta+button command, so its release is kept too. Focus follows the pointer through `focus_timer`, after
     // KWin's DelayFocusInterval; `focus_without_raise` lets that focus leave the stacking as it is.
@@ -590,7 +598,15 @@ struct output {
     // Switched off because the lid is closed and another display is in use.
     bool lid_disabled;
     int lid_x, lid_y;
+    char tile_uuid[64];               // KWin's name for this display in kwinrc [Tiling]; empty until looked up
     struct wl_listener frame, present, request_state, destroy;
+};
+
+struct tile_layout {
+    char desktop[VIRTUAL_DESKTOP_ID_SIZE];
+    char output[64];
+    struct custom_tiles tiles;
+    bool dirty;
 };
 
 struct device {
@@ -719,6 +735,7 @@ struct window {
     // Quick tile (tiling.h): a half or quarter of the work area as KWin's QuickTileFlag bits, TILE_NONE when
     // floating or maximized. `restored` holds the floating box.
     uint32_t tile_mode;
+    int custom_tile;                          // with TILE_CUSTOM: the tile in its desktop's layout on its display
     // Keep above / keep below others (KWin's "Keep Above Others", "Keep Below Others"): only reorders windows
     // among themselves, never above panels, fullscreen, the capture indicator, the prompt or the lock screen.
     bool keep_above, keep_below;
@@ -4408,6 +4425,118 @@ static void recover_floating_windows(struct server *server) {
     }
 }
 
+// KWin's name for a display in kwinrc [Tiling]: its uuid from kwinoutputconfig.json, or else the connector name
+// carabiner already reports to KDE's display settings.
+static const char *output_tile_uuid(struct output *output) {
+    if (!output->tile_uuid[0]) {
+        char path[PATH_MAX];
+        char *text = kconfig_config_path("kwinoutputconfig.json", path, sizeof(path)) ? kconfig_file_read(path) : NULL;
+        if (!custom_tiles_output_uuid(text, output->handle->name, output->tile_uuid, sizeof(output->tile_uuid))) {
+            snprintf(output->tile_uuid, sizeof(output->tile_uuid), "%s", output->handle->name);
+        }
+        free(text);
+    }
+    return output->tile_uuid;
+}
+
+// The custom tile layout of a desktop on a display (TileManager::rootTile), read from kwinrc the first time.
+static struct tile_layout *tile_layout_for(struct server *server, unsigned desktop, struct output *output) {
+    const char *id = virtual_desktops_id(server->desktops, desktop);
+    if (!id || !output) return NULL;
+    const char *uuid = output_tile_uuid(output);
+    for (size_t i = 0; i < server->tile_layout_count; i++) {
+        struct tile_layout *layout = &server->tile_layouts[i];
+        if (!strcmp(layout->desktop, id) && !strcmp(layout->output, uuid)) return layout;
+    }
+    struct tile_layout *grown = realloc(server->tile_layouts, (server->tile_layout_count + 1) * sizeof(*grown));
+    if (!grown) return NULL;
+    server->tile_layouts = grown;
+    struct tile_layout *layout = &grown[server->tile_layout_count++];
+    memset(layout, 0, sizeof(*layout));
+    snprintf(layout->desktop, sizeof(layout->desktop), "%s", id);
+    snprintf(layout->output, sizeof(layout->output), "%s", uuid);
+    // TileManager::readSettings: the padding of [Tiling], then of the display's own group.
+    char *kwinrc = read_config_text("kwinrc");
+    char group[160], value[CUSTOM_TILES_JSON_MAX];
+    double padding = CUSTOM_TILES_DEFAULT_PADDING;
+    if (kconfig_text_value(kwinrc, "Tiling", "padding", value, sizeof(value))) padding = strtod(value, NULL);
+    snprintf(group, sizeof(group), "Tiling][%s][%s", id, uuid);
+    if (kconfig_text_value(kwinrc, group, "padding", value, sizeof(value))) padding = strtod(value, NULL);
+    if (padding < 0 || padding > 100) padding = CUSTOM_TILES_DEFAULT_PADDING;
+    const bool saved = kconfig_text_value(kwinrc, group, "tiles", value, sizeof(value));
+    if (!custom_tiles_load(&layout->tiles, saved ? value : NULL, padding)) {
+        wlr_log(WLR_INFO, "kwinrc [%s] tiles= does not parse; using KWin's default three columns", group);
+    }
+    free(kwinrc);
+    return layout;
+}
+
+// TileManager::saveSettings, for every layout that changed.
+static int save_tile_layouts(void *data) {
+    struct server *server = data;
+    char path[PATH_MAX];
+    if (!kconfig_config_path("kwinrc", path, sizeof(path))) return 0;
+    char *text = kconfig_file_read(path);
+    bool changed = false;
+    for (size_t i = 0; i < server->tile_layout_count; i++) {
+        struct tile_layout *layout = &server->tile_layouts[i];
+        if (!layout->dirty) continue;
+        char group[160], json[CUSTOM_TILES_JSON_MAX], padding[32];
+        if (!custom_tiles_save(&layout->tiles, json, sizeof(json))) continue;
+        snprintf(group, sizeof(group), "Tiling][%s][%s", layout->desktop, layout->output);
+        snprintf(padding, sizeof(padding), "%g", layout->tiles.padding);
+        char *next = kconfig_text_with_value(text, group, "tiles", json);
+        if (next) {
+            free(text);
+            text = next;
+        }
+        next = kconfig_text_with_value(text, group, "padding", padding);
+        if (next) {
+            free(text);
+            text = next;
+        }
+        layout->dirty = false;
+        changed = true;
+    }
+    if (changed && text && !kconfig_file_write(path, text)) wlr_log(WLR_ERROR, "Could not save tile layouts to kwinrc");
+    free(text);
+    return 0;
+}
+
+static void tile_layout_changed(struct server *server, struct tile_layout *layout) {
+    layout->dirty = true;
+    if (!server->tile_save_timer) {
+        server->tile_save_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+            save_tile_layouts, server);
+    }
+    if (server->tile_save_timer) wl_event_source_timer_update(server->tile_save_timer, 2000);
+}
+
+static struct custom_tile_box tile_area(const struct output *output) {
+    return (struct custom_tile_box){output->usable.x, output->usable.y, output->usable.width, output->usable.height};
+}
+
+static unsigned window_desktop(const struct window *window);
+static void keep_tile_on(struct window *window, struct output *target);
+
+// Where a window in a custom tile goes (Tile::windowGeometry). A tile that is gone or became a layout hands
+// the window to the tile under its centre, as CustomTile::remove does.
+static bool custom_tile_window_area(struct window *window, struct output *output, struct wlr_box *out) {
+    struct tile_layout *layout = tile_layout_for(window->server, window_desktop(window), output);
+    if (!layout) return false;
+    struct custom_tiles *tiles = &layout->tiles;
+    if (!custom_tiles_valid(tiles, window->custom_tile) || window->custom_tile == 0
+            || custom_tiles_is_layout(tiles, window->custom_tile)) {
+        const struct wlr_box box = window_layout_box(window);
+        window->custom_tile = custom_tiles_pick(tiles, tile_area(output), box.x + box.width / 2.0,
+            box.y + box.height / 2.0);
+        if (window->custom_tile < 0) return false;
+    }
+    const struct custom_tile_box b = custom_tiles_window_box(tiles, window->custom_tile, tile_area(output));
+    *out = (struct wlr_box){b.x, b.y, b.width, b.height};
+    return true;
+}
+
 static void configure_window_on_output(struct window *window, struct output *output) {
     struct wlr_box area = output->usable;
     if (window->fullscreen) {
@@ -4416,7 +4545,9 @@ static void configure_window_on_output(struct window *window, struct output *out
     if (area.width <= 0 || area.height <= 0) {
         return;
     }
-    if (window->tile_mode && !window->fullscreen && !window->maximized) {
+    if (window->tile_mode == TILE_CUSTOM && !window->fullscreen && !window->maximized) {
+        if (!custom_tile_window_area(window, output, &area)) return;
+    } else if (window->tile_mode && !window->fullscreen && !window->maximized) {
         struct tile_box tile;
         if (!tiling_geometry(window->tile_mode, (struct tile_box){area.x, area.y, area.width, area.height}, &tile)) {
             return;
@@ -4511,7 +4642,7 @@ static void move_window_to_display(struct window *window, bool backwards) {
     window->resize_anchor_edges = WLR_EDGE_NONE;
     if (window->tile_mode && !window->fullscreen && !window->maximized) {
         // A tiled window keeps its tile on the other display, as KWin's Window::sendToOutput does.
-        tile_window_on(window, window->tile_mode, target);
+        keep_tile_on(window, target);
         return;
     }
     const bool has_restore = window->maximized || window->fullscreen;
@@ -4658,6 +4789,57 @@ static void tile_window_on(struct window *window, uint32_t mode, struct output *
     sync_taskbar_window(window);
 }
 
+// A custom tile (Window::setQuickTileMode(QuickTileFlag::Custom)): the window fills `tile` of its desktop's
+// layout on `output`.
+static void tile_window_custom(struct window *window, struct output *output, int tile) {
+    if (window->fullscreen || !output || output->usable.width <= 0 || output->usable.height <= 0) return;
+    if (window_visible(window) && window->surface && window->surface->mapped) {
+        effects_scene_window_geometry_changing(window->server->effects, window->tree, window_layout_box(window));
+    }
+    if (window->maximized) {
+        window->maximized = false;
+        window->ops->set_maximized(window, false);
+    } else if (!window->tile_mode) {
+        remember_floating_window(window);
+    }
+    window->tile_mode = TILE_CUSTOM;
+    window->custom_tile = tile;
+    window->resize_anchor_edges = WLR_EDGE_NONE;
+    window->configured_area = (struct wlr_box){0};
+    configure_window_on_output(window, output);
+    sync_taskbar_window(window);
+}
+
+// A tiled window going to another display keeps its tile there: the same quick tile, or the same custom tile
+// when that layout has it (otherwise the one in the same place).
+static void keep_tile_on(struct window *window, struct output *target) {
+    if (window->tile_mode != TILE_CUSTOM) {
+        tile_window_on(window, window->tile_mode, target);
+        return;
+    }
+    struct tile_layout *layout = tile_layout_for(window->server, window_desktop(window), target);
+    if (!layout) return;
+    int tile = window->custom_tile;
+    if (!custom_tiles_valid(&layout->tiles, tile) || tile == 0 || custom_tiles_is_layout(&layout->tiles, tile)) {
+        tile = custom_tiles_pick(&layout->tiles, tile_area(target), target->usable.x + target->usable.width / 2.0,
+            target->usable.y + target->usable.height / 2.0);
+    }
+    if (tile >= 0) tile_window_custom(window, target, tile);
+}
+
+// Every window in a custom tile takes its tile's place again, after the layout changed.
+static void relayout_custom_tiles(struct server *server) {
+    struct window *window;
+    wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+        if (window->tile_mode != TILE_CUSTOM || window->fullscreen || window->maximized) continue;
+        const struct wlr_box box = window_layout_box(window);
+        struct output *output = usable_window_output(server, box.x + box.width / 2.0, box.y + box.height / 2.0);
+        if (!output) continue;
+        window->configured_area = (struct wlr_box){0};
+        configure_window_on_output(window, output);
+    }
+}
+
 #define TILING_MAX_DISPLAYS 16
 
 // Meta+Left/Right/Up/Down (KWin's "Window Quick Tile ..." shortcuts): Window::handleQuickTileShortcut through
@@ -4690,7 +4872,8 @@ static void quick_tile_shortcut(struct window *window, uint32_t requested) {
         return;
     }
     struct tiling_shortcut_input input = {
-        .requested = requested, .current = window->tile_mode, .maximized = window->maximized,
+        .requested = requested, .current = window->tile_mode == TILE_CUSTOM ? TILE_NONE : window->tile_mode,
+        .maximized = window->maximized,
     };
     size_t next[4];
     for (int direction = TILING_WEST; direction <= TILING_SOUTH; direction++) {
@@ -5652,7 +5835,7 @@ static void decorations_ready_changed(void *data, bool ready) {
 
 // The screen edges a quick-tiled window touches (DecoratedWindowImpl::adjacentScreenEdges: the tile's anchors).
 static uint32_t tile_adjacent_edges(uint32_t mode) {
-    if (mode == TILE_NONE) return WLR_EDGE_NONE;
+    if (mode == TILE_NONE || mode == TILE_CUSTOM) return WLR_EDGE_NONE;
     uint32_t edges = 0;
     // A half touches three edges, a quarter two: the sides it names, and the full length of the other axis.
     if (mode & TILE_LEFT) edges |= WLR_EDGE_LEFT;
@@ -9121,7 +9304,7 @@ static void send_window_to_screen(struct window *window, int index) {
     }
     if (!target || target->usable.width <= 0 || target->usable.height <= 0) return;
     if (window->tile_mode && !window->fullscreen && !window->maximized) {
-        tile_window_on(window, window->tile_mode, target);
+        keep_tile_on(window, target);
         return;
     }
     const struct wlr_box box = window_layout_box(window);
@@ -9542,7 +9725,48 @@ static void hide_snap_preview(struct server *server) {
     }
 }
 
+static bool shift_held(struct server *server) {
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    return keyboard && (wlr_keyboard_get_modifiers(keyboard) & WLR_MODIFIER_SHIFT);
+}
+
+static void show_snap_preview(struct server *server, struct wlr_box box) {
+    if (!server->snap_preview) {
+        const float color[4] = {0.07f, 0.17f, 0.31f, 0.35f};   // premultiplied blue
+        server->snap_preview = wlr_scene_rect_create(server->layers[OVERLAY], 0, 0, color);
+        if (!server->snap_preview) return;
+    }
+    wlr_scene_node_set_position(&server->snap_preview->node, box.x, box.y);
+    wlr_scene_rect_set_size(server->snap_preview, box.width, box.height);
+    wlr_scene_node_set_enabled(&server->snap_preview->node, true);
+}
+
+// Shift while moving a window (Window::handleInteractiveMoveResize): the outline shows the custom tile under the
+// pointer, and quick tiling's zones are off. True while Shift is held.
+static bool update_custom_snap(struct server *server) {
+    server->custom_snap_tile = -1;
+    server->custom_snap_output = NULL;
+    struct window *window = server->grabbed_window;
+    if (!window || server->resize_edges || window->fullscreen || !shift_held(server)) return false;
+    server->snap_zone = (struct tiling_drag_zone){0};
+    const double x = server->cursor->x, y = server->cursor->y;
+    struct output *output = output_for(server, wlr_output_layout_output_at(server->layout, x, y));
+    struct tile_layout *layout = output && output->usable.width > 0
+        ? tile_layout_for(server, server->workspace, output) : NULL;
+    const int tile = layout ? custom_tiles_pick(&layout->tiles, tile_area(output), x, y) : -1;
+    if (tile < 0) {
+        hide_snap_preview(server);
+        return true;
+    }
+    const struct custom_tile_box b = custom_tiles_window_box(&layout->tiles, tile, tile_area(output));
+    show_snap_preview(server, (struct wlr_box){b.x, b.y, b.width, b.height});
+    server->custom_snap_tile = tile;
+    server->custom_snap_output = output;
+    return true;
+}
+
 static void update_snap_preview(struct server *server) {
+    if (update_custom_snap(server)) return;
     struct output *output = NULL;
     const struct tiling_drag_zone zone = settled_snap_zone(server, &output);
     const struct wlr_box area = output ? output->usable : (struct wlr_box){0};
@@ -9551,21 +9775,22 @@ static void update_snap_preview(struct server *server) {
         hide_snap_preview(server);
         return;
     }
-    if (!server->snap_preview) {
-        const float color[4] = {0.07f, 0.17f, 0.31f, 0.35f};   // premultiplied blue
-        server->snap_preview = wlr_scene_rect_create(server->layers[OVERLAY], 0, 0, color);
-        if (!server->snap_preview) {
-            return;
-        }
-    }
-    wlr_scene_node_set_position(&server->snap_preview->node, box.x, box.y);
-    wlr_scene_rect_set_size(server->snap_preview, box.width, box.height);
-    wlr_scene_node_set_enabled(&server->snap_preview->node, true);
+    show_snap_preview(server, (struct wlr_box){box.x, box.y, box.width, box.height});
 }
 
 static void snap_released_window(struct server *server) {
     struct window *window = server->grabbed_window;
     hide_snap_preview(server);
+    // Released with Shift held: into the custom tile under the pointer.
+    if (update_custom_snap(server)) {
+        hide_snap_preview(server);
+        if (server->custom_snap_tile >= 0) {
+            tile_window_custom(window, server->custom_snap_output, server->custom_snap_tile);
+        }
+        server->custom_snap_tile = -1;
+        server->custom_snap_output = NULL;
+        return;
+    }
     struct output *output = NULL;
     const struct tiling_drag_zone zone = settled_snap_zone(server, &output);
     server->snap_zone = (struct tiling_drag_zone){0};
@@ -12793,7 +13018,7 @@ static void launch_track_child(void *data, pid_t pid) {
 }
 
 int main(int argc, char *argv[]) {
-    struct server server = {.compartment_socket = -1};
+    struct server server = {.compartment_socket = -1, .custom_snap_tile = -1};
     tiling_config_defaults(&server.tiling);
     window_options_defaults(&server.window_options);
     {
@@ -13568,6 +13793,12 @@ cleanup:
     if (server.snap_delay_timer) {
         wl_event_source_remove(server.snap_delay_timer);
     }
+    if (server.tile_save_timer) {
+        save_tile_layouts(&server); // a layout changed in the last two seconds is still saved
+        wl_event_source_remove(server.tile_save_timer);
+    }
+    free(server.tile_layouts);
+    server.tile_layouts = NULL;
     if (server.focus_timer) {
         wl_event_source_remove(server.focus_timer);
     }
