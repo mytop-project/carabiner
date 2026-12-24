@@ -12665,7 +12665,7 @@ int main(int argc, char *argv[]) {
             .layer = server.layers[DRAG_ICON],
             .feedback = server.activation_feedback,
             .helper_path = LAUNCH_ICON_HELPER,
-            .cursor_size = cursor_size,
+            .cursor_size = server.cursor_choice.size,
             .pointer = launch_pointer,
             .active_app_id = launch_active_app_id,
             .track_child = launch_track_child,
