@@ -137,7 +137,7 @@ jobs:
           cat "$RUNNER_TEMP/report/report.md" 2>/dev/null | head -n 400 || true
           for d in kde lavender; do
             g="$RUNNER_TEMP/results/$d/guest/oqa"
-            for f in results.tsv coredumps.txt coredump-info.txt session-errors.txt session-journal-tail.txt session-logs.txt wayland-protocol-error.txt; do
+            for f in results.tsv coredumps.txt coredump-info.txt session-errors.txt session-journal-tail.txt session-logs.txt wayland-protocol-error.txt session-restore-previous-session.txt session-restore-empty-session.txt; do
               [ -s "$g/$f" ] || continue
               echo "::group::$d $f"
               head -n 200 "$g/$f"

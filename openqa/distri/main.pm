@@ -12,6 +12,7 @@ $testapi::password = get_var('PASSWORD', 'openqa');
 
 my @modules = qw(console_login session_start session_health inventory app_crash lock_unlock launch_feedback);
 push @modules, 'settings_walk' unless get_var('SKIP_SETTINGS_WALK');
+push @modules, 'session_restore' unless get_var('SKIP_SESSION_RESTORE');
 push @modules, 'collect_logs';
 autotest::loadtest("tests/$_.pm") for @modules;
 
