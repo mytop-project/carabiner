@@ -78,6 +78,7 @@ jobs:
           echo "===== windows the on-screen keyboard covers"
           grep -n -B2 -A60 'void Window::setVirtualKeyboardGeometry' /src/kwin-*/src/window.cpp || true
           grep -n -B2 -A20 'MaximizeArea' /src/kwin-*/src/workspace.cpp | grep -n -i -B3 -A12 'keyboard\|inputPanel\|panel' | head -120 || true
+          grep -rn -B3 -A6 'overlayVirtualKeyboardOnWindows\|OverlayVirtualKeyboardOnWindows\|VirtualKeyboardOverlay' /src/kwin-*/src --include=*.cpp --include=*.h --include=*.kcfg | head -80 || true
           echo "===== pen and tablet positions"
           grep -n -B3 -A25 'tabletToolPosition\|devicePointToGlobalPosition\|mapToOutput\|tabletTool.*position\|outputTransform' \
             /src/kwin-*/src/backends/libinput/connection.cpp /src/kwin-*/src/backends/libinput/device.cpp /src/kwin-*/src/tablet_input.cpp \
