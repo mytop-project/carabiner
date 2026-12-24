@@ -32,8 +32,9 @@ as_user kcmshell6 --list 2>/dev/null | awk '/ - /{print $1}' | sort -u > "$out/s
   for d in /usr/share/plasma/plasmoids /home/$user/.local/share/plasma/plasmoids; do
     [ -d "$d" ] && ls -1 "$d"; done; } 2>/dev/null | sort -u > "$out/applets.txt"
 # Applets the shell actually placed on the desktop and panels (shell config files of either desktop).
-for f in /home/$user/.config/*appletsrc /home/$user/.config/lavender/*appletsrc; do
-  [ -f "$f" ] && sed -n 's/^plugin=//p' "$f"; done 2>/dev/null | sort -u > "$out/placed-applets.txt"
+# Lavender keeps its config under its own session directory, so look anywhere in the home directory.
+find /home/$user -name '*appletsrc' -type f 2>/dev/null | while read -r f; do
+  sed -n 's/^plugin=//p' "$f"; done | sort -u > "$out/placed-applets.txt"
 ls /etc/xdg/autostart /usr/lib/lavender/etc/xdg/autostart 2>/dev/null | grep '\.desktop$' | sort -u > "$out/autostart.txt"
 busctl --user -M "$user@" call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel allComponents 2>/dev/null | tr ' ' '\n' | sed -n 's/^"\(\/component\/.*\)"$/\1/p' | sort -u > "$out/shortcut-components.txt"
 journalctl -b --no-pager -o cat _UID="$uid" 2>/dev/null | grep -iE 'not supported|unsupported|not available|failed to bind|no such interface|missing' | sed 's/[0-9]\{2,\}/N/g' | sort | uniq -c | sort -rn | head -200 > "$out/session-warnings.txt"
