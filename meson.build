@@ -365,6 +365,7 @@ executable(
    'cursor_theme.c', 'cursor_theme_runtime.c', 'xwayland_settings.c', 'xwayland_listen.c',
    'touch_swipe.c',
    'keyboard_avoid.c',
+   'input_panel_place.c',
    'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c', 'effects_gl.c', 'blur.c',
    effects_protocol_sources,
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
@@ -794,6 +795,14 @@ keyboard_avoid_test = executable(
   include_directories: include_directories('.'),
 )
 test('keyboard-avoid', keyboard_avoid_test, timeout: 30)
+
+input_panel_place_test = executable(
+  'test-input-panel-place',
+  ['tests/test_input_panel_place.c', 'input_panel_place.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-panel-place', input_panel_place_test, timeout: 30)
 
 if systemd.found()
   screensaver_host_test = executable(

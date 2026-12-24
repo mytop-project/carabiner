@@ -125,6 +125,7 @@
 #include "touch_edges.h"
 #include "touch_swipe.h"
 #include "keyboard_avoid.h"
+#include "input_panel_place.h"
 #include "kconfig_file.h"
 #include "tiling.h"
 #include "window_options.h"
@@ -11177,6 +11178,71 @@ static void avoid_keyboard(struct server *server, struct window *window, struct 
     }
 }
 
+struct surface_origin_search {
+    const struct wlr_surface *surface;
+    bool found;
+    double x, y;
+};
+
+static void find_surface_origin(struct wlr_scene_buffer *buffer, int sx, int sy, void *data) {
+    (void)sx;
+    (void)sy;
+    struct surface_origin_search *search = data;
+    struct wlr_scene_surface *scene_surface = search->found ? NULL : wlr_scene_surface_try_from_buffer(buffer);
+    int node_x, node_y;
+    if (!scene_surface || scene_surface->surface != search->surface
+            || !wlr_scene_node_coords(&buffer->node, &node_x, &node_y)) {
+        return;
+    }
+    // A clipped surface is drawn from an offset into its buffer; take it off to
+    // get where the surface's own (0, 0) is.
+    double offset_x = 0, offset_y = 0;
+    if (buffer->src_box.width > 0 && buffer->src_box.height > 0 && buffer->dst_width > 0 && buffer->dst_height > 0) {
+        offset_x = buffer->src_box.x * buffer->dst_width / buffer->src_box.width;
+        offset_y = buffer->src_box.y * buffer->dst_height / buffer->src_box.height;
+    }
+    search->found = true;
+    search->x = node_x - offset_x;
+    search->y = node_y - offset_y;
+}
+
+// Where a client surface's (0, 0) is in layout coordinates, if it is on screen.
+static bool surface_layout_origin(struct server *server, const struct wlr_surface *surface, double *x, double *y) {
+    struct surface_origin_search search = {.surface = surface};
+    for (int layer = 0; layer < SCENE_LAYER_COUNT && !search.found; layer++) {
+        if (server->layers[layer]) {
+            wlr_scene_node_for_each_buffer(&server->layers[layer]->node, find_surface_origin, &search);
+        }
+    }
+    *x = search.x;
+    *y = search.y;
+    return search.found;
+}
+
+// An overlay panel (a candidate list) goes by the text cursor, as KWin's
+// InputPanelV1Window::resetPosition places it (input_panel_place.c).
+static void place_overlay_panel(struct server *server, struct wlr_surface *surface) {
+    const struct wlr_text_input_v3 *input = server->input_method_target->input;
+    double origin_x, origin_y;
+    if (!input->focused_surface || !surface_layout_origin(server, input->focused_surface, &origin_x, &origin_y)) {
+        return;
+    }
+    const struct wlr_box rect = input->current.cursor_rectangle;
+    const struct input_panel_place_box cursor = {(int)origin_x + rect.x, (int)origin_y + rect.y, rect.width, rect.height};
+    struct output *output = nearest_output(server, cursor.x, cursor.y + cursor.height, false);
+    if (!output) {
+        return;
+    }
+    struct wlr_box area = output->usable;
+    if (area.width <= 0 || area.height <= 0) {
+        wlr_output_layout_get_box(server->layout, output->handle, &area);
+    }
+    int x, y;
+    input_panel_place_overlay(cursor, (struct input_panel_place_box){area.x, area.y, area.width, area.height},
+        surface->current.width, surface->current.height, &x, &y);
+    wlr_scene_node_set_position(&server->input_panel_node->node, x, y);
+}
+
 // The keyboard window: shown while its text field is active and the show rule
 // said yes, never over the lock screen. Placed as KWin places it: its input
 // region centred along the bottom of the usable area of the output that holds
@@ -11189,9 +11255,11 @@ static void update_input_panel(struct server *server) {
         return;
     }
     struct wlr_surface *surface = server->input_panel_surface;
-    const bool visible = surface && surface->mapped
-        && input_panel_surface_mode(surface) != INPUT_PANEL_NONE
-        && server->input_method_target && server->input_panel_wanted
+    const enum input_panel_mode mode = surface ? input_panel_surface_mode(surface) : INPUT_PANEL_NONE;
+    // An overlay panel shows whenever the input method is active, as in KWin's
+    // InputPanelV1Window::maybeShow; the keyboard itself also needs the show rule.
+    const bool visible = surface && surface->mapped && mode != INPUT_PANEL_NONE
+        && server->input_method_target && (mode == INPUT_PANEL_OVERLAY || server->input_panel_wanted)
         && !server->locked && !server->sleep_veil;
     wlr_scene_node_set_enabled(&server->input_panel_node->node, visible);
     server->input_panel_visible = visible;
@@ -11200,6 +11268,10 @@ static void update_input_panel(struct server *server) {
         release_keyboard_window(server);
     }
     if (!visible) {
+        return;
+    }
+    if (mode == INPUT_PANEL_OVERLAY) {
+        place_overlay_panel(server, surface);
         return;
     }
     struct window *window = keyboard_focused_window(server);
