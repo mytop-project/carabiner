@@ -1136,6 +1136,9 @@ static void finish_window_grab(struct server *server);
 static bool prompt_up(const struct server *server);
 static void prompt_refresh(struct server *server);
 static bool prompt_key(struct server *server, struct wlr_keyboard *keyboard, const struct wlr_keyboard_key_event *event);
+static void close_tile_editor(struct server *server);
+static bool tile_editor_handle_key(struct server *server, struct wlr_keyboard *keyboard,
+    const struct wlr_keyboard_key_event *event);
 static bool window_menu_handle_key(struct server *server, struct wlr_keyboard *keyboard,
     const struct wlr_keyboard_key_event *event);
 static void window_menu_hide(struct server *server);
@@ -2706,8 +2709,6 @@ static void desktop_removed(void *data, unsigned position, const char *id) {
     update_idle_inhibition(server);
     if (switched) restore_focus(server);
 }
-
-static void close_tile_editor(struct server *server);
 
 static void focus_lock_surface(struct server *server, struct wlr_surface *preferred) {
     struct lock_surface *surface;
