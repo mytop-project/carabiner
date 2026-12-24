@@ -34,7 +34,20 @@ pointer_constraints_header = custom_target(
   command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
 )
 
-protocol_headers = [xdg_shell_header, cursor_shape_header, pointer_constraints_header]
+# wlroots' wlr_tablet_v2.h includes the tablet-v2 server header, which wlroots keeps private (pens,
+# tracker #1017 K15). tablet-v2 moved from unstable/ to stable/ in wayland-protocols.
+tablet_v2_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/tablet/tablet-v2.xml'
+if not import('fs').exists(tablet_v2_xml)
+  tablet_v2_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'unstable/tablet/tablet-unstable-v2.xml'
+endif
+tablet_v2_header = custom_target(
+  'tablet-v2-header',
+  input: tablet_v2_xml,
+  output: 'tablet-v2-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+
+protocol_headers = [xdg_shell_header, cursor_shape_header, pointer_constraints_header, tablet_v2_header]
 if not cc.has_header('wlr-layer-shell-unstable-v1-protocol.h', dependencies: [wlroots, wayland_server])
   wlroots_source_dir = get_option('wlroots_source_dir')
   if wlroots_source_dir != ''
