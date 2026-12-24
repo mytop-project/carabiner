@@ -34,7 +34,8 @@ struct overview_window {
     struct wlr_surface *surface;           // its root surface
     struct wlr_box (*geometry)(void *handle); // surface-local window geometry
     struct wlr_box box;                    // where it is, layout coordinates
-    unsigned desktop;
+    unsigned desktop;                      // the one desktop that stands for it
+    uint32_t desktops;                     // every desktop it is on, a bit per position; 0 means all of them
     bool minimized;
     const char *title, *app_id;            // copied
 };

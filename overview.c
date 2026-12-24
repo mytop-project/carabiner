@@ -31,6 +31,7 @@ struct item {
     struct wlr_box (*geometry)(void *handle);
     struct wlr_box box;
     unsigned desktop;
+    uint32_t desktops; // 0: on every desktop
     size_t output;
     bool minimized, gone;
     char title[256], app_id[128];
@@ -272,12 +273,16 @@ static void add_text(struct wlr_scene_tree *parent, const char *text, struct wlr
     wlr_scene_node_set_position(&node->node, box.x, box.y);
 }
 
+static bool item_on(const struct item *item, unsigned desktop) {
+    return !item->desktops || (desktop < 32 && (item->desktops & (1u << desktop)));
+}
+
 static bool item_in_mode(const struct overview *overview, const struct item *item) {
     if (item->gone || (overview->ignore_minimized && item->minimized)) return false;
     switch (overview->mode) {
     case OVERVIEW_OVERVIEW:
     case OVERVIEW_PRESENT:
-        if (item->desktop != overview->desktops.current) return false;
+        if (!item_on(item, overview->desktops.current)) return false;
         break;
     case OVERVIEW_PRESENT_CLASS:
         if (!overview->app[0] || strcmp(item->app_id, overview->app)) return false;
@@ -306,7 +311,7 @@ static void add_desktop(struct overview *overview, size_t output, unsigned deskt
     const double s = (double)cell.width / o->box.width;
     for (size_t k = overview->item_count; k-- > 0;) {
         struct item *item = &overview->items[k];
-        if (item->gone || item->minimized || item->desktop != desktop || item->output != output) continue;
+        if (item->gone || item->minimized || !item_on(item, desktop) || item->output != output) continue;
         const struct wlr_box box = clip_box((struct wlr_box){
             cell.x + (int)lround((item->box.x - o->box.x) * s), cell.y + (int)lround((item->box.y - o->box.y) * s),
             (int)lround(item->box.width * s), (int)lround(item->box.height * s)}, cell);
@@ -566,7 +571,7 @@ bool overview_open(struct overview *overview, enum overview_mode mode, const str
         struct item *item = &overview->items[overview->item_count++];
         *item = (struct item){.overview = overview, .handle = windows[i].handle, .surface = windows[i].surface,
             .geometry = windows[i].geometry, .box = windows[i].box, .desktop = windows[i].desktop,
-            .minimized = windows[i].minimized};
+            .desktops = windows[i].desktops, .minimized = windows[i].minimized};
         copy_text(item->title, sizeof(item->title), windows[i].title);
         copy_text(item->app_id, sizeof(item->app_id), windows[i].app_id);
         item->output = output_for(overview, item->box);
@@ -709,12 +714,15 @@ void overview_pointer_button(struct overview *overview, double x, double y, uint
         struct item *item = &overview->items[overview->slots[was].item];
         const size_t target = desktop_slot_at(overview, x, y);
         const unsigned desktop = target != SLOT_NONE ? overview->slots[target].desktop : item->desktop;
-        if (item->gone || desktop == item->desktop) {
+        // Dropping where it already is, or on a desktop it is already on alone, changes nothing.
+        if (item->gone || target == SLOT_NONE || desktop >= 32
+                || (item->desktops == (1u << desktop))) {
             build(overview);
             return;
         }
         void *handle = item->handle;
         item->desktop = desktop;
+        item->desktops = 1u << desktop; // KWin's sendClientToDesktop: that desktop only
         struct overview_callbacks callbacks = overview->callbacks;
         build(overview);
         if (callbacks.move_to_desktop) callbacks.move_to_desktop(callbacks.data, handle, desktop);

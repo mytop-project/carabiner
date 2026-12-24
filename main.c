@@ -7093,7 +7093,8 @@ static bool open_overview(struct server *server, enum overview_mode mode) {
         const struct window_identity identity = window->ops->get_identity(window);
         windows[count++] = (struct overview_window){.handle = window, .surface = window->surface,
             .geometry = switcher_window_geometry, .box = window_layout_box(window), .desktop = window_desktop(window),
-            .minimized = window->minimized, .title = identity.title, .app_id = identity.app_id};
+            .desktops = window->desktops, .minimized = window->minimized, .title = identity.title,
+            .app_id = identity.app_id};
     }
     struct overview_output outputs[OVERVIEW_MAX_OUTPUTS];
     size_t output_count = 0;
@@ -7152,11 +7153,11 @@ static void overview_close_window(void *data, void *handle) {
     window->ops->request_close(window);
 }
 
-static void send_window_to_workspace(struct window *window, unsigned workspace);
-
+// A window dropped on a desktop goes to that desktop only (KWin's Workspace.sendClientToDesktop).
 static void overview_move_to_desktop(void *data, void *handle, unsigned desktop) {
-    (void)data;
-    send_window_to_workspace(handle, desktop);
+    struct server *server = data;
+    if (desktop >= virtual_desktops_count(server->desktops)) return;
+    set_window_desktops(handle, window_desktops_only(desktop), false);
 }
 
 static void overview_select_desktop(void *data, unsigned desktop, bool stay_open) {
