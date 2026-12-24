@@ -21,6 +21,17 @@ void cursor_theme_set_xcursor(struct wlr_cursor *cursor, struct wlr_xcursor_mana
 void cursor_theme_set_surface(struct wlr_cursor *cursor, struct wlr_surface *surface, int32_t hotspot_x,
     int32_t hotspot_y);
 
+// One place that knows what the pointer shows (asked for by piece F's shake cursor). The observer is called after
+// every change: with the xcursor `name` the compositor set (and `surface` NULL), or with `name` NULL and the
+// client's `surface` (NULL when hidden). Re-showing the cursor after a theme change calls it too. One observer;
+// NULL removes it.
+typedef void (*cursor_theme_image_observer)(void *data, const char *name, struct wlr_surface *surface,
+    int32_t hotspot_x, int32_t hotspot_y);
+void cursor_theme_observe_image(cursor_theme_image_observer observer, void *data);
+
+// The xcursor name the compositor is showing, or NULL when a client's surface (or nothing) is shown.
+const char *cursor_theme_shown_xcursor(void);
+
 // A manager for `choice`, falling back to KWin's fallback theme (breeze_cursors) and then to wlroots' built-in
 // cursors when the theme has no "default" cursor. NULL only when wlroots can't make one at all.
 struct wlr_xcursor_manager *cursor_theme_manager_create(const struct cursor_theme_choice *choice);
