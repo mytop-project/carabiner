@@ -1018,3 +1018,7 @@ test('headless-host', headless_host_test, timeout: 30)
 
 # Separate real syscall fixture: this is mandatory in normal native CI.
 test('headless-host-unconnected', headless_host_test, args: ['--unconnected-socket'], timeout: 30)
+
+# Android and other local hosts may transfer the private compositor endpoint
+# through a credentialed one-shot Unix broker before exec.
+executable('mytop-host-attach', 'headless_host_attach.c', install: true)

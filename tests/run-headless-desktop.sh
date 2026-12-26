@@ -17,3 +17,8 @@ cc -std=c11 -Wall -Wextra -Werror -I"$fixture" tests/test_headless_desktop.c \
     "$fixture/xdg-shell.c" "$fixture/wlr-screencopy.c" "$fixture/wlr-virtual-pointer.c" "$fixture/virtual-keyboard.c" \
     $(pkg-config --cflags --libs wayland-client xkbcommon) -o "$fixture/test-headless-desktop"
 "$fixture/test-headless-desktop" "$compositor"
+# Same compositor, but the endpoint now crosses an actual SCM_RIGHTS broker
+# before exec, just as the primary container launchers will transfer it.
+cc -std=c11 -Wall -Wextra -Werror "-DMYTOP_COMPOSITOR_PATH=\"$compositor\"" headless_host_attach.c -o "$fixture/mytop-host-attach"
+"$fixture/test-headless-desktop" "$compositor" "$fixture/mytop-host-attach"
+python3 tests/test_host_broker.py "$fixture/mytop-host-attach"

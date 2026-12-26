@@ -263,6 +263,7 @@ grep -Fx 'TryExec=%{lavender_prefix}/bin/plasmashell' "$preview_entry"
 grep -Fx 'DesktopNames=Mytop-Lavender;Mytop;KDE;' "$preview_entry"
 test -x %{buildroot}%{_bindir}/mytop-session
 test -x %{buildroot}%{_bindir}/mytop-compositor
+test -x %{buildroot}%{_bindir}/mytop-host-attach
 test -x %{buildroot}%{_libexecdir}/mytop-screenshot
 test -x %{buildroot}%{_libexecdir}/rainbow-launch-icon
 test -x %{buildroot}%{_libexecdir}/rainbow-decoration
@@ -318,6 +319,7 @@ fi
 %license LICENSE protocols/MIT-CMU.txt protocols/LGPL-2.1-or-later.txt
 %doc README.md
 %{_bindir}/mytop-compositor
+%{_bindir}/mytop-host-attach
 %{_libexecdir}/mytop-screenshot
 %{_libexecdir}/rainbow-launch-icon
 

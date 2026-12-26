@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -36,6 +37,7 @@ static void cleanup(void) {
     char path[sizeof(runtime) + 32];
     snprintf(path, sizeof(path), "%s/wayland-0", runtime); unlink(path);
     snprintf(path, sizeof(path), "%s/wayland-0.lock", runtime); unlink(path);
+    snprintf(path, sizeof(path), "%s/broker", runtime); unlink(path);
     rmdir(runtime);
 }
 struct client {
@@ -161,16 +163,47 @@ static void frame_ready(void *d,struct zwlr_screencopy_frame_v1 *f,uint32_t hi,u
 static void frame_failed(void *d,struct zwlr_screencopy_frame_v1 *f){(void)f;((struct frame *)d)->failed=true;}
 static const struct zwlr_screencopy_frame_v1_listener frame_listener={.buffer=frame_buffer,.flags=frame_flags,.ready=frame_ready,.failed=frame_failed};
 int main(int argc,char **argv) {
-    CHECK(argc==2 && mkdtemp(runtime)); atexit(cleanup); alarm(45);
+    CHECK((argc==2 || argc==3) && mkdtemp(runtime)); atexit(cleanup); alarm(45);
     CHECK(setenv("XDG_RUNTIME_DIR",runtime,1)==0 && setenv("HOME",runtime,1)==0 &&
         setenv("XDG_CONFIG_HOME",runtime,1)==0);
     unsetenv("WAYLAND_DISPLAY"); unsetenv("WAYLAND_SOCKET"); unsetenv("DISPLAY"); unsetenv("DBUS_SESSION_BUS_ADDRESS");
     int fd[2]; CHECK(socketpair(AF_UNIX,SOCK_STREAM,0,fd)==0);
+    struct sockaddr_un broker_address={.sun_family=AF_UNIX};
+    int broker=-1;
+    if(argc==3) {
+        snprintf(broker_address.sun_path,sizeof(broker_address.sun_path),"%s/broker",runtime);
+        broker=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+        CHECK(broker>=0 && bind(broker,(struct sockaddr *)&broker_address,sizeof(broker_address))==0 &&
+            listen(broker,1)==0 && chmod(broker_address.sun_path,0600)==0);
+    }
     child=fork(); CHECK(child>=0);
     if(child==0) {
         close(fd[0]); prctl(PR_SET_PDEATHSIG,SIGTERM);
+        if(argc==3) {
+            close(fd[1]); close(broker);
+            char uid[32],pid[32];
+            snprintf(uid,sizeof(uid),"%u",(unsigned)getuid());
+            snprintf(pid,sizeof(pid),"%ld",(long)getppid());
+            execl(argv[2],argv[2],broker_address.sun_path,uid,pid,(char *)NULL); _exit(127);
+        }
         char arg[32]; snprintf(arg,sizeof(arg),"%d",fd[1]);
         execl(argv[1],argv[1],"--headless-host-fd",arg,(char *)NULL); _exit(127);
+    }
+    if(broker>=0) {
+        int accepted=accept4(broker,NULL,NULL,SOCK_CLOEXEC); CHECK(accepted>=0);
+        struct ucred cred; socklen_t len=sizeof(cred);
+        CHECK(getsockopt(accepted,SOL_SOCKET,SO_PEERCRED,&cred,&len)==0 &&
+            cred.pid==child && cred.uid==getuid());
+        char byte='W'; struct iovec iov={.iov_base=&byte,.iov_len=1};
+        union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control;
+        memset(&control,0,sizeof(control));
+        struct msghdr message={.msg_iov=&iov,.msg_iovlen=1,
+            .msg_control=control.bytes,.msg_controllen=sizeof(control.bytes)};
+        struct cmsghdr *c=CMSG_FIRSTHDR(&message);
+        c->cmsg_level=SOL_SOCKET; c->cmsg_type=SCM_RIGHTS; c->cmsg_len=CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c),&fd[1],sizeof(int));
+        CHECK(sendmsg(accepted,&message,0)==1);
+        close(accepted); close(broker); unlink(broker_address.sun_path);
     }
     close(fd[1]);
     struct client host={.display=wl_display_connect_to_fd(fd[0])}; registry(&host);
