@@ -167,23 +167,27 @@ static void ping(void *data, struct xdg_wm_base *shell, uint32_t serial) {
 }
 static const struct xdg_wm_base_listener shell_listener={.ping=ping};
 static bool configured;
+static int32_t configured_width,configured_height;
 static void configured_cb(void *data, struct xdg_surface *surface, uint32_t serial) {
     (void)data; xdg_surface_ack_configure(surface,serial); configured=true;
 }
 static const struct xdg_surface_listener surface_listener={.configure=configured_cb};
 static void top_config(void *data, struct xdg_toplevel *top, int32_t w, int32_t h, struct wl_array *states) {
-    (void)data;(void)top;(void)w;(void)h;(void)states;
+    (void)data;(void)top;(void)states;
+    configured_width=w; configured_height=h;
 }
 static void top_close(void *data, struct xdg_toplevel *top) {(void)data;(void)top;}
 static const struct xdg_toplevel_listener top_listener={.configure=top_config,.close=top_close};
 static unsigned presses,releases,clicks;
+static struct wl_surface *pointer_surface,*keyboard_surface;
+static double pointer_x,pointer_y;
 static void keymap(void *data, struct wl_keyboard *k, uint32_t format,int32_t fd,uint32_t size) {
     (void)data;(void)k;(void)format;(void)size;close(fd);
 }
 static void key_enter(void *d,struct wl_keyboard *k,uint32_t s,struct wl_surface *sf,struct wl_array *keys)
-{(void)d;(void)k;(void)s;(void)sf;(void)keys;}
+{(void)d;(void)k;(void)s;(void)keys; keyboard_surface=sf;}
 static void key_leave(void *d,struct wl_keyboard *k,uint32_t s,struct wl_surface *sf)
-{(void)d;(void)k;(void)s;(void)sf;}
+{(void)d;(void)k;(void)s;if(keyboard_surface==sf) keyboard_surface=NULL;}
 static void key(void *d,struct wl_keyboard *k,uint32_t s,uint32_t t,uint32_t code,uint32_t state) {
     (void)d;(void)k;(void)s;(void)t;
     if(code==KEY_A) { if(state==WL_KEYBOARD_KEY_STATE_PRESSED) presses++; else releases++; }
@@ -192,11 +196,11 @@ static void mods(void *d,struct wl_keyboard *k,uint32_t s,uint32_t dep,uint32_t 
 {(void)d;(void)k;(void)s;(void)dep;(void)lat;(void)lock;(void)group;}
 static const struct wl_keyboard_listener key_listener={.keymap=keymap,.enter=key_enter,.leave=key_leave,.key=key,.modifiers=mods};
 static void p_enter(void *d,struct wl_pointer *p,uint32_t s,struct wl_surface *sf,wl_fixed_t x,wl_fixed_t y)
-{(void)d;(void)p;(void)s;(void)sf;(void)x;(void)y;}
+{(void)d;(void)p;(void)s;pointer_surface=sf;pointer_x=wl_fixed_to_double(x);pointer_y=wl_fixed_to_double(y);}
 static void p_leave(void *d,struct wl_pointer *p,uint32_t s,struct wl_surface *sf)
-{(void)d;(void)p;(void)s;(void)sf;}
+{(void)d;(void)p;(void)s;if(pointer_surface==sf) pointer_surface=NULL;}
 static void p_motion(void *d,struct wl_pointer *p,uint32_t t,wl_fixed_t x,wl_fixed_t y)
-{(void)d;(void)p;(void)t;(void)x;(void)y;}
+{(void)d;(void)p;(void)t;pointer_x=wl_fixed_to_double(x);pointer_y=wl_fixed_to_double(y);}
 static void p_button(void *d,struct wl_pointer *p,uint32_t s,uint32_t t,uint32_t b,uint32_t state)
 {(void)d;(void)p;(void)s;(void)t;if(b==BTN_LEFT && state==WL_POINTER_BUTTON_STATE_PRESSED)clicks++;}
 static void p_axis(void *d,struct wl_pointer *p,uint32_t t,uint32_t a,wl_fixed_t v)
@@ -251,19 +255,111 @@ static void data_selection(void *d,struct wl_data_device *v,struct wl_data_offer
 {(void)d;(void)v;selection=o;}
 static const struct wl_data_device_listener data_listener={.data_offer=data_offer,.enter=data_enter,
     .leave=data_leave,.motion=data_motion,.drop=data_drop,.selection=data_selection};
-struct frame { struct client *host; uint32_t width,height,stride,format; void *pixels; bool ready,failed; };
+struct frame {
+    struct client *host;
+    uint32_t expected_width,expected_height,width,height,stride,format;
+    struct wl_buffer *buffer;
+    void *pixels;
+    bool ready,failed;
+};
 static void frame_buffer(void *d,struct zwlr_screencopy_frame_v1 *f,uint32_t format,uint32_t w,uint32_t h,uint32_t stride) {
     struct frame *s=d; s->width=w;s->height=h;s->stride=stride;s->format=format;
-    CHECK(w==WIDTH && h==HEIGHT && stride>=w*4);
+    if(w!=s->expected_width || h!=s->expected_height)
+        fprintf(stderr,"capture dimensions %ux%u expected %ux%u\n",w,h,s->expected_width,s->expected_height);
+    CHECK(w==s->expected_width && h==s->expected_height && stride>=w*4);
     CHECK(format==WL_SHM_FORMAT_XRGB8888 || format==WL_SHM_FORMAT_ARGB8888);
-    struct wl_buffer *b=buffer(s->host,format,w,h,stride,&s->pixels);
-    zwlr_screencopy_frame_v1_copy(f,b);
+    s->buffer=buffer(s->host,format,w,h,stride,&s->pixels);
+    zwlr_screencopy_frame_v1_copy(f,s->buffer);
 }
 static void frame_flags(void *d,struct zwlr_screencopy_frame_v1 *f,uint32_t flags){(void)d;(void)f;(void)flags;}
 static void frame_ready(void *d,struct zwlr_screencopy_frame_v1 *f,uint32_t hi,uint32_t lo,uint32_t ns)
 {(void)f;(void)hi;(void)lo;(void)ns;((struct frame *)d)->ready=true;}
 static void frame_failed(void *d,struct zwlr_screencopy_frame_v1 *f){(void)f;((struct frame *)d)->failed=true;}
 static const struct zwlr_screencopy_frame_v1_listener frame_listener={.buffer=frame_buffer,.flags=frame_flags,.ready=frame_ready,.failed=frame_failed};
+// Expected dimensions are specified by the test, rather than accepted from
+// the capture server. Verify every output's own pixel content, not geometry alone.
+static void expect_capture(struct client *host,struct wl_output *output,uint32_t width,uint32_t height,uint32_t color) {
+    bool painted=false;
+    for(int tries=0;tries<20 && !painted;tries++) {
+        struct frame capture={.host=host,.expected_width=width,.expected_height=height};
+        struct zwlr_screencopy_frame_v1 *frame=zwlr_screencopy_manager_v1_capture_output(host->copy,0,output);
+        zwlr_screencopy_frame_v1_add_listener(frame,&frame_listener,&capture);
+        while(!capture.ready&&!capture.failed) roundtrip(host);
+        CHECK(capture.ready && capture.pixels && capture.buffer);
+        painted=true;
+        // Interior points avoid cursor and border artifacts, and distinguish
+        // a real fullscreen image from a single correct center pixel.
+        for(uint32_t y=1;y<=3;y++) for(uint32_t x=1;x<=3;x++) {
+            uint32_t *row=(uint32_t *)((char *)capture.pixels+(capture.height*y/4)*capture.stride);
+            if((row[capture.width*x/4]&0xffffff)!=color) painted=false;
+        }
+        if(!painted) {
+            uint32_t *row=(uint32_t *)((char *)capture.pixels+(capture.height/2)*capture.stride);
+            fprintf(stderr,"capture center %#x expected %#x\n",row[capture.width/2]&0xffffff,color);
+        }
+        wl_buffer_destroy(capture.buffer);
+        munmap(capture.pixels,(size_t)capture.stride*capture.height);
+        zwlr_screencopy_frame_v1_destroy(frame);
+        if(!painted) usleep(50000);
+    }
+    CHECK(painted);
+}
+
+struct painted_output {
+    struct wl_surface *surface;
+    struct xdg_surface *xdg;
+    struct xdg_toplevel *top;
+    struct wl_buffer *content;
+    void *pixels;
+    size_t bytes;
+};
+
+static struct painted_output paint_output(struct client *guest,struct wl_output *output,
+    int32_t width,int32_t height,uint32_t color) {
+    struct painted_output p={.bytes=(size_t)width*height*4};
+    configured=false; configured_width=configured_height=0;
+    p.surface=wl_compositor_create_surface(guest->compositor);
+    p.xdg=xdg_wm_base_get_xdg_surface(guest->shell,p.surface);
+    xdg_surface_add_listener(p.xdg,&surface_listener,NULL);
+    p.top=xdg_surface_get_toplevel(p.xdg);
+    xdg_toplevel_add_listener(p.top,&top_listener,NULL);
+    xdg_toplevel_set_fullscreen(p.top,output);
+    wl_surface_commit(p.surface);
+    while(!configured) roundtrip(guest);
+    CHECK(configured_width==width && configured_height==height);
+    p.content=buffer(guest,WL_SHM_FORMAT_XRGB8888,width,height,width*4,&p.pixels);
+    for(size_t i=0;i<p.bytes/4;i++) ((uint32_t *)p.pixels)[i]=color;
+    wl_surface_attach(p.surface,p.content,0,0);
+    wl_surface_damage_buffer(p.surface,0,0,width,height); wl_surface_commit(p.surface);
+    roundtrip(guest);
+    return p;
+}
+
+static void unpaint_output(struct client *guest,struct painted_output *p) {
+    xdg_toplevel_destroy(p->top); xdg_surface_destroy(p->xdg); wl_surface_destroy(p->surface);
+    wl_buffer_destroy(p->content); munmap(p->pixels,p->bytes);
+    roundtrip(guest);
+}
+
+static void expect_output_input(struct client *host,struct client *guest,struct zwlr_virtual_pointer_v1 *pointer,
+    struct zwp_virtual_keyboard_v1 *keyboard,struct wl_surface *target,
+    uint32_t x,uint32_t y,uint32_t layout_width,uint32_t layout_height,
+    int32_t local_x,int32_t local_y,uint32_t time) {
+    const unsigned before_clicks=clicks,before_presses=presses,before_releases=releases;
+    zwlr_virtual_pointer_v1_motion_absolute(pointer,time,x,y,layout_width,layout_height);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    zwlr_virtual_pointer_v1_button(pointer,time+1,BTN_LEFT,WL_POINTER_BUTTON_STATE_PRESSED);
+    zwlr_virtual_pointer_v1_button(pointer,time+2,BTN_LEFT,WL_POINTER_BUTTON_STATE_RELEASED);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(pointer_surface==target && keyboard_surface==target && clicks==before_clicks+1);
+    CHECK(pointer_x>=local_x-2 && pointer_x<=local_x+2 && pointer_y>=local_y-2 && pointer_y<=local_y+2);
+    zwp_virtual_keyboard_v1_key(keyboard,time+3,KEY_A,WL_KEYBOARD_KEY_STATE_PRESSED);
+    zwp_virtual_keyboard_v1_key(keyboard,time+4,KEY_A,WL_KEYBOARD_KEY_STATE_RELEASED);
+    roundtrip(host); roundtrip(guest);
+    CHECK(keyboard_surface==target && presses==before_presses+1 && releases==before_releases+1);
+}
+
 int main(int argc,char **argv) {
     CHECK((argc==2 || argc==3) && mkdtemp(runtime)); atexit(cleanup); alarm(45);
     CHECK(setenv("XDG_RUNTIME_DIR",runtime,1)==0 && setenv("HOME",runtime,1)==0 &&
@@ -344,29 +440,8 @@ int main(int argc,char **argv) {
     for(size_t i=0;i<WIDTH*HEIGHT;i++) ((uint32_t *)paint)[i]=COLOR;
     wl_surface_attach(surface,content,0,0); wl_surface_damage_buffer(surface,0,0,WIDTH,HEIGHT); wl_surface_commit(surface);
     roundtrip(&guest);
-    bool painted=false;
-    for(int tries=0;tries<20 && !painted;tries++) {
-        struct frame s={.host=&host};
-        struct zwlr_screencopy_frame_v1 *frame=zwlr_screencopy_manager_v1_capture_output(host.copy,0,host.output);
-        zwlr_screencopy_frame_v1_add_listener(frame,&frame_listener,&s);
-        while(!s.ready&&!s.failed) roundtrip(&host);
-        CHECK(s.ready && s.pixels);
-        uint32_t center=((uint32_t *)((char *)s.pixels+(s.height/2)*s.stride))[s.width/2];
-        painted=(center&0xffffff)==COLOR;
-        if(!painted) fprintf(stderr,"capture center %#x expected %#x\n",center&0xffffff,COLOR);
-        munmap(s.pixels,(size_t)s.stride*s.height); zwlr_screencopy_frame_v1_destroy(frame);
-        if(!painted) usleep(50000);
-    }
-    CHECK(painted);
-    zwlr_virtual_pointer_v1_motion_absolute(pointer,1,WIDTH/2,HEIGHT/2,WIDTH,HEIGHT);
-    zwlr_virtual_pointer_v1_frame(pointer);
-    zwlr_virtual_pointer_v1_button(pointer,2,BTN_LEFT,WL_POINTER_BUTTON_STATE_PRESSED);
-    zwlr_virtual_pointer_v1_button(pointer,3,BTN_LEFT,WL_POINTER_BUTTON_STATE_RELEASED);
-    zwlr_virtual_pointer_v1_frame(pointer);
-    roundtrip(&host); roundtrip(&guest);
-    zwp_virtual_keyboard_v1_key(keyboard,4,KEY_A,WL_KEYBOARD_KEY_STATE_PRESSED);
-    zwp_virtual_keyboard_v1_key(keyboard,5,KEY_A,WL_KEYBOARD_KEY_STATE_RELEASED);
-    roundtrip(&host); roundtrip(&guest);
+    expect_capture(&host,host.output,WIDTH,HEIGHT,COLOR);
+    expect_output_input(&host,&guest,pointer,keyboard,surface,WIDTH/2,HEIGHT/2,WIDTH,HEIGHT,WIDTH/2,HEIGHT/2,1);
     CHECK(clicks==1 && presses==1 && releases==1);
     CHECK(task_title_seen && task_app_seen);
     struct ext_data_control_source_v1 *source=ext_data_control_manager_v1_create_data_source(host.clipboard);
@@ -383,6 +458,7 @@ int main(int argc,char **argv) {
     CHECK(!strcmp(received,clipboard_text)); close(clipboard_pipe[0]);
     // Normal applications disconnect before the host withdraws its display.
     xdg_toplevel_destroy(top); xdg_surface_destroy(xdg); wl_surface_destroy(surface);
+    wl_buffer_destroy(content); munmap(paint,(size_t)WIDTH*HEIGHT*4);
     roundtrip(&guest);
 
     // Dynamic outputs are real registry connectors, not a fake second view of
@@ -405,6 +481,10 @@ int main(int argc,char **argv) {
     mytop_host_outputs_v1_configure(host.host_outputs,13,primary->object,50000,540,0,0,120,0);
     roundtrip(&host); roundtrip(&guest);
     CHECK(host.result_serial==13 && !host.result_success && primary->width==960);
+    const uint32_t primary_color=0x00ae4125u,secondary_color=0x003354c2u,rotated_color=0x00b353abu;
+    struct painted_output primary_paint=paint_output(&guest,guest.outputs[0].object,960,540,primary_color);
+    expect_capture(&host,primary->object,960,540,primary_color);
+    expect_output_input(&host,&guest,pointer,keyboard,primary_paint.surface,480,270,960,540,480,270,10);
     mytop_host_outputs_v1_create(host.host_outputs,14,800,600,960,0,120,0);
     roundtrip(&host); roundtrip(&host); roundtrip(&guest); roundtrip(&guest);
     CHECK(host.result_serial==14 && host.result_success && host.output_count==2 && guest.output_count==2);
@@ -412,17 +492,23 @@ int main(int argc,char **argv) {
     CHECK(secondary->name[0] && strcmp(primary->name,secondary->name));
     CHECK(!strcmp(host.result_name,secondary->name) && !strcmp(guest.outputs[1].name,secondary->name));
     CHECK(secondary->width==800 && secondary->height==600);
-    struct frame secondary_frame={.host=&host};
-    struct zwlr_screencopy_frame_v1 *secondary_capture=zwlr_screencopy_manager_v1_capture_output(host.copy,0,secondary->object);
-    zwlr_screencopy_frame_v1_add_listener(secondary_capture,&frame_listener,&secondary_frame);
-    while(!secondary_frame.ready&&!secondary_frame.failed) roundtrip(&host);
-    CHECK(secondary_frame.ready && secondary_frame.pixels && secondary_frame.width==800 && secondary_frame.height==600);
-    munmap(secondary_frame.pixels,(size_t)secondary_frame.stride*secondary_frame.height);
-    zwlr_screencopy_frame_v1_destroy(secondary_capture);
+    struct painted_output secondary_paint=paint_output(&guest,guest.outputs[1].object,800,600,secondary_color);
+    expect_capture(&host,primary->object,960,540,primary_color);
+    expect_capture(&host,secondary->object,800,600,secondary_color);
+    expect_output_input(&host,&guest,pointer,keyboard,secondary_paint.surface,1360,300,1760,600,400,300,20);
+    unpaint_output(&guest,&secondary_paint);
     mytop_host_outputs_v1_configure(host.host_outputs,15,secondary->object,640,480,960,0,120,WL_OUTPUT_TRANSFORM_90);
     roundtrip(&host); roundtrip(&host); roundtrip(&guest);
     CHECK(host.result_serial==15 && host.result_success && secondary->width==640 && secondary->height==480);
-    CHECK(secondary->transform==WL_OUTPUT_TRANSFORM_90);
+    CHECK(secondary->transform==WL_OUTPUT_TRANSFORM_90 && guest.outputs[1].transform==WL_OUTPUT_TRANSFORM_90);
+    // Rotated wl_output reports raw mode 640x480, while the fullscreen
+    // surface has a 480x640 logical size. Full-output screencopy exposes
+    // raw output-buffer coordinates, not the logical desktop dimensions.
+    struct painted_output rotated_paint=paint_output(&guest,guest.outputs[1].object,480,640,rotated_color);
+    expect_capture(&host,secondary->object,640,480,rotated_color);
+    expect_capture(&host,primary->object,960,540,primary_color);
+    expect_output_input(&host,&guest,pointer,keyboard,rotated_paint.surface,1200,320,1440,640,240,320,30);
+    unpaint_output(&guest,&rotated_paint);
     mytop_host_outputs_v1_remove(host.host_outputs,16,secondary->object);
     roundtrip(&host); roundtrip(&guest);
     CHECK(host.result_serial==16 && host.result_success && secondary->removed && guest.outputs[1].removed);
@@ -431,6 +517,9 @@ int main(int argc,char **argv) {
     mytop_host_outputs_v1_remove(host.host_outputs,17,secondary->object);
     roundtrip(&host);
     CHECK(host.result_serial==17 && !host.result_success && !primary->removed);
+    expect_capture(&host,primary->object,960,540,primary_color);
+    expect_output_input(&host,&guest,pointer,keyboard,primary_paint.surface,480,270,960,540,480,270,40);
+    unpaint_output(&guest,&primary_paint);
     wl_display_disconnect(guest.display); roundtrip(&host);
     wl_display_disconnect(host.display);
     int status; CHECK(waitpid(child,&status,0)==child); child=0;
