@@ -16,6 +16,7 @@ archive() {
 	git -C "$work/$name" archive --format=tar.gz --prefix="$name/" "$commit" > "$dest/$name.tar.gz"
 }
 archive wayland-protocols https://gitlab.freedesktop.org/wayland/wayland-protocols.git 1.49 ee78491a237eaff9389a0ccf8680521d074407d3
+archive wayland https://gitlab.freedesktop.org/wayland/wayland.git 1.25.0 3e673a438b0a9749e3bdf5cac4befac86333024c
 archive wlroots https://gitlab.freedesktop.org/wlroots/wlroots.git 0.19.2 8c9e6b7c9f3c5344f456e97dc29dcd8d8a5f015b
 cp packaging/apk/headless/APKBUILD "$dest/APKBUILD"
 (cd "$dest" && sha256sum ./*.tar.gz > SOURCE-SHA256SUMS)

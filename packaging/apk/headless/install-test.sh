@@ -23,7 +23,7 @@ test -x /usr/bin/mytop-host-attach
 for binary in /usr/bin/mytop-compositor /usr/bin/mytop-host-attach; do
 	ldd "$binary" > /tmp/ldd-output
 	cat /tmp/ldd-output
-	! grep -E "not found|Error loading|Error relocating" /tmp/ldd-output
+	if grep -E "not found|Error loading|Error relocating" /tmp/ldd-output; then exit 1; fi
 done
 apk add --no-cache binutils build-base python3 pkgconf wayland-dev wayland-protocols libxkbcommon-dev
 for binary in /usr/bin/mytop-compositor /usr/bin/mytop-host-attach; do
