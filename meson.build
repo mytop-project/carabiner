@@ -348,7 +348,7 @@ window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 
 
 executable(
   'mytop-compositor',
-  ['main.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'overview.c', 'overview_layout.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+  ['main.c', 'headless_host.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'overview.c', 'overview_layout.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
    'virtual_desktops.c', 'kwin_virtual_desktops.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
@@ -1005,3 +1005,16 @@ if systemd.found()
   )
   test('kwin-window-info', kwin_window_info_test, timeout: 60)
 endif
+
+# Native Wayland wire test of the virtual host's connection-level authority.
+# Full rendering/input qualification remains a separate headless integration.
+headless_host_test = executable(
+  'test-headless-host',
+  ['tests/test_headless_host.c', 'headless_host.c'],
+  include_directories: include_directories('.'),
+  dependencies: [wayland_server, wayland_client],
+)
+test('headless-host', headless_host_test, timeout: 30)
+
+# Separate real syscall fixture: this is mandatory in normal native CI.
+test('headless-host-unconnected', headless_host_test, args: ['--unconnected-socket'], timeout: 30)

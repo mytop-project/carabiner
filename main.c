@@ -20,6 +20,7 @@
 #include <wayland-server-protocol.h>
 #include <wlr/backend.h>
 #include <wlr/backend/drm.h>
+#include <wlr/backend/headless.h>
 #include <wlr/backend/wayland.h>
 #ifdef MYTOP_HAVE_LIBINPUT
 #include <libinput.h>
@@ -58,6 +59,7 @@
 #include <wlr/types/wlr_primary_selection.h>
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_switch.h>
 #include <wlr/types/wlr_data_control_v1.h>
@@ -82,6 +84,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "output_config.h"
+#include "headless_host.h"
 #include "output_management.h"
 #include "output_setups.h"
 #include "battery_guard.h"
@@ -532,6 +535,11 @@ struct server {
     char compartment_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     int compartment_socket;
     struct wl_event_source *compartment_requests;
+    // A dedicated virtual-only seat, captured by the local host over its private inherited fd.
+    bool hosted_headless;
+    int headless_host_fd;
+    struct headless_host *headless_host;
+    struct wlr_screencopy_manager_v1 *host_screencopy;
     const char *portal_launcher, *portal_backend;
     // The Print key helper and the capture globals only it can see.
     const char *screenshot_tool;
@@ -2925,6 +2933,8 @@ static void set_locked(struct server *server, bool locked) {
     cancel_switcher(server);
     if (locked && !server->locked) server->locker_recovery_attempted = false;
     if (locked) {
+        // Bound screencopy resources are not revoked by global filtering alone.
+        headless_host_revoke(server->headless_host);
         server->super_tap_device = NULL;
         stop_volume_repeat(server);
         if (server->confirm_session_exit && server->session_menu_pid) {
@@ -10873,6 +10883,11 @@ static bool compartment_view_global(const struct wl_global *global) {
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
+    if (!server->headless_host && server->host_screencopy && global == server->host_screencopy->global) return false;
+    bool host_visible = false;
+    if (headless_host_filter_global(server->headless_host, client, global, server->locked, &host_visible)) {
+        return host_visible;
+    }
     bool screenshot_visible = false;
     if (kwin_screenshot_filter_global(server->kwin_screenshot, client, global, &screenshot_visible)) {
         return screenshot_visible;
@@ -12185,6 +12200,13 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
                 return false;
             }
             *lock_fd = fd;
+        } else if (strcmp(name, "--headless-host-fd") == 0 && !server->hosted_headless) {
+            char *end;
+            errno = 0;
+            long fd = strtol(value, &end, 10);
+            if (errno || end == value || *end != '\0' || fd < 3 || fd > INT_MAX) return false;
+            server->hosted_headless = true;
+            server->headless_host_fd = fd;
         } else if (strcmp(name, "--compartment-view-fd") == 0 &&
                 server->compartment_view_count < MAX_COMPARTMENT_VIEWS) {
             char *end;
@@ -12313,6 +12335,12 @@ static bool parse_options(struct server *server, int *lock_fd, int argc, char *a
     for (size_t i = 0; i < server->compartment_view_count; i++) {
         if (server->compartment_views[i].fd == *lock_fd) return false;
     }
+    // This host captures the entire virtual seat, never a native login or a
+    // desktop shared through Windowcast. Do not combine their authorities.
+    if (server->hosted_headless && (*lock_fd >= 0 || server->locker || server->require_direct_logind
+            || server->desktop_session || server->panel || server->portal_launcher || server->screenshot_tool
+            || server->settings_app || server->share_count || server->compartment_view_count
+            || server->compartment_viewer || server->idle_lock_delay_ms)) return false;
     return (*lock_fd < 0 || !server->locker)
         && (!!server->portal_launcher == !!server->portal_backend)
         && (!server->portal_launcher || *lock_fd >= 0 || server->locker)
@@ -13375,8 +13403,16 @@ static void launch_track_child(void *data, pid_t pid) {
     wl_list_insert(&server->children, &child->link);
 }
 
+static void headless_host_disconnected(void *data) {
+    struct server *server = data;
+    // The Android/local host owns this virtual seat. Its disappearance
+    // stops the compositor, rather than leaving an invisible live desktop.
+    server->desktop_session_status = EXIT_FAILURE;
+    wl_display_terminate(server->display);
+}
+
 int main(int argc, char *argv[]) {
-    struct server server = {.compartment_socket = -1, .custom_snap_tile = -1};
+    struct server server = {.compartment_socket = -1, .custom_snap_tile = -1, .headless_host_fd = -1};
     tiling_config_defaults(&server.tiling);
     window_options_defaults(&server.window_options);
     {
@@ -13392,7 +13428,7 @@ int main(int argc, char *argv[]) {
             "[--notifications PATH] [--polkit-agent PATH] [--desktop-session PATH] [--private-desktop-session PATH] "
             "[--session-menu PATH] [--confirm-exit PATH] [--exit-shortcut on] [--lavender-lock-shortcut on] [--super-launcher-shortcut on] [--output-scale FACTOR] [--touch-output NAME] "
             "[--activation-environment PATH] [--idle-lock SECONDS] [--open-home PATH] [--capture-client PATH]... [--compartment-view-fd FD]... [--compartment-viewer PATH] "
-            "[--portal-capture-launcher PATH --portal-capture-backend PATH]"
+            "[--portal-capture-launcher PATH --portal-capture-backend PATH] [--headless-host-fd FD]"
 #if defined(MYTOP_HAVE_LOGIND) && WLR_HAS_SESSION
             " [--direct-logind on]"
 #endif
@@ -13444,8 +13480,12 @@ int main(int argc, char *argv[]) {
     }
     struct wl_event_loop *loop = wl_display_get_event_loop(server.display);
     struct wlr_session *direct_session = NULL;
-    struct wlr_backend *backend = server.require_direct_logind
-        ? direct_logind_backend_create(loop, &direct_session) : wlr_backend_autocreate(loop, NULL);
+    // Hosted mode cannot discover a DRM or nested host display even if the
+    // launch environment accidentally requests one. One virtual backend only.
+    if (server.hosted_headless) setenv("WLR_RENDERER", "pixman", 1);
+    struct wlr_backend *backend = server.hosted_headless ? wlr_headless_backend_create(loop)
+        : server.require_direct_logind ? direct_logind_backend_create(loop, &direct_session)
+        : wlr_backend_autocreate(loop, NULL);
     if (!backend) {
         goto cleanup;
     }
@@ -13565,10 +13605,10 @@ int main(int argc, char *argv[]) {
         wlr_log(WLR_ERROR, "Could not initialize the private portal capture connection");
         goto cleanup;
     }
-    if (!server.settings_app && access("/usr/bin/lavender-settings", X_OK) == 0) {
+    if (!server.hosted_headless && !server.settings_app && access("/usr/bin/lavender-settings", X_OK) == 0) {
         server.settings_app = "/usr/bin/lavender-settings";
     }
-    if (!server.screenshot_tool && !server.portal_launcher && access("/usr/libexec/mytop-screenshot", X_OK) == 0) {
+    if (!server.hosted_headless && !server.screenshot_tool && !server.portal_launcher && access("/usr/libexec/mytop-screenshot", X_OK) == 0) {
         server.screenshot_tool = "/usr/libexec/mytop-screenshot";
     }
     if (server.screenshot_tool && !server.portal_launcher && !install_screenshot_capture(&server)) {
@@ -13825,7 +13865,19 @@ int main(int argc, char *argv[]) {
         }
     }
 #endif
-    if (server.output_management || server.lock_manager || server.workspaces || server.taskbar || server.share_count > 0
+    if (server.hosted_headless) {
+        server.host_screencopy = wlr_screencopy_manager_v1_create(server.display);
+        if (!server.host_screencopy) goto cleanup;
+        const int fd = server.headless_host_fd;
+        server.headless_host_fd = -1;
+        server.headless_host = headless_host_create(server.display, fd, server.host_screencopy->global,
+            headless_host_disconnected, &server);
+        if (!server.headless_host) {
+            wlr_log(WLR_ERROR, "--headless-host-fd needs a connected Unix stream socket");
+            goto cleanup;
+        }
+    }
+    if (server.headless_host || server.output_management || server.lock_manager || server.workspaces || server.taskbar || server.share_count > 0
             || server.portal_copy || server.screenshot_copy || server.x11_display || server.compartment_view_count > 0 || server.compartment_viewer) {
         wl_display_set_global_filter(server.display, filter_global, &server);
     }
@@ -13902,6 +13954,7 @@ int main(int argc, char *argv[]) {
             || !wl_event_loop_add_signal(loop, SIGCHLD, reap_children, &server)) {
         goto cleanup;
     }
+    if (server.hosted_headless && !wlr_headless_add_output(backend, 1280, 720)) goto cleanup;
     server.display_socket = wl_display_add_socket_auto(server.display);
     if (!server.display_socket || !wlr_backend_start(backend)) {
         goto cleanup;
@@ -13997,6 +14050,11 @@ int main(int argc, char *argv[]) {
     status = server.desktop_session_status;
 
 cleanup:
+    // Disconnect the trusted host before close_clients_before_exit can send
+    // process signals to guest applications on the public socket.
+    headless_host_destroy(server.headless_host);
+    server.headless_host = NULL;
+    if (server.headless_host_fd >= 0) close(server.headless_host_fd);
     if (server.compartment_requests) wl_event_source_remove(server.compartment_requests);
     for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
         finish_compartment_start(&server.compartment_views[i], "unavailable");
