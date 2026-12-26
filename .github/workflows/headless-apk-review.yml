@@ -1,0 +1,38 @@
+name: Carabiner hosted Alpine package (review)
+on:
+  push:
+    branches: [review/android-host-alpine-20261226]
+permissions:
+  contents: read
+jobs:
+  apk:
+    name: Alpine 3.23 native ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Archive exact sources
+        run: sh packaging/apk/headless/prepare.sh inputs
+      - name: Build disposable-signed APK
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w alpine:3.23 \
+            sh packaging/apk/headless/build.sh /w/inputs /w/artifacts "${{ matrix.arch }}"
+      - name: Verify clean installation and hosted endpoint
+        run: |
+          docker run --rm -v "$PWD:/w:ro" -w /w alpine:3.23 \
+            sh packaging/apk/headless/install-test.sh "/w/artifacts/${{ matrix.arch }}" /w/inputs "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: carabiner-headless-alpine-3.23-${{ matrix.arch }}
+          path: artifacts/${{ matrix.arch }}/
+          if-no-files-found: error
+          retention-days: 7

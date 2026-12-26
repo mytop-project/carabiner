@@ -1,0 +1,35 @@
+pkgname=mytop-compositor-headless
+pkgver=0.1.0_git20261226
+pkgrel=0
+pkgdesc="Carabiner compositor and private hosted endpoint receiver"
+url="https://github.com/mytop-project/carabiner"
+arch="x86_64 aarch64"
+license="GPL-3.0-or-later"
+depends="xkeyboard-config font-dejavu"
+makedepends="meson ninja wayland-dev wayland-protocols wlroots-dev=0.19.2-r0 libxkbcommon-dev libdrm-dev pixman-dev pango-dev cairo-dev libinput-dev mesa-dev xcb-util-wm-dev"
+checkdepends="python3"
+source="carabiner.tar.gz wayland-protocols.tar.gz wlroots.tar.gz"
+builddir="$srcdir/carabiner"
+build() {
+	# Stable Alpine 3.23 ships protocol data 1.46. New XML is build-only.
+	meson setup "$srcdir/protocol-build" "$srcdir/wayland-protocols" \
+		--prefix="$srcdir/protocol-prefix" --buildtype=release
+	meson install -C "$srcdir/protocol-build"
+	export PKG_CONFIG_PATH="$srcdir/protocol-prefix/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+	test "$(pkg-config --modversion wayland-protocols)" = 1.49
+	test "$(pkg-config --modversion wlroots-0.19)" = 0.19.2
+	meson setup build --prefix=/usr --buildtype=release \
+		-Dwlroots_source_dir="$srcdir/wlroots" \
+		-Dlaunch_icon_helper=disabled -Ddecoration_helper=disabled
+	meson compile -C build mytop-compositor mytop-host-attach
+}
+check() {
+	test -x build/mytop-compositor
+	test -x build/mytop-host-attach
+	python3 tests/test_host_broker.py "$builddir/build/mytop-host-attach"
+}
+package() {
+	install -Dm755 build/mytop-compositor "$pkgdir/usr/bin/mytop-compositor"
+	install -Dm755 build/mytop-host-attach "$pkgdir/usr/bin/mytop-host-attach"
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+}
