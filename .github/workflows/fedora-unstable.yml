@@ -903,7 +903,7 @@ jobs:
           arch=${{ matrix.arch }}
           up=${arch^^}
           mkdir -p "atl-in/$arch"
-          for p in AGENT DEVICES; do
+          for p in AGENT DEVICES SHELL; do
             repo=LILAC_${p}_APK_REPO; wf=LILAC_${p}_APK_WORKFLOW; name=LILAC_${p}_APK_NAME
             src=LILAC_${p}_APK_SOURCE; run=LILAC_${p}_APK_RUN
             art=LILAC_${p}_APK_ARTIFACT_$up; sum=LILAC_${p}_APK_ARCHIVE_SHA256_$up
@@ -953,7 +953,7 @@ jobs:
       - name: Install from it in a clean Alpine container
         run: |
           set -eu
-          docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
+          docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out -e ONII_APK_RELEASE=${{ matrix.release }} alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: onii-apk-${{ matrix.arch }}-${{ matrix.release }}

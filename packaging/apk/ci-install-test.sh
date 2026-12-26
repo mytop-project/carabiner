@@ -28,6 +28,13 @@ apk info -e onii-rainbow-keys onii-rainbow-repos >/dev/null || fail "packages ar
 echo "$repo" > /etc/apk/repositories.d/onii-rainbow.list
 apk update 2>&1 | tee /tmp/update.log
 grep -q "$repo" /tmp/update.log || fail "apk update did not read repositories.d"
+# A declared edge build must carry the complete mobile package set. Do not
+# silently skip a test because one of its input packages was omitted.
+if [ "${ONII_APK_RELEASE:-}" = edge ]; then
+    for package in onii-atl onii-lilac onii-rainbow-agent onii-rainbow-devices onii-lilac-shell; do
+        ls "$out/$arch"/"$package"-[0-9]*.apk >/dev/null 2>&1 || fail "missing edge package: $package"
+    done
+fi
 # 4. Packages built elsewhere and re-signed here (ATL), when the repository carries them: they install from the repository
 # with only the Onii Rainbow key trusted, pull their dependencies from the same repository, and take over the stock package name.
 if ls "$out/$arch"/onii-atl-*.apk >/dev/null 2>&1; then
@@ -57,5 +64,27 @@ if ls "$out/$arch"/onii-lilac-[0-9]*.apk >/dev/null 2>&1; then
     done
     [ -n "$ok" ] || fail "the Devices service did not answer after installing onii-lilac"
     echo "Lilac stage 1 installed from the Onii Rainbow repository on $arch; the Devices service answers"
+fi
+# 6. The Lilac shell is an independent, optional install. Coexist with
+# unchanged stock Plasma Mobile; do not make the shell a stage-1 dependency
+# or start a compositor from this package test.
+if ls "$out/$arch"/onii-lilac-shell-[0-9]*.apk >/dev/null 2>&1; then
+    if apk info -e onii-lilac-shell >/dev/null 2>&1; then fail "stage 1 selected the optional Lilac shell"; fi
+    apk add --no-cache plasma-mobile > /tmp/stock-mobile.log 2>&1 || { cat /tmp/stock-mobile.log; fail "stock Plasma Mobile install failed"; }
+    stock_shell=/usr/share/plasma/shells/org.kde.plasma.mobileshell/metadata.json
+    test -r "$stock_shell" || fail "stock Plasma Mobile shell metadata missing"
+    sha256sum "$stock_shell" > /tmp/stock-mobile.sha256
+    apk add --no-cache onii-lilac-shell > /tmp/lilac-shell.log 2>&1 || { cat /tmp/lilac-shell.log; fail "optional Lilac shell install failed"; }
+    for package in plasma-mobile onii-lilac-shell; do apk info -e "$package" >/dev/null || fail "$package not installed"; done
+    sha256sum -c /tmp/stock-mobile.sha256 || fail "stock Plasma Mobile shell was changed"
+    lilac_shell=/usr/lib/lilac/share/plasma/shells/com.oniimediaworks.lilac.mobileshell/metadata.json
+    test -r "$lilac_shell" || fail "Lilac shell metadata missing"
+    grep -Fq '"com.oniimediaworks.lilac.mobileshell"' "$lilac_shell" || fail "wrong Lilac shell identity"
+    test -x /usr/lib/lilac/bin/lilac-initial-start || fail "Lilac initial setup executable missing"
+    apk info -L onii-lilac-shell | sed -n '2,$p' | sed '/^[[:space:]]*$/d' > /tmp/lilac-shell-files
+    if grep -v -e '^usr/lib/lilac/' -e '^usr/share/dbus-1/system-services/com\.oniimediaworks\.lilac\.' -e '^usr/share/dbus-1/system.d/com\.oniimediaworks\.lilac\.' -e '^usr/share/polkit-1/actions/com\.oniimediaworks\.lilac\.' /tmp/lilac-shell-files; then
+        fail "Lilac shell contains files outside its allowed paths"
+    fi
+    echo "Optional Lilac shell installed beside stock Plasma Mobile on $arch"
 fi
 echo "apk install test passed on $arch"
