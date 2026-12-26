@@ -13,7 +13,7 @@ builddir="$srcdir/carabiner"
 build() {
 	# Stable Alpine 3.23 ships protocol data 1.46. New XML is build-only.
 	meson setup "$srcdir/protocol-build" "$srcdir/wayland-protocols" \
-		--prefix="$srcdir/protocol-prefix" --buildtype=release
+		--prefix="$srcdir/protocol-prefix" --buildtype=release -Dtests=false
 	meson install -C "$srcdir/protocol-build"
 	export PKG_CONFIG_PATH="$srcdir/protocol-prefix/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 	test "$(pkg-config --modversion wayland-protocols)" = 1.49
