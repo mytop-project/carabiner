@@ -1,6 +1,6 @@
 pkgname=mytop-compositor-headless
 pkgver=0.1.0_git20261226
-pkgrel=0
+pkgrel=1
 pkgdesc="Carabiner compositor and private hosted endpoint receiver"
 url="https://github.com/mytop-project/carabiner"
 arch="x86_64 aarch64"

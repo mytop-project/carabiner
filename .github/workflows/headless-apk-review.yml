@@ -1,7 +1,7 @@
 name: Carabiner hosted Alpine package (review)
 on:
   push:
-    branches: [review/android-host-alpine324-20261226]
+    branches: [review/android-host-alpine324-tasks-20261226]
 permissions:
   contents: read
 jobs:

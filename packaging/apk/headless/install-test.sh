@@ -7,16 +7,16 @@ grep -Eq '^3\.24\.' /etc/alpine-release
 printf '%s\n' https://dl-cdn.alpinelinux.org/alpine/v3.24/main https://dl-cdn.alpinelinux.org/alpine/v3.24/community > /etc/apk/repositories
 (cd "$artifact" && sha256sum -c SHA256SUMS)
 test "$(cat "$artifact/SOURCE-COMMIT")" = "$(cat "$sources/SOURCE-COMMIT")"
-if apk verify "$artifact/mytop-compositor-headless-0.1.0_git20261226-r0.apk"; then
+if apk verify "$artifact/mytop-compositor-headless-0.1.0_git20261226-r1.apk"; then
 	echo "ERROR: untrusted package was accepted" >&2
 	exit 1
 fi
 cp "$artifact/"*.rsa.pub /etc/apk/keys/
-apk verify "$artifact/mytop-compositor-headless-0.1.0_git20261226-r0.apk"
+apk verify "$artifact/mytop-compositor-headless-0.1.0_git20261226-r1.apk"
 # Add signed repository, not an untrusted forced local install.
 printf '%s\n' "$(dirname "$artifact")" >> /etc/apk/repositories
 apk update
-apk add --no-cache mytop-compositor-headless=0.1.0_git20261226-r0
+apk add --no-cache mytop-compositor-headless=0.1.0_git20261226-r1
 apk info -L mytop-compositor-headless
 test -x /usr/bin/mytop-compositor
 test -x /usr/bin/mytop-host-attach
