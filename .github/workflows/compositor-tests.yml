@@ -41,9 +41,19 @@ jobs:
           curl -fsSL --retry 3 \
             https://gitlab.freedesktop.org/wlroots/wlroots/-/raw/0.19.3/protocol/wlr-layer-shell-unstable-v1.xml \
             -o wlroots/protocol/wlr-layer-shell-unstable-v1.xml
+      - name: Fetch headless desktop client protocols
+        run: |
+          for protocol in wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 virtual-keyboard-unstable-v1; do
+            curl -fsSL --retry 3 \
+              "https://gitlab.freedesktop.org/wlroots/wlroots/-/raw/0.19.3/protocol/$protocol.xml" \
+              -o "wlroots/protocol/$protocol.xml"
+          done
       - name: Build
         run: |
           meson setup build -Dwlroots_source_dir="$PWD/wlroots" -Ddecoration_helper=enabled
           meson compile -C build
       - name: Test
         run: meson test -C build --print-errorlogs
+      - name: Real hosted desktop capture and input
+        run: |
+          tests/run-headless-desktop.sh "$PWD/build/mytop-compositor" "$PWD/wlroots/protocol"

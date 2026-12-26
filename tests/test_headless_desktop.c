@@ -1,0 +1,239 @@
+// A real compositor process on a virtual backend, not the registry harness.
+// Its trusted display connection is an inherited socketpair endpoint. An
+// ordinary application paints a fullscreen XDG surface and receives input.
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
+#include "xdg-shell-client.h"
+#include "wlr-screencopy-client.h"
+#include "wlr-virtual-pointer-client.h"
+#include "virtual-keyboard-client.h"
+
+#define WIDTH 1280
+#define HEIGHT 720
+#define COLOR 0x0060b040u
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+static pid_t child;
+static char runtime[] = "/tmp/mytop-desktop-test.XXXXXX";
+static void cleanup(void) {
+    if (child > 0) { kill(child, SIGTERM); waitpid(child, NULL, 0); }
+    char path[sizeof(runtime) + 32];
+    snprintf(path, sizeof(path), "%s/wayland-0", runtime); unlink(path);
+    snprintf(path, sizeof(path), "%s/wayland-0.lock", runtime); unlink(path);
+    rmdir(runtime);
+}
+struct client {
+    struct wl_display *display;
+    struct wl_compositor *compositor;
+    struct wl_shm *shm;
+    struct wl_seat *seat;
+    struct wl_output *output;
+    struct xdg_wm_base *shell;
+    struct zwlr_screencopy_manager_v1 *copy;
+    struct zwlr_virtual_pointer_manager_v1 *pointer;
+    struct zwp_virtual_keyboard_manager_v1 *keyboard;
+    uint32_t capabilities;
+};
+static void cap(void *data, struct wl_seat *seat, uint32_t caps) {
+    (void)seat; ((struct client *)data)->capabilities = caps;
+}
+static void seat_name(void *data, struct wl_seat *seat, const char *name) { (void)data; (void)seat; (void)name; }
+static const struct wl_seat_listener seat_listener = {.capabilities=cap,.name=seat_name};
+static void output_geometry(void *d,struct wl_output *o,int32_t x,int32_t y,int32_t pw,int32_t ph,int32_t sp,
+    const char *make,const char *model,int32_t transform) {
+    (void)d;(void)o;(void)x;(void)y;(void)pw;(void)ph;(void)sp;(void)make;(void)model;(void)transform;
+}
+static void output_mode(void *d,struct wl_output *o,uint32_t flags,int32_t w,int32_t h,int32_t hz)
+{(void)d;(void)o;(void)flags;(void)w;(void)h;(void)hz;}
+static const struct wl_output_listener out_listener={.geometry=output_geometry,.mode=output_mode};
+static void shm_format(void *d,struct wl_shm *shm,uint32_t format) {(void)d;(void)shm;(void)format;}
+static const struct wl_shm_listener shm_listener={.format=shm_format};
+static void global(void *data, struct wl_registry *r, uint32_t name, const char *interface, uint32_t version) {
+    struct client *c = data;
+    (void)version;
+#define BIND(field, proto, ver) if (!strcmp(interface, proto##_interface.name)) c->field = wl_registry_bind(r,name,&proto##_interface,ver)
+    BIND(compositor, wl_compositor, 4);
+    else if (!strcmp(interface,wl_shm_interface.name)) {
+        c->shm=wl_registry_bind(r,name,&wl_shm_interface,1);
+        wl_shm_add_listener(c->shm,&shm_listener,c);
+    } else if (!strcmp(interface,wl_output_interface.name)) {
+        c->output=wl_registry_bind(r,name,&wl_output_interface,1);
+        wl_output_add_listener(c->output,&out_listener,c);
+    }
+    else BIND(shell, xdg_wm_base, 1);
+    else BIND(copy, zwlr_screencopy_manager_v1, 1);
+    else BIND(pointer, zwlr_virtual_pointer_manager_v1, 1);
+    else BIND(keyboard, zwp_virtual_keyboard_manager_v1, 1);
+    else if (!strcmp(interface,wl_seat_interface.name)) {
+        c->seat=wl_registry_bind(r,name,&wl_seat_interface,1);
+        wl_seat_add_listener(c->seat,&seat_listener,c);
+    }
+#undef BIND
+}
+static void removed(void *data, struct wl_registry *r, uint32_t name) { (void)data; (void)r; (void)name; }
+static const struct wl_registry_listener registry_listener = {global,removed};
+static void roundtrip(struct client *c) { CHECK(wl_display_roundtrip(c->display)>=0); }
+static void registry(struct client *c) {
+    CHECK(c->display);
+    struct wl_registry *r = wl_display_get_registry(c->display);
+    wl_registry_add_listener(r,&registry_listener,c);
+    roundtrip(c); roundtrip(c);
+    CHECK(c->compositor && c->shm && c->seat && c->output);
+}
+static int backing(size_t size) {
+    int fd=memfd_create("mytop-test",MFD_CLOEXEC);
+    CHECK(fd>=0 && ftruncate(fd,(off_t)size)==0); return fd;
+}
+static struct wl_buffer *buffer(struct client *c, uint32_t format, int width, int height, int stride, void **pixels) {
+    size_t n=(size_t)stride * height; int fd=backing(n);
+    *pixels=mmap(NULL,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0); CHECK(*pixels!=MAP_FAILED);
+    struct wl_shm_pool *pool=wl_shm_create_pool(c->shm,fd,(int)n);
+    struct wl_buffer *buf=wl_shm_pool_create_buffer(pool,0,width,height,stride,format);
+    wl_shm_pool_destroy(pool); close(fd); CHECK(buf); return buf;
+}
+static void ping(void *data, struct xdg_wm_base *shell, uint32_t serial) {
+    (void)data; xdg_wm_base_pong(shell,serial);
+}
+static const struct xdg_wm_base_listener shell_listener={.ping=ping};
+static bool configured;
+static void configured_cb(void *data, struct xdg_surface *surface, uint32_t serial) {
+    (void)data; xdg_surface_ack_configure(surface,serial); configured=true;
+}
+static const struct xdg_surface_listener surface_listener={.configure=configured_cb};
+static void top_config(void *data, struct xdg_toplevel *top, int32_t w, int32_t h, struct wl_array *states) {
+    (void)data;(void)top;(void)w;(void)h;(void)states;
+}
+static void top_close(void *data, struct xdg_toplevel *top) {(void)data;(void)top;}
+static const struct xdg_toplevel_listener top_listener={.configure=top_config,.close=top_close};
+static unsigned presses,releases,clicks;
+static void keymap(void *data, struct wl_keyboard *k, uint32_t format,int32_t fd,uint32_t size) {
+    (void)data;(void)k;(void)format;(void)size;close(fd);
+}
+static void key_enter(void *d,struct wl_keyboard *k,uint32_t s,struct wl_surface *sf,struct wl_array *keys)
+{(void)d;(void)k;(void)s;(void)sf;(void)keys;}
+static void key_leave(void *d,struct wl_keyboard *k,uint32_t s,struct wl_surface *sf)
+{(void)d;(void)k;(void)s;(void)sf;}
+static void key(void *d,struct wl_keyboard *k,uint32_t s,uint32_t t,uint32_t code,uint32_t state) {
+    (void)d;(void)k;(void)s;(void)t;
+    if(code==KEY_A) { if(state==WL_KEYBOARD_KEY_STATE_PRESSED) presses++; else releases++; }
+}
+static void mods(void *d,struct wl_keyboard *k,uint32_t s,uint32_t dep,uint32_t lat,uint32_t lock,uint32_t group)
+{(void)d;(void)k;(void)s;(void)dep;(void)lat;(void)lock;(void)group;}
+static const struct wl_keyboard_listener key_listener={.keymap=keymap,.enter=key_enter,.leave=key_leave,.key=key,.modifiers=mods};
+static void p_enter(void *d,struct wl_pointer *p,uint32_t s,struct wl_surface *sf,wl_fixed_t x,wl_fixed_t y)
+{(void)d;(void)p;(void)s;(void)sf;(void)x;(void)y;}
+static void p_leave(void *d,struct wl_pointer *p,uint32_t s,struct wl_surface *sf)
+{(void)d;(void)p;(void)s;(void)sf;}
+static void p_motion(void *d,struct wl_pointer *p,uint32_t t,wl_fixed_t x,wl_fixed_t y)
+{(void)d;(void)p;(void)t;(void)x;(void)y;}
+static void p_button(void *d,struct wl_pointer *p,uint32_t s,uint32_t t,uint32_t b,uint32_t state)
+{(void)d;(void)p;(void)s;(void)t;if(b==BTN_LEFT && state==WL_POINTER_BUTTON_STATE_PRESSED)clicks++;}
+static void p_axis(void *d,struct wl_pointer *p,uint32_t t,uint32_t a,wl_fixed_t v)
+{(void)d;(void)p;(void)t;(void)a;(void)v;}
+static const struct wl_pointer_listener p_listener={.enter=p_enter,.leave=p_leave,.motion=p_motion,.button=p_button,.axis=p_axis};
+struct frame { struct client *host; uint32_t width,height,stride,format; void *pixels; bool ready,failed; };
+static void frame_buffer(void *d,struct zwlr_screencopy_frame_v1 *f,uint32_t format,uint32_t w,uint32_t h,uint32_t stride) {
+    struct frame *s=d; s->width=w;s->height=h;s->stride=stride;s->format=format;
+    CHECK(w==WIDTH && h==HEIGHT && stride>=w*4);
+    CHECK(format==WL_SHM_FORMAT_XRGB8888 || format==WL_SHM_FORMAT_ARGB8888);
+    struct wl_buffer *b=buffer(s->host,format,w,h,stride,&s->pixels);
+    zwlr_screencopy_frame_v1_copy(f,b);
+}
+static void frame_flags(void *d,struct zwlr_screencopy_frame_v1 *f,uint32_t flags){(void)d;(void)f;(void)flags;}
+static void frame_ready(void *d,struct zwlr_screencopy_frame_v1 *f,uint32_t hi,uint32_t lo,uint32_t ns)
+{(void)f;(void)hi;(void)lo;(void)ns;((struct frame *)d)->ready=true;}
+static void frame_failed(void *d,struct zwlr_screencopy_frame_v1 *f){(void)f;((struct frame *)d)->failed=true;}
+static const struct zwlr_screencopy_frame_v1_listener frame_listener={.buffer=frame_buffer,.flags=frame_flags,.ready=frame_ready,.failed=frame_failed};
+int main(int argc,char **argv) {
+    CHECK(argc==2 && mkdtemp(runtime)); atexit(cleanup); alarm(45);
+    CHECK(setenv("XDG_RUNTIME_DIR",runtime,1)==0 && setenv("HOME",runtime,1)==0 &&
+        setenv("XDG_CONFIG_HOME",runtime,1)==0);
+    unsetenv("WAYLAND_DISPLAY"); unsetenv("WAYLAND_SOCKET"); unsetenv("DISPLAY"); unsetenv("DBUS_SESSION_BUS_ADDRESS");
+    int fd[2]; CHECK(socketpair(AF_UNIX,SOCK_STREAM,0,fd)==0);
+    child=fork(); CHECK(child>=0);
+    if(child==0) {
+        close(fd[0]); prctl(PR_SET_PDEATHSIG,SIGTERM);
+        char arg[32]; snprintf(arg,sizeof(arg),"%d",fd[1]);
+        execl(argv[1],argv[1],"--headless-host-fd",arg,(char *)NULL); _exit(127);
+    }
+    close(fd[1]);
+    struct client host={.display=wl_display_connect_to_fd(fd[0])}; registry(&host);
+    CHECK(host.copy && host.pointer && host.keyboard && !host.shell);
+    struct client guest={.display=wl_display_connect("wayland-0")}; registry(&guest);
+    CHECK(guest.shell && !guest.copy && !guest.pointer && !guest.keyboard);
+    struct zwlr_virtual_pointer_v1 *pointer=zwlr_virtual_pointer_manager_v1_create_virtual_pointer(host.pointer,host.seat);
+    struct zwp_virtual_keyboard_v1 *keyboard=zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(host.keyboard,host.seat);
+    struct xkb_context *ctx=xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    struct xkb_rule_names names={.layout="us"};
+    struct xkb_keymap *map=xkb_keymap_new_from_names(ctx,&names,XKB_KEYMAP_COMPILE_NO_FLAGS);
+    CHECK(map); char *keymap_text=xkb_keymap_get_as_string(map,XKB_KEYMAP_FORMAT_TEXT_V1);
+    CHECK(keymap_text); size_t n=strlen(keymap_text)+1; int keyfd=backing(n);
+    CHECK(write(keyfd,keymap_text,n)==(ssize_t)n);
+    zwp_virtual_keyboard_v1_keymap(keyboard,WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,keyfd,(uint32_t)n);
+    close(keyfd); free(keymap_text); xkb_keymap_unref(map); xkb_context_unref(ctx);
+    roundtrip(&host); roundtrip(&guest);
+    CHECK((guest.capabilities & (WL_SEAT_CAPABILITY_POINTER|WL_SEAT_CAPABILITY_KEYBOARD)) ==
+          (WL_SEAT_CAPABILITY_POINTER|WL_SEAT_CAPABILITY_KEYBOARD));
+    wl_keyboard_add_listener(wl_seat_get_keyboard(guest.seat),&key_listener,NULL);
+    wl_pointer_add_listener(wl_seat_get_pointer(guest.seat),&p_listener,NULL);
+    xdg_wm_base_add_listener(guest.shell,&shell_listener,NULL);
+    struct wl_surface *surface=wl_compositor_create_surface(guest.compositor);
+    struct xdg_surface *xdg=xdg_wm_base_get_xdg_surface(guest.shell,surface);
+    xdg_surface_add_listener(xdg,&surface_listener,NULL);
+    struct xdg_toplevel *top=xdg_surface_get_toplevel(xdg);
+    xdg_toplevel_add_listener(top,&top_listener,NULL); xdg_toplevel_set_fullscreen(top,guest.output);
+    wl_surface_commit(surface);
+    while(!configured) roundtrip(&guest);
+    void *paint; struct wl_buffer *content=buffer(&guest,WL_SHM_FORMAT_XRGB8888,WIDTH,HEIGHT,WIDTH*4,&paint);
+    for(size_t i=0;i<WIDTH*HEIGHT;i++) ((uint32_t *)paint)[i]=COLOR;
+    wl_surface_attach(surface,content,0,0); wl_surface_damage_buffer(surface,0,0,WIDTH,HEIGHT); wl_surface_commit(surface);
+    roundtrip(&guest);
+    bool painted=false;
+    for(int tries=0;tries<20 && !painted;tries++) {
+        struct frame s={.host=&host};
+        struct zwlr_screencopy_frame_v1 *frame=zwlr_screencopy_manager_v1_capture_output(host.copy,0,host.output);
+        zwlr_screencopy_frame_v1_add_listener(frame,&frame_listener,&s);
+        while(!s.ready&&!s.failed) roundtrip(&host);
+        CHECK(s.ready && s.pixels);
+        uint32_t center=((uint32_t *)((char *)s.pixels+(s.height/2)*s.stride))[s.width/2];
+        painted=(center&0xffffff)==COLOR;
+        if(!painted) fprintf(stderr,"capture center %#x expected %#x\n",center&0xffffff,COLOR);
+        munmap(s.pixels,(size_t)s.stride*s.height); zwlr_screencopy_frame_v1_destroy(frame);
+        if(!painted) usleep(50000);
+    }
+    CHECK(painted);
+    zwlr_virtual_pointer_v1_motion_absolute(pointer,1,WIDTH/2,HEIGHT/2,WIDTH,HEIGHT);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    zwlr_virtual_pointer_v1_button(pointer,2,BTN_LEFT,WL_POINTER_BUTTON_STATE_PRESSED);
+    zwlr_virtual_pointer_v1_button(pointer,3,BTN_LEFT,WL_POINTER_BUTTON_STATE_RELEASED);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(&host); roundtrip(&guest);
+    zwp_virtual_keyboard_v1_key(keyboard,4,KEY_A,WL_KEYBOARD_KEY_STATE_PRESSED);
+    zwp_virtual_keyboard_v1_key(keyboard,5,KEY_A,WL_KEYBOARD_KEY_STATE_RELEASED);
+    roundtrip(&host); roundtrip(&guest);
+    CHECK(clicks==1 && presses==1 && releases==1);
+    // Normal applications disconnect before the host withdraws its display.
+    xdg_toplevel_destroy(top); xdg_surface_destroy(xdg); wl_surface_destroy(surface);
+    roundtrip(&guest);
+    wl_display_disconnect(guest.display); roundtrip(&host);
+    wl_display_disconnect(host.display);
+    int status; CHECK(waitpid(child,&status,0)==child); child=0;
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status)!=0);
+    puts("headless compositor rendered the guest and delivered real pointer + keyboard input; guest cannot bind host globals");
+}
