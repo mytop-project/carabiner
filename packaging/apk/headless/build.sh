@@ -6,6 +6,7 @@ test "$(apk --print-arch)" = "$arch"
 grep -Eq '^3\.23\.' /etc/alpine-release
 printf '%s\n' https://dl-cdn.alpinelinux.org/alpine/v3.23/main https://dl-cdn.alpinelinux.org/alpine/v3.23/community > /etc/apk/repositories
 apk add --no-cache alpine-sdk doas
+apk update
 adduser -D builder
 addgroup builder abuild
 mkdir -p /etc/doas.d
