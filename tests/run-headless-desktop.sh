@@ -15,8 +15,9 @@ generate "$protocols/wlr-virtual-pointer-unstable-v1.xml" wlr-virtual-pointer
 generate "$protocols/virtual-keyboard-unstable-v1.xml" virtual-keyboard
 generate "$protocols/wlr-foreign-toplevel-management-unstable-v1.xml" wlr-foreign-toplevel
 generate "$wayland_protocols/staging/ext-data-control/ext-data-control-v1.xml" ext-data-control
+generate protocols/mytop-host-outputs-v1.xml mytop-host-outputs
 cc -std=c11 -Wall -Wextra -Werror -I"$fixture" tests/test_headless_desktop.c \
-    "$fixture/xdg-shell.c" "$fixture/wlr-screencopy.c" "$fixture/wlr-virtual-pointer.c" "$fixture/virtual-keyboard.c" "$fixture/wlr-foreign-toplevel.c" "$fixture/ext-data-control.c" \
+    "$fixture/xdg-shell.c" "$fixture/wlr-screencopy.c" "$fixture/wlr-virtual-pointer.c" "$fixture/virtual-keyboard.c" "$fixture/wlr-foreign-toplevel.c" "$fixture/ext-data-control.c" "$fixture/mytop-host-outputs.c" \
     $(pkg-config --cflags --libs wayland-client xkbcommon) -o "$fixture/test-headless-desktop"
 "$fixture/test-headless-desktop" "$compositor"
 # Same compositor, but the endpoint now crosses an actual SCM_RIGHTS broker

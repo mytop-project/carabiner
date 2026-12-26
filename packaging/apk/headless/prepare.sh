@@ -6,6 +6,7 @@ mkdir -p "$dest"
 test "$(git rev-parse HEAD)" = "${GITHUB_SHA:-$(git rev-parse HEAD)}"
 git merge-base --is-ancestor 83400b888ae1bef53765ae69abdbad92db98ad8d HEAD
 git merge-base --is-ancestor 30b98c518c5ba694c604715298f74afdf0e52db1 HEAD
+git merge-base --is-ancestor f5069fe43a5c4508f72c5439af9c6ae614dcc560 HEAD
 git archive --format=tar.gz --prefix=carabiner/ HEAD > "$dest/carabiner.tar.gz"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

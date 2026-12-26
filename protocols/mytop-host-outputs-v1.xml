@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="mytop_host_outputs_v1">
+  <interface name="mytop_host_outputs_v1" version="1">
+    <description summary="managed virtual outputs on the private host connection">
+      The compositor starts with one output. The host alone can create, resize,
+      move, rotate and remove virtual outputs. Changes use the compositor's
+      normal display arrangement validation. The last active output cannot
+      be removed. No output is created in physical compositor sessions.
+
+      Dimensions are pixels, positions are logical desktop coordinates,
+      scale is expressed in units of 1/120 and transform uses wl_output's
+      transform enum. Refresh is 60 Hz. A result is emitted once per request.
+      After a successful create, match the returned name against wl_output's
+      name event (version 4); registry and output events may arrive separately.
+      A successful configure preserves the output identity. On removal its
+      registry global disappears. Failure does not retain a newly created
+      output or alter existing output geometry.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="create">
+      <arg name="serial" type="uint"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="scale_120" type="uint"/>
+      <arg name="transform" type="uint" enum="wl_output.transform"/>
+    </request>
+    <request name="configure">
+      <arg name="serial" type="uint"/>
+      <arg name="output" type="object" interface="wl_output"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="scale_120" type="uint"/>
+      <arg name="transform" type="uint" enum="wl_output.transform"/>
+    </request>
+    <request name="remove">
+      <arg name="serial" type="uint"/>
+      <arg name="output" type="object" interface="wl_output"/>
+    </request>
+    <event name="result">
+      <arg name="serial" type="uint"/>
+      <arg name="success" type="uint"/>
+      <arg name="name" type="string"/>
+      <arg name="reason" type="string"/>
+    </event>
+  </interface>
+</protocol>
