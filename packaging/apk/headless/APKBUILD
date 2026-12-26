@@ -1,6 +1,6 @@
 pkgname=mytop-compositor-headless
 pkgver=0.1.0_git20261226
-pkgrel=1
+pkgrel=2
 pkgdesc="Carabiner compositor and private hosted endpoint receiver"
 url="https://github.com/mytop-project/carabiner"
 arch="x86_64 aarch64"
@@ -30,12 +30,15 @@ build() {
 	meson setup build --prefix=/usr --buildtype=release \
 		-Dwlroots_source_dir="$srcdir/wlroots" \
 		-Dlaunch_icon_helper=disabled -Ddecoration_helper=disabled
-	meson compile -C build mytop-compositor mytop-host-attach
+	meson compile -C build mytop-compositor mytop-host-attach test-output-management
 }
 check() {
 	test -x build/mytop-compositor
 	test -x build/mytop-host-attach
 	python3 tests/test_host_broker.py "$builddir/build/mytop-host-attach"
+	# Genuine wlroots policy regression; no skipped test accepted.
+	meson test -C build output-management --print-errorlogs
+	grep -Fq "output management: all checks passed" build/meson-logs/testlog.txt
 }
 package() {
 	install -Dm755 build/mytop-compositor "$pkgdir/usr/bin/mytop-compositor"

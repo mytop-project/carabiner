@@ -334,6 +334,18 @@ foreach name : ['kde-blur', 'kde-contrast']
     command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
   )
 endforeach
+host_outputs_header = custom_target(
+  'host-outputs-header',
+  input: files('protocols/mytop-host-outputs-v1.xml'),
+  output: 'mytop-host-outputs-v1-server-protocol.h',
+  command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+host_outputs_code = custom_target(
+  'host-outputs-code',
+  input: files('protocols/mytop-host-outputs-v1.xml'),
+  output: 'mytop-host-outputs-v1-protocol.c',
+  command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
 # The accessibility pass (zoom, invert, colour correction) draws with GLES through wlroots' GLES2 renderer.
 egl = dependency('egl', required: false)
 glesv2 = dependency('glesv2', required: false)
@@ -368,7 +380,7 @@ executable(
    'keyboard_avoid.c',
    'input_panel_place.c',
    'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c', 'effects_gl.c', 'blur.c',
-   effects_protocol_sources,
+   effects_protocol_sources, host_outputs_header, host_outputs_code,
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
    foreign_toplevel_code, output_order_header, output_order_code,
    portal_indicator_header, portal_indicator_code, shell_lock_header, shell_lock_code] + protocol_headers

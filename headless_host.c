@@ -9,7 +9,7 @@
 
 struct headless_host {
     struct wl_client *client;
-    struct wl_global *privileged[5];
+    struct wl_global *privileged[6];
     size_t count;
     struct wl_listener destroy;
     void (*disconnected)(void *);
@@ -33,7 +33,7 @@ struct headless_host *headless_host_create(struct wl_display *display, int fd,
     socklen_t peer_size = sizeof(peer);
     int type;
     socklen_t type_size = sizeof(type);
-    if (!display || !privileged || count == 0 || count > 5 || getpeername(fd, (struct sockaddr *)&peer, &peer_size) < 0
+    if (!display || !privileged || count == 0 || count > sizeof(((struct headless_host *)0)->privileged) / sizeof(struct wl_global *) || getpeername(fd, (struct sockaddr *)&peer, &peer_size) < 0
             || peer.ss_family != AF_UNIX
             || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) < 0
             || type != SOCK_STREAM
@@ -85,6 +85,10 @@ bool headless_host_filter_global(const struct headless_host *host,
 
 bool headless_host_admitted(const struct headless_host *host) {
     return host && host->client && !host->closing;
+}
+
+bool headless_host_is_client(const struct headless_host *host, const struct wl_client *client) {
+    return headless_host_admitted(host) && client == host->client;
 }
 
 void headless_host_revoke(struct headless_host *host) {

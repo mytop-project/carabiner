@@ -22,10 +22,10 @@ cp "$key" /etc/apk/keys/
 su builder -c 'cd /home/builder/qualification/mytop-compositor-headless && abuild checksum && REPODEST=/home/builder/packages abuild -r'
 repo="/home/builder/packages/qualification/$arch"
 test -f "$repo/APKINDEX.tar.gz"
-test -f "$repo/mytop-compositor-headless-0.1.0_git20261226-r1.apk"
+test -f "$repo/mytop-compositor-headless-0.1.0_git20261226-r2.apk"
 mkdir -p "$out/$arch"
-cp "$repo/APKINDEX.tar.gz" "$repo/mytop-compositor-headless-0.1.0_git20261226-r1.apk" "$out/$arch/"
+cp "$repo/APKINDEX.tar.gz" "$repo/mytop-compositor-headless-0.1.0_git20261226-r2.apk" "$out/$arch/"
 cp "$key" "$out/$arch/"
-apk verify --keys-dir /etc/apk/keys "$out/$arch/mytop-compositor-headless-0.1.0_git20261226-r1.apk"
+apk verify --keys-dir /etc/apk/keys "$out/$arch/mytop-compositor-headless-0.1.0_git20261226-r2.apk"
 cp "$in/SOURCE-COMMIT" "$in/SOURCE-SHA256SUMS" "$out/$arch/"
 (cd "$out/$arch" && sha256sum *.apk APKINDEX.tar.gz *.rsa.pub SOURCE-* > SHA256SUMS)

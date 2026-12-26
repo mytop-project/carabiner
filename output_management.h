@@ -99,6 +99,8 @@ struct output_management_request {
     char name[64];
     bool has_enable, enable;
     bool has_mode;
+    // Native-only: permit a new mode on a virtual headless connector, not a physical output.
+    bool custom_mode;
     int32_t mode_width, mode_height, mode_refresh;
     bool has_transform;
     int32_t transform;
