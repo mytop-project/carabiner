@@ -27,6 +27,7 @@
 #include "virtual-keyboard-client.h"
 #include "wlr-foreign-toplevel-client.h"
 #include "ext-data-control-client.h"
+#include "mytop-host-outputs-client.h"
 
 #define WIDTH 1280
 #define HEIGHT 720
@@ -42,12 +43,25 @@ static void cleanup(void) {
     snprintf(path, sizeof(path), "%s/broker", runtime); unlink(path);
     rmdir(runtime);
 }
+struct test_output {
+    struct wl_output *object;
+    uint32_t global;
+    bool removed;
+    int32_t width,height,transform;
+    char name[64];
+};
 struct client {
     struct wl_display *display;
     struct wl_compositor *compositor;
     struct wl_shm *shm;
     struct wl_seat *seat;
     struct wl_output *output;
+    struct test_output outputs[16];
+    size_t output_count;
+    struct mytop_host_outputs_v1 *host_outputs;
+    uint32_t result_serial;
+    bool result_success;
+    char result_name[64], result_reason[160];
     struct xdg_wm_base *shell;
     struct zwlr_screencopy_manager_v1 *copy;
     struct zwlr_virtual_pointer_manager_v1 *pointer;
@@ -64,11 +78,30 @@ static void seat_name(void *data, struct wl_seat *seat, const char *name) { (voi
 static const struct wl_seat_listener seat_listener = {.capabilities=cap,.name=seat_name};
 static void output_geometry(void *d,struct wl_output *o,int32_t x,int32_t y,int32_t pw,int32_t ph,int32_t sp,
     const char *make,const char *model,int32_t transform) {
-    (void)d;(void)o;(void)x;(void)y;(void)pw;(void)ph;(void)sp;(void)make;(void)model;(void)transform;
+    (void)o;(void)x;(void)y;(void)pw;(void)ph;(void)sp;(void)make;(void)model;
+    ((struct test_output *)d)->transform=transform;
 }
-static void output_mode(void *d,struct wl_output *o,uint32_t flags,int32_t w,int32_t h,int32_t hz)
-{(void)d;(void)o;(void)flags;(void)w;(void)h;(void)hz;}
-static const struct wl_output_listener out_listener={.geometry=output_geometry,.mode=output_mode};
+static void output_mode(void *d,struct wl_output *o,uint32_t flags,int32_t w,int32_t h,int32_t hz) {
+    (void)o;(void)hz;
+    struct test_output *output=d;
+    if(flags & WL_OUTPUT_MODE_CURRENT) {output->width=w;output->height=h;}
+}
+static void output_done(void *d,struct wl_output *o) {(void)d;(void)o;}
+static void output_scale(void *d,struct wl_output *o,int32_t s) {(void)d;(void)o;(void)s;}
+static void output_name(void *d,struct wl_output *o,const char *name) {
+    (void)o; snprintf(((struct test_output *)d)->name,64,"%s",name);
+}
+static void output_description(void *d,struct wl_output *o,const char *s) {(void)d;(void)o;(void)s;}
+static const struct wl_output_listener out_listener={.geometry=output_geometry,.mode=output_mode,
+    .done=output_done,.scale=output_scale,.name=output_name,.description=output_description};
+static void host_output_result(void *d,struct mytop_host_outputs_v1 *manager,
+    uint32_t serial,uint32_t success,const char *name,const char *reason) {
+    (void)manager;
+    struct client *c=d; c->result_serial=serial; c->result_success=success!=0;
+    snprintf(c->result_name,sizeof(c->result_name),"%s",name);
+    snprintf(c->result_reason,sizeof(c->result_reason),"%s",reason);
+}
+static const struct mytop_host_outputs_v1_listener host_output_listener={.result=host_output_result};
 static void shm_format(void *d,struct wl_shm *shm,uint32_t format) {(void)d;(void)shm;(void)format;}
 static const struct wl_shm_listener shm_listener={.format=shm_format};
 static void global(void *data, struct wl_registry *r, uint32_t name, const char *interface, uint32_t version) {
@@ -80,8 +113,12 @@ static void global(void *data, struct wl_registry *r, uint32_t name, const char 
         c->shm=wl_registry_bind(r,name,&wl_shm_interface,1);
         wl_shm_add_listener(c->shm,&shm_listener,c);
     } else if (!strcmp(interface,wl_output_interface.name)) {
-        c->output=wl_registry_bind(r,name,&wl_output_interface,1);
-        wl_output_add_listener(c->output,&out_listener,c);
+        CHECK(c->output_count < 16 && version >= 4);
+        struct test_output *output=&c->outputs[c->output_count++];
+        output->global=name;
+        output->object=wl_registry_bind(r,name,&wl_output_interface,4);
+        wl_output_add_listener(output->object,&out_listener,output);
+        if(!c->output) c->output=output->object;
     }
     else BIND(shell, xdg_wm_base, 1);
     else BIND(copy, zwlr_screencopy_manager_v1, 1);
@@ -90,13 +127,21 @@ static void global(void *data, struct wl_registry *r, uint32_t name, const char 
     else BIND(taskbar, zwlr_foreign_toplevel_manager_v1, 1);
     else BIND(clipboard, ext_data_control_manager_v1, 1);
     else BIND(data_manager, wl_data_device_manager, 1);
+    else if (!strcmp(interface,mytop_host_outputs_v1_interface.name)) {
+        c->host_outputs=wl_registry_bind(r,name,&mytop_host_outputs_v1_interface,1);
+        mytop_host_outputs_v1_add_listener(c->host_outputs,&host_output_listener,c);
+    }
     else if (!strcmp(interface,wl_seat_interface.name)) {
         c->seat=wl_registry_bind(r,name,&wl_seat_interface,1);
         wl_seat_add_listener(c->seat,&seat_listener,c);
     }
 #undef BIND
 }
-static void removed(void *data, struct wl_registry *r, uint32_t name) { (void)data; (void)r; (void)name; }
+static void removed(void *data, struct wl_registry *r, uint32_t name) {
+    (void)r;
+    struct client *c=data;
+    for(size_t i=0;i<c->output_count;i++) if(c->outputs[i].global==name) c->outputs[i].removed=true;
+}
 static const struct wl_registry_listener registry_listener = {global,removed};
 static void roundtrip(struct client *c) { CHECK(wl_display_roundtrip(c->display)>=0); }
 static void registry(struct client *c) {
@@ -264,12 +309,12 @@ int main(int argc,char **argv) {
     }
     close(fd[1]);
     struct client host={.display=wl_display_connect_to_fd(fd[0])}; registry(&host);
-    CHECK(host.copy && host.pointer && host.keyboard && host.taskbar && host.clipboard && !host.shell);
+    CHECK(host.copy && host.pointer && host.keyboard && host.taskbar && host.clipboard && host.host_outputs && !host.shell);
     zwlr_foreign_toplevel_manager_v1_add_listener(host.taskbar,&task_manager_listener,NULL);
     struct ext_data_control_device_v1 *host_clipboard=ext_data_control_manager_v1_get_data_device(host.clipboard,host.seat);
     ext_data_control_device_v1_add_listener(host_clipboard,&ext_listener,NULL);
     struct client guest={.display=wl_display_connect("wayland-0")}; registry(&guest);
-    CHECK(guest.shell && guest.data_manager && !guest.copy && !guest.pointer && !guest.keyboard && !guest.taskbar && !guest.clipboard);
+    CHECK(guest.shell && guest.data_manager && !guest.copy && !guest.pointer && !guest.keyboard && !guest.taskbar && !guest.clipboard && !guest.host_outputs);
     wl_data_device_add_listener(wl_data_device_manager_get_data_device(guest.data_manager,guest.seat),&data_listener,NULL);
     struct zwlr_virtual_pointer_v1 *pointer=zwlr_virtual_pointer_manager_v1_create_virtual_pointer(host.pointer,host.seat);
     struct zwp_virtual_keyboard_v1 *keyboard=zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(host.keyboard,host.seat);
@@ -339,9 +384,56 @@ int main(int argc,char **argv) {
     // Normal applications disconnect before the host withdraws its display.
     xdg_toplevel_destroy(top); xdg_surface_destroy(xdg); wl_surface_destroy(surface);
     roundtrip(&guest);
+
+    // Dynamic outputs are real registry connectors, not a fake second view of
+    // the original framebuffer. Test refusal and lifecycle over the same FD.
+    CHECK(host.output_count==1 && guest.output_count==1);
+    struct test_output *primary=&host.outputs[0];
+    CHECK(primary->name[0] && primary->width==WIDTH && primary->height==HEIGHT);
+    mytop_host_outputs_v1_remove(host.host_outputs,10,primary->object);
+    roundtrip(&host); roundtrip(&guest);
+    CHECK(host.result_serial==10 && !host.result_success && !primary->removed);
+    CHECK(guest.output_count==1 && !guest.outputs[0].removed);
+    mytop_host_outputs_v1_create(host.host_outputs,11,0,600,1280,0,120,0);
+    roundtrip(&host); roundtrip(&guest);
+    CHECK(host.result_serial==11 && !host.result_success && host.output_count==1 && guest.output_count==1);
+    mytop_host_outputs_v1_configure(host.host_outputs,12,primary->object,960,540,0,0,120,0);
+    roundtrip(&host); roundtrip(&host); roundtrip(&guest);
+    CHECK(host.result_serial==12 && host.result_success && !strcmp(host.result_name,primary->name));
+    CHECK(primary->width==960 && primary->height==540);
+    CHECK(guest.outputs[0].width==960 && guest.outputs[0].height==540);
+    mytop_host_outputs_v1_configure(host.host_outputs,13,primary->object,50000,540,0,0,120,0);
+    roundtrip(&host); roundtrip(&guest);
+    CHECK(host.result_serial==13 && !host.result_success && primary->width==960);
+    mytop_host_outputs_v1_create(host.host_outputs,14,800,600,960,0,120,0);
+    roundtrip(&host); roundtrip(&host); roundtrip(&guest); roundtrip(&guest);
+    CHECK(host.result_serial==14 && host.result_success && host.output_count==2 && guest.output_count==2);
+    struct test_output *secondary=&host.outputs[1];
+    CHECK(secondary->name[0] && strcmp(primary->name,secondary->name));
+    CHECK(!strcmp(host.result_name,secondary->name) && !strcmp(guest.outputs[1].name,secondary->name));
+    CHECK(secondary->width==800 && secondary->height==600);
+    struct frame secondary_frame={.host=&host};
+    struct zwlr_screencopy_frame_v1 *secondary_capture=zwlr_screencopy_manager_v1_capture_output(host.copy,0,secondary->object);
+    zwlr_screencopy_frame_v1_add_listener(secondary_capture,&frame_listener,&secondary_frame);
+    while(!secondary_frame.ready&&!secondary_frame.failed) roundtrip(&host);
+    CHECK(secondary_frame.ready && secondary_frame.pixels && secondary_frame.width==800 && secondary_frame.height==600);
+    munmap(secondary_frame.pixels,(size_t)secondary_frame.stride*secondary_frame.height);
+    zwlr_screencopy_frame_v1_destroy(secondary_capture);
+    mytop_host_outputs_v1_configure(host.host_outputs,15,secondary->object,640,480,960,0,120,WL_OUTPUT_TRANSFORM_90);
+    roundtrip(&host); roundtrip(&host); roundtrip(&guest);
+    CHECK(host.result_serial==15 && host.result_success && secondary->width==640 && secondary->height==480);
+    CHECK(secondary->transform==WL_OUTPUT_TRANSFORM_90);
+    mytop_host_outputs_v1_remove(host.host_outputs,16,secondary->object);
+    roundtrip(&host); roundtrip(&guest);
+    CHECK(host.result_serial==16 && host.result_success && secondary->removed && guest.outputs[1].removed);
+    CHECK(!primary->removed && primary->width==960);
+    // A stale wl_output must not target a different output or crash the host.
+    mytop_host_outputs_v1_remove(host.host_outputs,17,secondary->object);
+    roundtrip(&host);
+    CHECK(host.result_serial==17 && !host.result_success && !primary->removed);
     wl_display_disconnect(guest.display); roundtrip(&host);
     wl_display_disconnect(host.display);
     int status; CHECK(waitpid(child,&status,0)==child); child=0;
     CHECK(WIFEXITED(status) && WEXITSTATUS(status)!=0);
-    puts("headless compositor rendered the guest and delivered real pointer + keyboard input; guest cannot bind host globals; private taskbar and clipboard passed");
+    puts("headless compositor rendered the guest and delivered real pointer + keyboard input; guest cannot bind host globals; private taskbar, clipboard and dynamic virtual outputs passed");
 }

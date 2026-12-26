@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <wlr/backend/headless.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/util/box.h>
@@ -91,7 +92,7 @@ struct om_change {
     struct wl_list link;
     uint64_t serial;
     bool has_enable, enable;
-    bool has_mode;
+    bool has_mode, custom_mode;
     int32_t mode_width, mode_height, mode_refresh;
     bool has_transform;
     int32_t transform;
@@ -813,17 +814,20 @@ static bool plan_change(struct output_management *om, struct om_change *change, 
     plan->mode = wlr->current_mode;
     if (change->has_mode) {
         struct om_mode *mode = mode_find(output, change->mode_width, change->mode_height, change->mode_refresh);
-        if (!mode) {
+        if (!mode && (!change->custom_mode || !wlr_output_is_headless(wlr)
+                || change->mode_width < 64 || change->mode_width > 4096
+                || change->mode_height < 64 || change->mode_height > 4096
+                || change->mode_refresh != 60000)) {
             fail_reason(reason, reason_size, "%s has no %dx%d@%d mode", wlr->name,
                 change->mode_width, change->mode_height, change->mode_refresh);
             return false;
         }
-        plan->mode = mode->handle;
-        plan->width = mode->width;
-        plan->height = mode->height;
-        plan->refresh = mode->refresh;
-        plan->mode_change = mode->handle ? mode->handle != wlr->current_mode
-            : (mode->width != wlr->width || mode->height != wlr->height || mode->refresh != wlr->refresh);
+        plan->mode = mode ? mode->handle : NULL;
+        plan->width = mode ? mode->width : change->mode_width;
+        plan->height = mode ? mode->height : change->mode_height;
+        plan->refresh = mode ? mode->refresh : change->mode_refresh;
+        plan->mode_change = plan->mode ? plan->mode != wlr->current_mode
+            : (plan->width != wlr->width || plan->height != wlr->height || plan->refresh != wlr->refresh);
     }
     plan->position_change = change->has_position;
     plan->x = change->has_position ? change->x : plan->old_x;
@@ -1601,6 +1605,7 @@ bool output_management_apply_requests(struct output_management *om,
         change->has_enable = request->has_enable;
         change->enable = request->enable;
         change->has_mode = request->has_mode;
+        change->custom_mode = request->custom_mode;
         change->mode_width = request->mode_width;
         change->mode_height = request->mode_height;
         change->mode_refresh = request->mode_refresh;

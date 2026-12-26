@@ -974,6 +974,43 @@ static void test_lavender_api(void) {
     CHECK(seen.fake_scale > 0.99f && seen.fake_scale < 1.01f);
 }
 
+static void test_virtual_native_modes(void) {
+    struct wlr_output *virtual = NULL;
+    for (size_t i = 0; i < fixture.output_count; i++) {
+        if (fixture.outputs[i]->enabled && wlr_output_is_headless(fixture.outputs[i])) {
+            virtual = fixture.outputs[i];
+            break;
+        }
+    }
+    REQUIRE(virtual != NULL);
+    struct output_management_request before[8];
+    size_t before_count = output_management_capture(fixture.management, before, 8);
+    struct output_management_request change[2] = {{
+        .has_mode = true, .custom_mode = true, .mode_width = 1024, .mode_height = 768,
+        .mode_refresh = 60000, .has_position = true, .x = 120, .y = 160,
+    }, {
+        .has_mode = true, .custom_mode = true, .mode_width = 1024, .mode_height = 768, .mode_refresh = 60000,
+    }};
+    snprintf(change[0].name, sizeof(change[0].name), "%s", virtual->name);
+    snprintf(change[1].name, sizeof(change[1].name), "FAKE-1");
+    int width = virtual->width, height = virtual->height;
+    char reason[160] = "";
+    // A physical connector cannot invent a mode, even in a native request.
+    // The first virtual connector must remain untouched if either is refused.
+    CHECK(!output_management_apply_requests(fixture.management, change, 2, reason, sizeof(reason)));
+    CHECK(virtual->width == width && virtual->height == height);
+    change[0].custom_mode = false;
+    CHECK(!output_management_apply_requests(fixture.management, change, 1, reason, sizeof(reason)));
+    change[0].custom_mode = true;
+    CHECK(output_management_apply_requests(fixture.management, change, 1, reason, sizeof(reason)));
+    CHECK(virtual->width == 1024 && virtual->height == 768);
+    const struct wlr_output_layout_output *placed = wlr_output_layout_get(fixture.layout, virtual);
+    REQUIRE(placed);
+    CHECK(placed->x == 120 && placed->y == 160);
+    CHECK(output_management_apply_requests(fixture.management, before, before_count, reason, sizeof(reason)));
+    CHECK(virtual->width == width && virtual->height == height);
+}
+
 int main(void) {
     wlr_log_init(WLR_SILENT, NULL);
     fixture.display = wl_display_create();
@@ -1027,6 +1064,7 @@ int main(void) {
     test_priority(writer);
     test_locked_session(writer);
     test_lavender_api();
+    test_virtual_native_modes();
     test_hotplug(writer, reader, stranger);
     test_registry_stop(reader);
     test_already_applied();

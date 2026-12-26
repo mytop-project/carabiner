@@ -87,6 +87,7 @@
 
 #include "output_config.h"
 #include "headless_host.h"
+#include "mytop-host-outputs-v1-server-protocol.h"
 #include "output_management.h"
 #include "output_setups.h"
 #include "battery_guard.h"
@@ -541,6 +542,9 @@ struct server {
     bool hosted_headless;
     int headless_host_fd;
     struct headless_host *headless_host;
+    struct wlr_backend *headless_backend;
+    struct wl_global *host_outputs;
+    bool host_creating_output;
     struct wlr_screencopy_manager_v1 *host_screencopy;
     struct wlr_virtual_pointer_manager_v1 *host_pointer;
     struct wlr_virtual_keyboard_manager_v1 *host_keyboard;
@@ -2007,6 +2011,9 @@ static void new_output(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_output);
     struct wlr_output *handle = data;
     output_management_add_output(server->output_management, handle);
+    // A newly requested virtual connector starts disabled. Only the shared
+    // arrangement transaction may enable and advertise it to clients.
+    if (server->host_creating_output) return;
     const struct output_settings *settings = output_config_lookup(server->output_config, handle->name);
     if (settings && settings->disabled) {
         if (handle->enabled && !configure_output(handle, false, server->output_scale, NULL)) {
@@ -2026,6 +2033,139 @@ static void new_output(struct wl_listener *listener, void *data) {
 // Only the private desktop shell connection may read or change the display
 // arrangement. Every other client, including guests and capture clients, sees
 // neither global.
+
+// The authenticated host owns the virtual desktop's presentation geometry.
+// Real connector discovery and the KDE/Lavender display API are unchanged.
+#define HOST_OUTPUT_MAX 4
+#define HOST_OUTPUT_PIXELS_MAX (16LL * 1024 * 1024)
+
+static bool host_output_admitted(struct server *server, struct wl_client *client) {
+    return server->hosted_headless && !server->locked &&
+        headless_host_is_client(server->headless_host, client);
+}
+
+static bool host_output_geometry_valid(struct server *server, const struct wlr_output *current,
+        int32_t width, int32_t height, int32_t x, int32_t y, uint32_t scale, uint32_t transform) {
+    if (width < 64 || width > 4096 || height < 64 || height > 4096 ||
+            x < -16384 || x > 16384 || y < -16384 || y > 16384 ||
+            scale < 120 || scale > 480 || transform > WL_OUTPUT_TRANSFORM_FLIPPED_270) return false;
+    int64_t pixels = (int64_t)width * height;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (output->handle != current && output->handle->enabled)
+            pixels += (int64_t)output->handle->width * output->handle->height;
+    }
+    return pixels <= HOST_OUTPUT_PIXELS_MAX;
+}
+
+static bool host_output_configure(struct server *server, struct wlr_output *output,
+        int32_t width, int32_t height, int32_t x, int32_t y, uint32_t scale, uint32_t transform,
+        char *reason, size_t reason_size) {
+    struct output_management_request request = {
+        .has_enable = true, .enable = true,
+        .has_mode = true, .custom_mode = true, .mode_width = width, .mode_height = height, .mode_refresh = 60000,
+        .has_position = true, .x = x, .y = y, .has_scale = true, .scale = (double)scale / 120.0,
+        .has_transform = true, .transform = (int32_t)transform,
+    };
+    snprintf(request.name, sizeof(request.name), "%s", output->name);
+    return output_management_apply_requests(server->output_management, &request, 1, reason, reason_size);
+}
+
+static struct wlr_output *host_output_from_resource(struct server *server, struct wl_resource *resource) {
+    struct wlr_output *output = wlr_output_from_resource(resource);
+    return output && wlr_output_is_headless(output) && output_for(server, output) ? output : NULL;
+}
+
+static void host_outputs_create(struct wl_client *client, struct wl_resource *resource, uint32_t serial,
+        int32_t width, int32_t height, int32_t x, int32_t y, uint32_t scale, uint32_t transform) {
+    struct server *server = wl_resource_get_user_data(resource);
+    char reason[160] = "";
+    char name[64] = "";
+    bool success = false;
+    if (!host_output_admitted(server, client)) {
+        snprintf(reason, sizeof(reason), "Host output control is unavailable");
+    } else if (wl_list_length(&server->outputs) >= HOST_OUTPUT_MAX ||
+            !host_output_geometry_valid(server, NULL, width, height, x, y, scale, transform)) {
+        snprintf(reason, sizeof(reason), "Virtual display limit or invalid geometry");
+    } else {
+        server->host_creating_output = true;
+        struct wlr_output *output = wlr_headless_add_output(server->headless_backend, width, height);
+        server->host_creating_output = false;
+        if (output) {
+            success = host_output_configure(server, output, width, height, x, y, scale, transform,
+                reason, sizeof(reason));
+            if (success) snprintf(name, sizeof(name), "%s", output->name);
+            else wlr_output_destroy(output);
+        } else {
+            snprintf(reason, sizeof(reason), "Could not create a virtual display");
+        }
+    }
+    mytop_host_outputs_v1_send_result(resource, serial, success, name, reason);
+}
+
+static void host_outputs_configure(struct wl_client *client, struct wl_resource *resource, uint32_t serial,
+        struct wl_resource *output_resource, int32_t width, int32_t height, int32_t x, int32_t y,
+        uint32_t scale, uint32_t transform) {
+    struct server *server = wl_resource_get_user_data(resource);
+    struct wlr_output *output = host_output_from_resource(server, output_resource);
+    char reason[160] = "";
+    bool success = false;
+    if (!host_output_admitted(server, client) || !output) {
+        snprintf(reason, sizeof(reason), "Host output is unavailable");
+    } else if (!host_output_geometry_valid(server, output, width, height, x, y, scale, transform)) {
+        snprintf(reason, sizeof(reason), "Invalid virtual display geometry");
+    } else {
+        success = host_output_configure(server, output, width, height, x, y, scale, transform,
+            reason, sizeof(reason));
+    }
+    mytop_host_outputs_v1_send_result(resource, serial, success, output ? output->name : "", reason);
+}
+
+static void host_outputs_remove(struct wl_client *client, struct wl_resource *resource, uint32_t serial,
+        struct wl_resource *output_resource) {
+    struct server *server = wl_resource_get_user_data(resource);
+    struct wlr_output *output = host_output_from_resource(server, output_resource);
+    char reason[160] = "", name[64] = "";
+    bool success = false;
+    if (!host_output_admitted(server, client) || !output) {
+        snprintf(reason, sizeof(reason), "Host output is unavailable");
+    } else {
+        struct output_management_request request = {.has_enable = true, .enable = false};
+        snprintf(request.name, sizeof(request.name), "%s", output->name);
+        snprintf(name, sizeof(name), "%s", output->name);
+        // The shared arrangement operation refuses to disable the final output.
+        success = output_management_apply_requests(server->output_management, &request, 1, reason, sizeof(reason));
+        if (success) wlr_output_destroy(output);
+    }
+    mytop_host_outputs_v1_send_result(resource, serial, success, name, reason);
+}
+
+static void host_outputs_destroy(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct mytop_host_outputs_v1_interface host_outputs_impl = {
+    .destroy = host_outputs_destroy,
+    .create = host_outputs_create,
+    .configure = host_outputs_configure,
+    .remove = host_outputs_remove,
+};
+
+static void bind_host_outputs(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct server *server = data;
+    struct wl_resource *resource = wl_resource_create(client, &mytop_host_outputs_v1_interface, version, id);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    if (!host_output_admitted(server, client)) {
+        wl_resource_post_error(resource, 0, "Private host output control required");
+        return;
+    }
+    wl_resource_set_implementation(resource, &host_outputs_impl, server, NULL);
+}
+
 static enum output_management_tier output_management_tier_of(void *data, const struct wl_client *client) {
     const struct server *server = data;
     if (server->panel_client && client == server->panel_client) {
@@ -10914,6 +11054,7 @@ static bool compartment_view_global(const struct wl_global *global) {
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
+    if (!server->headless_host && global == server->host_outputs) return false;
     if (!server->headless_host && ((server->host_screencopy && global == server->host_screencopy->global)
             || (server->host_pointer && global == server->host_pointer->global)
             || (server->host_keyboard && global == server->host_keyboard->global))) return false;
@@ -13522,6 +13663,7 @@ int main(int argc, char *argv[]) {
     if (!backend) {
         goto cleanup;
     }
+    if (server.hosted_headless) server.headless_backend = backend;
     server.renderer = wlr_renderer_autocreate(backend);
     if (!server.renderer || !wlr_renderer_init_wl_display(server.renderer, server.display)) {
         goto cleanup;
@@ -13599,8 +13741,11 @@ int main(int argc, char *argv[]) {
             || !(server.output_manager = wlr_xdg_output_manager_v1_create(server.display, server.layout))) {
         goto cleanup;
     }
-    server.output_config = output_config_load();
-    setups_load(&server);
+    // Hosted arrangements belong to the local host, not physical display profiles.
+    if (!server.hosted_headless) {
+        server.output_config = output_config_load();
+        setups_load(&server);
+    }
     {
         const struct dpms_host dpms_host = {dpms_lookup, dpms_supported, dpms_is_on, dpms_request, &server};
         server.dpms = dpms_create(server.display, &dpms_host);
@@ -13905,14 +14050,16 @@ int main(int argc, char *argv[]) {
         server.taskbar = wlr_foreign_toplevel_manager_v1_create(server.display);
         struct wlr_ext_data_control_manager_v1 *host_data_control =
             wlr_ext_data_control_manager_v1_create(server.display, 1);
+        server.host_outputs = wl_global_create(server.display, &mytop_host_outputs_v1_interface,
+            1, &server, bind_host_outputs);
         if (!server.host_screencopy || !server.host_pointer || !server.host_keyboard ||
-            !server.taskbar || !host_data_control) goto cleanup;
+            !server.taskbar || !host_data_control || !server.host_outputs) goto cleanup;
         server.ext_data_control_global = host_data_control->global;
         listen_wayland(&server.host_pointer->events.new_virtual_pointer, &server.new_host_pointer, new_host_pointer);
         listen_wayland(&server.host_keyboard->events.new_virtual_keyboard, &server.new_host_keyboard, new_host_keyboard);
         struct wl_global *const privileged[] = {server.host_screencopy->global,
             server.host_pointer->global, server.host_keyboard->global,
-            server.taskbar->global, server.ext_data_control_global};
+            server.taskbar->global, server.ext_data_control_global, server.host_outputs};
         const int fd = server.headless_host_fd;
         server.headless_host_fd = -1;
         server.headless_host = headless_host_create(server.display, fd, privileged, sizeof(privileged) / sizeof(privileged[0]),
@@ -14099,6 +14246,8 @@ cleanup:
     // process signals to guest applications on the public socket.
     headless_host_destroy(server.headless_host);
     server.headless_host = NULL;
+    if (server.host_outputs) wl_global_destroy(server.host_outputs);
+    server.host_outputs = NULL;
     if (server.headless_host_fd >= 0) close(server.headless_host_fd);
     if (server.compartment_requests) wl_event_source_remove(server.compartment_requests);
     for (size_t i = 0; i < MAX_COMPARTMENT_VIEWS; i++) {
