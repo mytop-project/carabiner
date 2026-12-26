@@ -9,7 +9,8 @@
 
 struct headless_host {
     struct wl_client *client;
-    struct wl_global *capture;
+    struct wl_global *privileged[3];
+    size_t count;
     struct wl_listener destroy;
     void (*disconnected)(void *);
     void *data;
@@ -25,20 +26,23 @@ static void client_destroyed(struct wl_listener *listener, void *data) {
 }
 
 struct headless_host *headless_host_create(struct wl_display *display, int fd,
-        struct wl_global *capture, void (*disconnected)(void *), void *data) {
+        struct wl_global *const *privileged, size_t count, void (*disconnected)(void *), void *data) {
     /* fd ownership is transferred for every candidate descriptor >= 3. */
     if (fd < 3) return NULL;
     struct sockaddr_storage peer;
     socklen_t peer_size = sizeof(peer);
     int type;
     socklen_t type_size = sizeof(type);
-    if (!display || !capture || getpeername(fd, (struct sockaddr *)&peer, &peer_size) < 0
+    if (!display || !privileged || count == 0 || count > 3 || getpeername(fd, (struct sockaddr *)&peer, &peer_size) < 0
             || peer.ss_family != AF_UNIX
             || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) < 0
             || type != SOCK_STREAM
             || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
         close(fd);
         return NULL;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (!privileged[i]) { close(fd); return NULL; }
     }
     struct headless_host *host = calloc(1, sizeof(*host));
     if (!host) {
@@ -51,7 +55,8 @@ struct headless_host *headless_host_create(struct wl_display *display, int fd,
         free(host);
         return NULL;
     }
-    host->capture = capture;
+    host->count = count;
+    for (size_t i = 0; i < count; i++) host->privileged[i] = privileged[i];
     host->disconnected = disconnected;
     host->data = data;
     host->destroy.notify = client_destroyed;
@@ -64,9 +69,11 @@ bool headless_host_filter_global(const struct headless_host *host,
         bool locked, bool *visible) {
     if (!host || !global || !visible) return false;
     const bool trusted = host->client && client == host->client;
-    if (global == host->capture) {
-        *visible = trusted && !locked;
-        return true;
+    for (size_t i = 0; i < host->count; i++) {
+        if (global == host->privileged[i]) {
+            *visible = trusted && !locked;
+            return true;
+        }
     }
     if (!trusted) return false;
     const struct wl_interface *interface = wl_global_get_interface(global);

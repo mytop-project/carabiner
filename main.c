@@ -60,6 +60,8 @@
 #include <wlr/types/wlr_primary_selection_v1.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_screencopy_v1.h>
+#include <wlr/types/wlr_virtual_pointer_v1.h>
+#include <wlr/types/wlr_virtual_keyboard_v1.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_switch.h>
 #include <wlr/types/wlr_data_control_v1.h>
@@ -540,6 +542,9 @@ struct server {
     int headless_host_fd;
     struct headless_host *headless_host;
     struct wlr_screencopy_manager_v1 *host_screencopy;
+    struct wlr_virtual_pointer_manager_v1 *host_pointer;
+    struct wlr_virtual_keyboard_manager_v1 *host_keyboard;
+    struct wl_listener new_host_pointer, new_host_keyboard;
     const char *portal_launcher, *portal_backend;
     // The Print key helper and the capture globals only it can see.
     const char *screenshot_tool;
@@ -635,6 +640,7 @@ struct device {
     struct server *server;
     struct wlr_input_device *handle;
     struct wl_list link;
+    bool host_keymap;
     uint32_t swallowed_shortcuts;
     uint32_t switching_swallowed; // piece C's keys (switching_shortcut) whose release is the compositor's
     uint8_t overview_keys[32];    // keys pressed while the overview was open, whose releases stay with it
@@ -7889,7 +7895,7 @@ static void sync_keyboards(struct server *server, struct wlr_keyboard *source) {
     server->syncing_keyboards = true;
     struct device *device;
     wl_list_for_each(device, &server->devices, link) {
-        if (device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+        if (device->host_keymap || device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
         struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
         if (keyboard == source || (keyboard->modifiers.locked == locked && keyboard->modifiers.group == group)) {
             continue;
@@ -7927,7 +7933,7 @@ static void keyboard_config_changed(void *data, const char *file) {
         server->syncing_keyboards = true;
         struct device *device;
         wl_list_for_each(device, &server->devices, link) {
-            if (device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+            if (device->host_keymap || device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
             struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
             if (changed & KEYBOARD_RELOAD_KEYMAP) wlr_keyboard_set_keymap(keyboard, keymap);
             wlr_keyboard_set_repeat_info(keyboard, settings->repeat_rate, settings->repeat_delay);
@@ -7983,7 +7989,7 @@ static void apply_keyboard_a11y(struct server *server) {
     server->syncing_keyboards = true;
     struct device *device;
     wl_list_for_each(device, &server->devices, link) {
-        if (device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
+        if (device->host_keymap || device->handle->type != WLR_INPUT_DEVICE_KEYBOARD) continue;
         struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
         const uint32_t new_latched = (keyboard->modifiers.latched & ~managed) | latched;
         const uint32_t new_locked = (keyboard->modifiers.locked & ~managed) | locked;
@@ -7994,8 +8000,8 @@ static void apply_keyboard_a11y(struct server *server) {
     server->syncing_keyboards = false;
     struct wlr_keyboard *seat_keyboard = wlr_seat_get_keyboard(server->seat);
     if (seat_keyboard) {
-        keyboard_layouts_keyboard_state(server->keyboard_layouts, seat_keyboard->modifiers.locked,
-            seat_keyboard->modifiers.group);
+        if (!server->hosted_headless) keyboard_layouts_keyboard_state(server->keyboard_layouts,
+            seat_keyboard->modifiers.locked, seat_keyboard->modifiers.group);
         wlr_seat_keyboard_notify_modifiers(server->seat, &seat_keyboard->modifiers);
     }
     update_keystate(server);
@@ -8032,6 +8038,8 @@ static void keyboard_key(struct wl_listener *listener, void *data) {
     struct wlr_keyboard_key_event *event = data;
     struct server *server = device->server;
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
+    // The Android host owns the layout and accessibility state of its virtual keyboards.
+    if (device->host_keymap) { keyboard_key_deliver(listener, data); return; }
     const unsigned a11y = keyboard_a11y_key(server->keyboard_a11y, event->keycode,
         a11y_modifier_for_key(keyboard, event->keycode), event->state == WL_KEYBOARD_KEY_STATE_PRESSED,
         event->time_msec);
@@ -8050,7 +8058,7 @@ static void keyboard_modifiers(struct wl_listener *listener, void *data) {
     if (device->server->syncing_keyboards) return;
     struct wlr_keyboard *keyboard = wlr_keyboard_from_input_device(device->handle);
     // A group toggle option or a lock key on this keyboard counts for all of them.
-    if (keyboard_layouts_keyboard_state(device->server->keyboard_layouts, keyboard->modifiers.locked,
+    if (!device->host_keymap && keyboard_layouts_keyboard_state(device->server->keyboard_layouts, keyboard->modifiers.locked,
             keyboard->modifiers.group)) {
         sync_keyboards(device->server, keyboard);
     }
@@ -8191,9 +8199,7 @@ static void tablet_switch_destroyed(struct wl_listener *listener, void *data) {
 
 static void add_pen_tablet(struct server *server, struct wlr_input_device *handle);
 
-static void new_input(struct wl_listener *listener, void *data) {
-    struct server *server = wl_container_of(listener, server, new_input);
-    struct wlr_input_device *handle = data;
+static void add_input(struct server *server, struct wlr_input_device *handle, bool host_keymap) {
     if (handle->type == WLR_INPUT_DEVICE_SWITCH) {
         struct tablet_switch *tablet_switch = calloc(1, sizeof(*tablet_switch));
         if (tablet_switch) {
@@ -8231,6 +8237,7 @@ static void new_input(struct wl_listener *listener, void *data) {
     }
     device->server = server;
     device->handle = handle;
+    device->host_keymap = host_keymap;
     kwin_input_devices_add_wlr(server->input_devices, handle);
     if (handle->type == WLR_INPUT_DEVICE_POINTER) {
         wlr_cursor_attach_input_device(server->cursor, handle);
@@ -8261,7 +8268,7 @@ static void new_input(struct wl_listener *listener, void *data) {
             return;
         }
         const struct keyboard_settings *keyboard_settings = keyboard_layouts_settings(server->keyboard_layouts);
-        if (keyboard_settings) {
+        if (keyboard_settings && !host_keymap) {
             wlr_keyboard_set_repeat_info(keyboard, keyboard_settings->repeat_rate, keyboard_settings->repeat_delay);
             wlr_keyboard_notify_modifiers(keyboard, 0, 0, keyboard_layouts_locked(server->keyboard_layouts),
                 keyboard_layouts_current(server->keyboard_layouts));
@@ -8274,6 +8281,30 @@ static void new_input(struct wl_listener *listener, void *data) {
     wl_list_insert(&server->devices, &device->link);
     listen_wayland(&handle->events.destroy, &device->destroy, device_destroy);
     update_seat_devices(server);
+}
+
+static void new_input(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_input);
+    add_input(server, data, false);
+}
+
+static void new_host_pointer(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_host_pointer);
+    struct wlr_virtual_pointer_v1_new_pointer_event *event = data;
+    if (event->suggested_seat && event->suggested_seat != server->seat) return;
+    // Android supplies global absolute coordinates for the complete layout.
+    // A per-output pointer is not part of this host contract.
+    if (event->suggested_output) return;
+    add_input(server, &event->new_pointer->pointer.base, false);
+}
+
+static void new_host_keyboard(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_host_keyboard);
+    struct wlr_virtual_keyboard_v1 *keyboard = data;
+    if (keyboard->seat != server->seat) return;
+    // wlroots enforces the client's own keymap before accepting its key events;
+    // do not overwrite either the chosen layout or the separate text keyboard.
+    add_input(server, &keyboard->keyboard.base, true);
 }
 
 static struct focus_target *surface_target(struct server *server, double lx, double ly,
@@ -10883,7 +10914,9 @@ static bool compartment_view_global(const struct wl_global *global) {
 
 static bool filter_global(const struct wl_client *client, const struct wl_global *global, void *data) {
     const struct server *server = data;
-    if (!server->headless_host && server->host_screencopy && global == server->host_screencopy->global) return false;
+    if (!server->headless_host && ((server->host_screencopy && global == server->host_screencopy->global)
+            || (server->host_pointer && global == server->host_pointer->global)
+            || (server->host_keyboard && global == server->host_keyboard->global))) return false;
     bool host_visible = false;
     if (headless_host_filter_global(server->headless_host, client, global, server->locked, &host_visible)) {
         return host_visible;
@@ -13867,10 +13900,16 @@ int main(int argc, char *argv[]) {
 #endif
     if (server.hosted_headless) {
         server.host_screencopy = wlr_screencopy_manager_v1_create(server.display);
-        if (!server.host_screencopy) goto cleanup;
+        server.host_pointer = wlr_virtual_pointer_manager_v1_create(server.display);
+        server.host_keyboard = wlr_virtual_keyboard_manager_v1_create(server.display);
+        if (!server.host_screencopy || !server.host_pointer || !server.host_keyboard) goto cleanup;
+        listen_wayland(&server.host_pointer->events.new_virtual_pointer, &server.new_host_pointer, new_host_pointer);
+        listen_wayland(&server.host_keyboard->events.new_virtual_keyboard, &server.new_host_keyboard, new_host_keyboard);
+        struct wl_global *const privileged[] = {server.host_screencopy->global,
+            server.host_pointer->global, server.host_keyboard->global};
         const int fd = server.headless_host_fd;
         server.headless_host_fd = -1;
-        server.headless_host = headless_host_create(server.display, fd, server.host_screencopy->global,
+        server.headless_host = headless_host_create(server.display, fd, privileged, sizeof(privileged) / sizeof(privileged[0]),
             headless_host_disconnected, &server);
         if (!server.headless_host) {
             wlr_log(WLR_ERROR, "--headless-host-fd needs a connected Unix stream socket");
@@ -14138,6 +14177,8 @@ cleanup:
     }
     stop_input_method(&server);
     wl_display_destroy_clients(server.display);
+    if (server.new_host_pointer.link.next) wl_list_remove(&server.new_host_pointer.link);
+    if (server.new_host_keyboard.link.next) wl_list_remove(&server.new_host_keyboard.link);
     input_method_v1_destroy(server.input_method);
     server.input_method = NULL;
     input_panel_destroy(server.input_panel);

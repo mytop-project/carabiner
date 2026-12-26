@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <wayland-server-core.h>
 
 /* Admission for the trusted local host of a virtual-only compositor.
@@ -9,7 +10,7 @@
  * public socket must not reveal the host's capture global. */
 struct headless_host;
 struct headless_host *headless_host_create(struct wl_display *display, int fd,
-    struct wl_global *capture, void (*disconnected)(void *), void *data);
+    struct wl_global *const *privileged, size_t count, void (*disconnected)(void *), void *data);
 void headless_host_destroy(struct headless_host *host);
 
 /* True means this module decided the visibility; otherwise continue the

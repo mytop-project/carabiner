@@ -47,11 +47,12 @@ static int owned_fd(int fd) {
     return copy;
 }
 
-static struct harness_client *connect_host(struct wl_global *protected) {
+static struct harness_client *connect_host(struct wl_global *protected, struct wl_global *second) {
     int fds[2];
     REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     fds[0] = owned_fd(fds[0]);
-    host = headless_host_create(harness_display, fds[0], protected, disconnected, &disconnects);
+    struct wl_global *const privileged[] = {protected, second};
+    host = headless_host_create(harness_display, fds[0], privileged, 2, disconnected, &disconnects);
     REQUIRE(host);
     CHECK(fcntl(fds[0], F_GETFD) & FD_CLOEXEC);
     struct harness_client *client = calloc(1, sizeof(*client));
@@ -68,7 +69,7 @@ static struct harness_client *connect_host(struct wl_global *protected) {
 
 static void invalid_unconnected_socket(struct wl_global *protected) {
     int fd = owned_fd(socket(AF_UNIX, SOCK_STREAM, 0));
-    CHECK(headless_host_create(harness_display, fd, protected, NULL, NULL) == NULL);
+    CHECK(headless_host_create(harness_display, fd, &protected, 1, NULL, NULL) == NULL);
     CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
 }
 
@@ -76,13 +77,13 @@ static void invalid_sockets(struct wl_global *protected) {
     int fds[2];
     REQUIRE(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) == 0);
     fds[0] = owned_fd(fds[0]);
-    CHECK(headless_host_create(harness_display, fds[0], protected, NULL, NULL) == NULL);
+    CHECK(headless_host_create(harness_display, fds[0], &protected, 1, NULL, NULL) == NULL);
     CHECK(fcntl(fds[0], F_GETFD) == -1 && errno == EBADF);
     close(fds[1]);
 
     REQUIRE(pipe(fds) == 0);
     fds[0] = owned_fd(fds[0]);
-    CHECK(headless_host_create(harness_display, fds[0], protected, NULL, NULL) == NULL);
+    CHECK(headless_host_create(harness_display, fds[0], &protected, 1, NULL, NULL) == NULL);
     CHECK(fcntl(fds[0], F_GETFD) == -1 && errno == EBADF);
     close(fds[1]);
 }
@@ -91,9 +92,10 @@ int main(int argc, char **argv) {
     harness_start();
     struct wl_global *protected = wl_global_create(harness_display, &wl_data_device_manager_interface,
         1, NULL, bind_protected);
+    struct wl_global *second = wl_global_create(harness_display, &wl_shell_interface, 1, NULL, bind_unused);
     struct wl_global *output = wl_global_create(harness_display, &wl_output_interface, 1, NULL, bind_unused);
     struct wl_global *unrelated = wl_global_create(harness_display, &wl_subcompositor_interface, 1, NULL, bind_unused);
-    REQUIRE(protected && output && unrelated);
+    REQUIRE(protected && second && output && unrelated);
     if (argc == 2 && strcmp(argv[1], "--unconnected-socket") == 0) {
         invalid_unconnected_socket(protected);
         const int result = harness_finish("headless host unconnected socket");
@@ -104,9 +106,11 @@ int main(int argc, char **argv) {
     invalid_sockets(protected);
     wl_display_set_global_filter(harness_display, filter, NULL);
 
-    struct harness_client *trusted = connect_host(protected);
+    struct harness_client *trusted = connect_host(protected, second);
     struct harness_client *ordinary = harness_connect(NULL); // same Unix UID, different connection
     CHECK(harness_find(ordinary, "wl_data_device_manager") == NULL);
+    CHECK(harness_find(ordinary, "wl_shell") == NULL);
+    CHECK(harness_find(trusted, "wl_shell") != NULL);
     CHECK(harness_find(ordinary, "wl_output") != NULL);
     CHECK(harness_find(ordinary, "wl_subcompositor") != NULL);
     const struct harness_global *global = harness_find(trusted, "wl_data_device_manager");
@@ -120,6 +124,12 @@ int main(int argc, char **argv) {
     harness_pump();
     CHECK(wl_display_get_error(ordinary->display) == EPROTO);
     CHECK(protected_binds == 0);
+    struct harness_client *ordinary_second = harness_connect(NULL);
+    const struct harness_global *hidden_second = harness_find(trusted, "wl_shell");
+    REQUIRE(hidden_second);
+    REQUIRE(wl_registry_bind(ordinary_second->registry, hidden_second->name, &wl_shell_interface, 1));
+    harness_pump();
+    CHECK(wl_display_get_error(ordinary_second->display) == EPROTO);
     REQUIRE(harness_bind(trusted, &wl_data_device_manager_interface, 1));
     harness_pump();
     CHECK(protected_binds == 1);
@@ -134,6 +144,7 @@ int main(int argc, char **argv) {
     CHECK(disconnects == 1);
     struct harness_client *after = harness_connect(NULL);
     CHECK(harness_find(after, "wl_data_device_manager") == NULL);
+    CHECK(harness_find(after, "wl_shell") == NULL);
 
     headless_host_destroy(host);
     host = NULL;
