@@ -1,10 +1,10 @@
 pkgname=mytop-compositor-headless
 pkgver=0.1.0_git20261226
-pkgrel=0
+pkgrel=1
 pkgdesc="Carabiner compositor and private hosted endpoint receiver"
 url="https://github.com/mytop-project/carabiner"
 arch="x86_64 aarch64"
-license="GPL-3.0-or-later"
+license="GPL-3.0-only AND MIT-CMU AND LGPL-2.1-or-later"
 depends="xkeyboard-config font-dejavu"
 makedepends="meson ninja wayland-dev wayland-protocols wlroots-dev=0.19.2-r0 libxkbcommon-dev libdrm-dev pixman-dev pango-dev cairo-dev libinput-dev mesa-dev xcb-util-wm-dev expat-dev libxml2-dev"
 checkdepends="python3"

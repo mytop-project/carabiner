@@ -4194,7 +4194,7 @@ static struct output *window_output(struct server *server, double x, double y) {
 
 static bool task_in_scope(const struct window *window) {
     const struct server *server = window->server;
-    return server->taskbar && server->panel_client && !server->locked
+    return server->taskbar && (server->panel_client || headless_host_admitted(server->headless_host)) && !server->locked
         && window_on_current_desktop(window) && window->surface->mapped && !window->skip_taskbar
         && !plasma_shell_is_applet_popup(server->plasma_shell, window->surface);
 }
@@ -13902,11 +13902,17 @@ int main(int argc, char *argv[]) {
         server.host_screencopy = wlr_screencopy_manager_v1_create(server.display);
         server.host_pointer = wlr_virtual_pointer_manager_v1_create(server.display);
         server.host_keyboard = wlr_virtual_keyboard_manager_v1_create(server.display);
-        if (!server.host_screencopy || !server.host_pointer || !server.host_keyboard) goto cleanup;
+        server.taskbar = wlr_foreign_toplevel_manager_v1_create(server.display);
+        struct wlr_ext_data_control_manager_v1 *host_data_control =
+            wlr_ext_data_control_manager_v1_create(server.display, 1);
+        if (!server.host_screencopy || !server.host_pointer || !server.host_keyboard ||
+            !server.taskbar || !host_data_control) goto cleanup;
+        server.ext_data_control_global = host_data_control->global;
         listen_wayland(&server.host_pointer->events.new_virtual_pointer, &server.new_host_pointer, new_host_pointer);
         listen_wayland(&server.host_keyboard->events.new_virtual_keyboard, &server.new_host_keyboard, new_host_keyboard);
         struct wl_global *const privileged[] = {server.host_screencopy->global,
-            server.host_pointer->global, server.host_keyboard->global};
+            server.host_pointer->global, server.host_keyboard->global,
+            server.taskbar->global, server.ext_data_control_global};
         const int fd = server.headless_host_fd;
         server.headless_host_fd = -1;
         server.headless_host = headless_host_create(server.display, fd, privileged, sizeof(privileged) / sizeof(privileged[0]),

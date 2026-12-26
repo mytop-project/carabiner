@@ -12,6 +12,7 @@ struct headless_host;
 struct headless_host *headless_host_create(struct wl_display *display, int fd,
     struct wl_global *const *privileged, size_t count, void (*disconnected)(void *), void *data);
 void headless_host_destroy(struct headless_host *host);
+bool headless_host_admitted(const struct headless_host *host);
 
 /* True means this module decided the visibility; otherwise continue the
  * compositor's ordinary global filtering. During lock all host globals
