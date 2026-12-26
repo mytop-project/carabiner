@@ -25,6 +25,8 @@
 #include "wlr-screencopy-client.h"
 #include "wlr-virtual-pointer-client.h"
 #include "virtual-keyboard-client.h"
+#include "wlr-foreign-toplevel-client.h"
+#include "ext-data-control-client.h"
 
 #define WIDTH 1280
 #define HEIGHT 720
@@ -50,6 +52,9 @@ struct client {
     struct zwlr_screencopy_manager_v1 *copy;
     struct zwlr_virtual_pointer_manager_v1 *pointer;
     struct zwp_virtual_keyboard_manager_v1 *keyboard;
+    struct zwlr_foreign_toplevel_manager_v1 *taskbar;
+    struct ext_data_control_manager_v1 *clipboard;
+    struct wl_data_device_manager *data_manager;
     uint32_t capabilities;
 };
 static void cap(void *data, struct wl_seat *seat, uint32_t caps) {
@@ -82,6 +87,9 @@ static void global(void *data, struct wl_registry *r, uint32_t name, const char 
     else BIND(copy, zwlr_screencopy_manager_v1, 1);
     else BIND(pointer, zwlr_virtual_pointer_manager_v1, 1);
     else BIND(keyboard, zwp_virtual_keyboard_manager_v1, 1);
+    else BIND(taskbar, zwlr_foreign_toplevel_manager_v1, 1);
+    else BIND(clipboard, ext_data_control_manager_v1, 1);
+    else BIND(data_manager, wl_data_device_manager, 1);
     else if (!strcmp(interface,wl_seat_interface.name)) {
         c->seat=wl_registry_bind(r,name,&wl_seat_interface,1);
         wl_seat_add_listener(c->seat,&seat_listener,c);
@@ -149,6 +157,55 @@ static void p_button(void *d,struct wl_pointer *p,uint32_t s,uint32_t t,uint32_t
 static void p_axis(void *d,struct wl_pointer *p,uint32_t t,uint32_t a,wl_fixed_t v)
 {(void)d;(void)p;(void)t;(void)a;(void)v;}
 static const struct wl_pointer_listener p_listener={.enter=p_enter,.leave=p_leave,.motion=p_motion,.button=p_button,.axis=p_axis};
+static bool task_title_seen, task_app_seen;
+static void task_title(void *d,struct zwlr_foreign_toplevel_handle_v1 *h,const char *title)
+{(void)d;(void)h;if(!strcmp(title,"Carabiner review fixture"))task_title_seen=true;}
+static void task_app(void *d,struct zwlr_foreign_toplevel_handle_v1 *h,const char *id)
+{(void)d;(void)h;if(!strcmp(id,"review.fixture"))task_app_seen=true;}
+static void task_output(void *d,struct zwlr_foreign_toplevel_handle_v1 *h,struct wl_output *o)
+{(void)d;(void)h;(void)o;}
+static void task_state(void *d,struct zwlr_foreign_toplevel_handle_v1 *h,struct wl_array *a)
+{(void)d;(void)h;(void)a;}
+static void task_done(void *d,struct zwlr_foreign_toplevel_handle_v1 *h){(void)d;(void)h;}
+static void task_closed(void *d,struct zwlr_foreign_toplevel_handle_v1 *h)
+{(void)d;zwlr_foreign_toplevel_handle_v1_destroy(h);}
+static const struct zwlr_foreign_toplevel_handle_v1_listener task_listener={
+    .title=task_title,.app_id=task_app,.output_enter=task_output,.output_leave=task_output,
+    .state=task_state,.done=task_done,.closed=task_closed};
+static void task_created(void *d,struct zwlr_foreign_toplevel_manager_v1 *m,struct zwlr_foreign_toplevel_handle_v1 *h)
+{(void)d;(void)m;zwlr_foreign_toplevel_handle_v1_add_listener(h,&task_listener,NULL);}
+static void task_finished(void *d,struct zwlr_foreign_toplevel_manager_v1 *m){(void)d;(void)m;}
+static const struct zwlr_foreign_toplevel_manager_v1_listener task_manager_listener={.toplevel=task_created,.finished=task_finished};
+static void ext_offer_mime(void *d,struct ext_data_control_offer_v1 *o,const char *mime)
+{(void)d;(void)o;(void)mime;}
+static const struct ext_data_control_offer_v1_listener ext_offer_listener={.offer=ext_offer_mime};
+static void ext_offer(void *d,struct ext_data_control_device_v1 *v,struct ext_data_control_offer_v1 *o)
+{(void)d;(void)v;ext_data_control_offer_v1_add_listener(o,&ext_offer_listener,NULL);}
+static void ext_selection(void *d,struct ext_data_control_device_v1 *v,struct ext_data_control_offer_v1 *o)
+{(void)d;(void)v;(void)o;}
+static void ext_finished(void *d,struct ext_data_control_device_v1 *v){(void)d;(void)v;}
+static const struct ext_data_control_device_v1_listener ext_listener={
+    .data_offer=ext_offer,.selection=ext_selection,.finished=ext_finished,.primary_selection=ext_selection};
+static const char clipboard_text[]="Carabiner private host clipboard";
+static void ext_send(void *d,struct ext_data_control_source_v1 *s,const char *mime,int32_t fd)
+{(void)d;(void)s;CHECK(!strcmp(mime,"text/plain"));CHECK(write(fd,clipboard_text,sizeof(clipboard_text)-1)==(ssize_t)(sizeof(clipboard_text)-1));close(fd);}
+static void ext_cancelled(void *d,struct ext_data_control_source_v1 *s){(void)d;ext_data_control_source_v1_destroy(s);}
+static const struct ext_data_control_source_v1_listener ext_source_listener={.send=ext_send,.cancelled=ext_cancelled};
+static struct wl_data_offer *selection;
+static void data_mime(void *d,struct wl_data_offer *o,const char *mime){(void)d;(void)o;(void)mime;}
+static const struct wl_data_offer_listener data_offer_listener={.offer=data_mime};
+static void data_offer(void *d,struct wl_data_device *v,struct wl_data_offer *o)
+{(void)d;(void)v;wl_data_offer_add_listener(o,&data_offer_listener,NULL);}
+static void data_enter(void *d,struct wl_data_device *v,uint32_t s,struct wl_surface *sf,wl_fixed_t x,wl_fixed_t y,struct wl_data_offer *o)
+{(void)d;(void)v;(void)s;(void)sf;(void)x;(void)y;(void)o;}
+static void data_leave(void *d,struct wl_data_device *v){(void)d;(void)v;}
+static void data_motion(void *d,struct wl_data_device *v,uint32_t t,wl_fixed_t x,wl_fixed_t y)
+{(void)d;(void)v;(void)t;(void)x;(void)y;}
+static void data_drop(void *d,struct wl_data_device *v){(void)d;(void)v;}
+static void data_selection(void *d,struct wl_data_device *v,struct wl_data_offer *o)
+{(void)d;(void)v;selection=o;}
+static const struct wl_data_device_listener data_listener={.data_offer=data_offer,.enter=data_enter,
+    .leave=data_leave,.motion=data_motion,.drop=data_drop,.selection=data_selection};
 struct frame { struct client *host; uint32_t width,height,stride,format; void *pixels; bool ready,failed; };
 static void frame_buffer(void *d,struct zwlr_screencopy_frame_v1 *f,uint32_t format,uint32_t w,uint32_t h,uint32_t stride) {
     struct frame *s=d; s->width=w;s->height=h;s->stride=stride;s->format=format;
@@ -207,9 +264,13 @@ int main(int argc,char **argv) {
     }
     close(fd[1]);
     struct client host={.display=wl_display_connect_to_fd(fd[0])}; registry(&host);
-    CHECK(host.copy && host.pointer && host.keyboard && !host.shell);
+    CHECK(host.copy && host.pointer && host.keyboard && host.taskbar && host.clipboard && !host.shell);
+    zwlr_foreign_toplevel_manager_v1_add_listener(host.taskbar,&task_manager_listener,NULL);
+    struct ext_data_control_device_v1 *host_clipboard=ext_data_control_manager_v1_get_data_device(host.clipboard,host.seat);
+    ext_data_control_device_v1_add_listener(host_clipboard,&ext_listener,NULL);
     struct client guest={.display=wl_display_connect("wayland-0")}; registry(&guest);
-    CHECK(guest.shell && !guest.copy && !guest.pointer && !guest.keyboard);
+    CHECK(guest.shell && guest.data_manager && !guest.copy && !guest.pointer && !guest.keyboard && !guest.taskbar && !guest.clipboard);
+    wl_data_device_add_listener(wl_data_device_manager_get_data_device(guest.data_manager,guest.seat),&data_listener,NULL);
     struct zwlr_virtual_pointer_v1 *pointer=zwlr_virtual_pointer_manager_v1_create_virtual_pointer(host.pointer,host.seat);
     struct zwp_virtual_keyboard_v1 *keyboard=zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(host.keyboard,host.seat);
     struct xkb_context *ctx=xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -231,6 +292,7 @@ int main(int argc,char **argv) {
     xdg_surface_add_listener(xdg,&surface_listener,NULL);
     struct xdg_toplevel *top=xdg_surface_get_toplevel(xdg);
     xdg_toplevel_add_listener(top,&top_listener,NULL); xdg_toplevel_set_fullscreen(top,guest.output);
+    xdg_toplevel_set_title(top,"Carabiner review fixture"); xdg_toplevel_set_app_id(top,"review.fixture");
     wl_surface_commit(surface);
     while(!configured) roundtrip(&guest);
     void *paint; struct wl_buffer *content=buffer(&guest,WL_SHM_FORMAT_XRGB8888,WIDTH,HEIGHT,WIDTH*4,&paint);
@@ -261,6 +323,19 @@ int main(int argc,char **argv) {
     zwp_virtual_keyboard_v1_key(keyboard,5,KEY_A,WL_KEYBOARD_KEY_STATE_RELEASED);
     roundtrip(&host); roundtrip(&guest);
     CHECK(clicks==1 && presses==1 && releases==1);
+    CHECK(task_title_seen && task_app_seen);
+    struct ext_data_control_source_v1 *source=ext_data_control_manager_v1_create_data_source(host.clipboard);
+    ext_data_control_source_v1_add_listener(source,&ext_source_listener,NULL);
+    ext_data_control_source_v1_offer(source,"text/plain");
+    ext_data_control_device_v1_set_selection(host_clipboard,source);
+    roundtrip(&host); roundtrip(&guest);
+    CHECK(selection);
+    int clipboard_pipe[2]; CHECK(pipe(clipboard_pipe)==0);
+    wl_data_offer_receive(selection,"text/plain",clipboard_pipe[1]); close(clipboard_pipe[1]);
+    roundtrip(&guest); roundtrip(&host);
+    char received[sizeof(clipboard_text)]={0};
+    CHECK(read(clipboard_pipe[0],received,sizeof(received))==(ssize_t)(sizeof(clipboard_text)-1));
+    CHECK(!strcmp(received,clipboard_text)); close(clipboard_pipe[0]);
     // Normal applications disconnect before the host withdraws its display.
     xdg_toplevel_destroy(top); xdg_surface_destroy(xdg); wl_surface_destroy(surface);
     roundtrip(&guest);
@@ -268,5 +343,5 @@ int main(int argc,char **argv) {
     wl_display_disconnect(host.display);
     int status; CHECK(waitpid(child,&status,0)==child); child=0;
     CHECK(WIFEXITED(status) && WEXITSTATUS(status)!=0);
-    puts("headless compositor rendered the guest and delivered real pointer + keyboard input; guest cannot bind host globals");
+    puts("headless compositor rendered the guest and delivered real pointer + keyboard input; guest cannot bind host globals; private taskbar and clipboard passed");
 }
