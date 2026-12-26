@@ -4,29 +4,22 @@ pkgrel=0
 pkgdesc="Carabiner compositor and private hosted endpoint receiver"
 url="https://github.com/mytop-project/carabiner"
 arch="x86_64 aarch64"
-license="GPL-3.0-or-later"
+license="GPL-3.0-only AND MIT-CMU AND LGPL-2.1-or-later"
 depends="xkeyboard-config font-dejavu"
-makedepends="meson ninja wayland-dev wayland-protocols wlroots-dev=0.19.2-r0 libxkbcommon-dev libdrm-dev pixman-dev pango-dev cairo-dev libinput-dev mesa-dev xcb-util-wm-dev expat-dev libxml2-dev"
+makedepends="meson ninja wayland-dev wayland-protocols wlroots0.19-dev=0.19.3-r1 libxkbcommon-dev libdrm-dev pixman-dev pango-dev cairo-dev libinput-dev mesa-dev xcb-util-wm-dev expat-dev libxml2-dev"
 checkdepends="python3"
-source="carabiner.tar.gz wayland-protocols.tar.gz wlroots.tar.gz wayland.tar.gz"
+source="carabiner.tar.gz wayland-protocols.tar.gz wlroots.tar.gz"
 builddir="$srcdir/carabiner"
 build() {
-	# Stable Alpine 3.23 has scanner 1.24 and protocol data 1.46.
-	# Build upstream 1.25 scanner for strict validation of 1.49 XML.
-	# Keep the system Wayland libraries and wlroots ABI unchanged.
-	meson setup "$srcdir/scanner-build" "$srcdir/wayland" \
-		--prefix="$srcdir/scanner-prefix" --libdir=lib --buildtype=release \
-		-Dscanner=true -Dlibraries=false -Dtests=false -Ddocumentation=false -Ddtd_validation=true
-	meson install -C "$srcdir/scanner-build"
-	export PATH="$srcdir/scanner-prefix/bin:$PATH"
-	export PKG_CONFIG_PATH="$srcdir/scanner-prefix/lib/pkgconfig:$srcdir/scanner-prefix/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+	# Stable Alpine 3.24 has scanner 1.25 and protocol data 1.48.
+	# Build only the pinned 1.49 protocol data; keep stock Wayland and wlroots.
 	test "$(pkg-config --modversion wayland-scanner)" = 1.25.0
 	meson setup "$srcdir/protocol-build" "$srcdir/wayland-protocols" \
 		--prefix="$srcdir/protocol-prefix" --buildtype=release -Dtests=false
 	meson install -C "$srcdir/protocol-build"
 	export PKG_CONFIG_PATH="$srcdir/protocol-prefix/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 	test "$(pkg-config --modversion wayland-protocols)" = 1.49
-	test "$(pkg-config --modversion wlroots-0.19)" = 0.19.2
+	test "$(pkg-config --modversion wlroots-0.19)" = 0.19.3
 	meson setup build --prefix=/usr --buildtype=release \
 		-Dwlroots_source_dir="$srcdir/wlroots" \
 		-Dlaunch_icon_helper=disabled -Ddecoration_helper=disabled

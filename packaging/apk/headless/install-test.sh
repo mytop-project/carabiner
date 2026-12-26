@@ -3,8 +3,8 @@
 set -eu
 artifact="$1"; sources="$2"; arch="$3"
 test "$(apk --print-arch)" = "$arch"
-grep -Eq '^3\.23\.' /etc/alpine-release
-printf '%s\n' https://dl-cdn.alpinelinux.org/alpine/v3.23/main https://dl-cdn.alpinelinux.org/alpine/v3.23/community > /etc/apk/repositories
+grep -Eq '^3\.24\.' /etc/alpine-release
+printf '%s\n' https://dl-cdn.alpinelinux.org/alpine/v3.24/main https://dl-cdn.alpinelinux.org/alpine/v3.24/community > /etc/apk/repositories
 (cd "$artifact" && sha256sum -c SHA256SUMS)
 test "$(cat "$artifact/SOURCE-COMMIT")" = "$(cat "$sources/SOURCE-COMMIT")"
 if apk verify "$artifact/mytop-compositor-headless-0.1.0_git20261226-r0.apk"; then
