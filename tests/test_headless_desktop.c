@@ -352,6 +352,10 @@ static void expect_output_input(struct client *host,struct client *guest,struct 
     zwlr_virtual_pointer_v1_button(pointer,time+2,BTN_LEFT,WL_POINTER_BUTTON_STATE_RELEASED);
     zwlr_virtual_pointer_v1_frame(pointer);
     roundtrip(host); roundtrip(guest);
+    if(pointer_surface!=target || keyboard_surface!=target || clicks!=before_clicks+1)
+        fprintf(stderr,"input at %u,%u of %ux%u: pointer target=%d, keyboard target=%d, clicks=%u expected=%u, local=%g,%g expected=%d,%d\n",
+            x,y,layout_width,layout_height,pointer_surface==target,keyboard_surface==target,clicks,before_clicks+1,
+            pointer_x,pointer_y,local_x,local_y);
     CHECK(pointer_surface==target && keyboard_surface==target && clicks==before_clicks+1);
     CHECK(pointer_x>=local_x-2 && pointer_x<=local_x+2 && pointer_y>=local_y-2 && pointer_y<=local_y+2);
     zwp_virtual_keyboard_v1_key(keyboard,time+3,KEY_A,WL_KEYBOARD_KEY_STATE_PRESSED);
@@ -509,6 +513,24 @@ int main(int argc,char **argv) {
     expect_capture(&host,primary->object,960,540,primary_color);
     expect_output_input(&host,&guest,pointer,keyboard,rotated_paint.surface,1200,320,1440,640,240,320,30);
     unpaint_output(&guest,&rotated_paint);
+
+    // Fractional resolution preferences must retain their actual physical
+    // mode and exact logical geometry, rather than being silently clamped.
+    mytop_host_outputs_v1_configure(host.host_outputs,18,secondary->object,320,240,960,0,60,0);
+    roundtrip(&host); roundtrip(&host); roundtrip(&guest);
+    CHECK(host.result_serial==18 && host.result_success && secondary->width==320 && secondary->height==240);
+    struct painted_output half_paint=paint_output(&guest,guest.outputs[1].object,640,480,0x008f7831u);
+    expect_capture(&host,secondary->object,320,240,0x008f7831u);
+    expect_capture(&host,primary->object,960,540,primary_color);
+    expect_output_input(&host,&guest,pointer,keyboard,half_paint.surface,1280,240,1600,540,320,240,40);
+    unpaint_output(&guest,&half_paint);
+    mytop_host_outputs_v1_configure(host.host_outputs,19,secondary->object,320,240,960,0,30,0);
+    roundtrip(&host); roundtrip(&host); roundtrip(&guest);
+    CHECK(host.result_serial==19 && host.result_success && secondary->width==320 && secondary->height==240);
+    struct painted_output quarter_paint=paint_output(&guest,guest.outputs[1].object,1280,960,0x006b8a4du);
+    expect_capture(&host,secondary->object,320,240,0x006b8a4du);
+    expect_output_input(&host,&guest,pointer,keyboard,quarter_paint.surface,1600,480,2240,960,640,480,50);
+    unpaint_output(&guest,&quarter_paint);
     mytop_host_outputs_v1_remove(host.host_outputs,16,secondary->object);
     roundtrip(&host); roundtrip(&guest);
     CHECK(host.result_serial==16 && host.result_success && secondary->removed && guest.outputs[1].removed);
@@ -518,7 +540,7 @@ int main(int argc,char **argv) {
     roundtrip(&host);
     CHECK(host.result_serial==17 && !host.result_success && !primary->removed);
     expect_capture(&host,primary->object,960,540,primary_color);
-    expect_output_input(&host,&guest,pointer,keyboard,primary_paint.surface,480,270,960,540,480,270,40);
+    expect_output_input(&host,&guest,pointer,keyboard,primary_paint.surface,480,270,960,540,480,270,60);
     unpaint_output(&guest,&primary_paint);
     wl_display_disconnect(guest.display); roundtrip(&host);
     wl_display_disconnect(host.display);

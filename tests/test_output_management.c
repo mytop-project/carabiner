@@ -1009,6 +1009,21 @@ static void test_virtual_native_modes(void) {
     CHECK(placed->x == 120 && placed->y == 160);
     CHECK(output_management_apply_requests(fixture.management, before, before_count, reason, sizeof(reason)));
     CHECK(virtual->width == width && virtual->height == height);
+
+    // Auto placement first; explicitly retain that exact coordinate. The
+    // native transaction must pin it, rather than let the next manual
+    // connector shift the established display to its right.
+    REQUIRE(wlr_output_layout_add_auto(fixture.layout, virtual));
+    placed = wlr_output_layout_get(fixture.layout, virtual);
+    REQUIRE(placed && placed->auto_configured);
+    int x = placed->x, y = placed->y;
+    struct output_management_request pin = {.has_position=true,.x=x,.y=y};
+    snprintf(pin.name,sizeof(pin.name),"%s",virtual->name);
+    CHECK(output_management_apply_requests(fixture.management,&pin,1,reason,sizeof(reason)));
+    placed = wlr_output_layout_get(fixture.layout, virtual);
+    REQUIRE(placed);
+    CHECK(!placed->auto_configured && placed->x==x && placed->y==y);
+    CHECK(output_management_apply_requests(fixture.management, before, before_count, reason, sizeof(reason)));
 }
 
 int main(void) {

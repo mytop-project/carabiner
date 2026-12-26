@@ -656,7 +656,7 @@ struct plan {
     uint32_t auto_rotate;
     bool state_change;
     // State to return to.
-    bool old_enabled, old_vrr, old_in_layout;
+    bool old_enabled, old_vrr, old_in_layout, old_auto_position;
     struct wlr_output_mode *old_mode;
     int32_t old_width, old_height, old_refresh;
     float old_scale;
@@ -758,6 +758,7 @@ static bool plan_change(struct output_management *om, struct om_change *change, 
     plan->old_vrr = wlr->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED;
     plan->old_vrr_policy = output->vrr_policy;
     plan->old_in_layout = placement != NULL;
+    plan->old_auto_position = placement && placement->auto_configured;
     plan->old_x = placement ? placement->x : output->x;
     plan->old_y = placement ? placement->y : output->y;
     plan->old_priority = host_priority(output);
@@ -866,9 +867,12 @@ static void restore_plans(struct output_management *om, struct plan *plans, size
         if (plan->layout_done) {
             const bool in_layout = wlr_output_layout_get(om->layout, wlr) != NULL;
             if (plan->old_in_layout && !in_layout && om->host.attach) {
-                om->host.attach(om->host.data, wlr, plan->old_x, plan->old_y);
+                if (om->host.attach(om->host.data, wlr, plan->old_x, plan->old_y)
+                        && plan->old_auto_position)
+                    wlr_output_layout_add_auto(om->layout, wlr);
             } else if (plan->old_in_layout && in_layout) {
-                wlr_output_layout_add(om->layout, wlr, plan->old_x, plan->old_y);
+                if (plan->old_auto_position) wlr_output_layout_add_auto(om->layout, wlr);
+                else wlr_output_layout_add(om->layout, wlr, plan->old_x, plan->old_y);
             } else if (!plan->old_in_layout && in_layout && om->host.detach) {
                 om->host.detach(om->host.data, wlr);
             }
@@ -962,8 +966,15 @@ static bool apply_plans(struct output_management *om, struct plan *plans, size_t
                     return false;
                 }
                 plan->layout_done = true;
-            } else if (plan->position_change && (placement->x != x || placement->y != y)) {
-                wlr_output_layout_add(om->layout, wlr, x, y);
+            } else if (plan->position_change && (placement->auto_configured || placement->x != x || placement->y != y)) {
+                // An explicit coordinate equal to the current automatic
+                // position is still a change of placement policy. Without
+                // this, a subsequent manual output moves the old output.
+                if (!wlr_output_layout_add(om->layout, wlr, x, y)) {
+                    fail_reason(reason, reason_size, "%s could not be positioned", wlr->name);
+                    restore_plans(om, plans, count);
+                    return false;
+                }
                 plan->layout_done = true;
             }
         } else if (placement) {

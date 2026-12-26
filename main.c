@@ -2004,7 +2004,9 @@ static void start_output(struct server *server, struct wlr_output *handle,
         wlr_log(WLR_ERROR, "Could not enable %s", handle->name);
         return;
     }
-    attach_output(server, output, handle, settings, false, 0, 0);
+    // The hosted primary belongs at the origin. Auto placement would move
+    // it when a second explicitly positioned headless output appears.
+    attach_output(server, output, handle, settings, server->hosted_headless, 0, 0);
 }
 
 static void new_output(struct wl_listener *listener, void *data) {
@@ -2048,7 +2050,7 @@ static bool host_output_geometry_valid(struct server *server, const struct wlr_o
         int32_t width, int32_t height, int32_t x, int32_t y, uint32_t scale, uint32_t transform) {
     if (width < 64 || width > 4096 || height < 64 || height > 4096 ||
             x < -16384 || x > 16384 || y < -16384 || y > 16384 ||
-            scale < 120 || scale > 480 || transform > WL_OUTPUT_TRANSFORM_FLIPPED_270) return false;
+            scale < 30 || scale > 480 || transform > WL_OUTPUT_TRANSFORM_FLIPPED_270) return false;
     int64_t pixels = (int64_t)width * height;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
