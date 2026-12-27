@@ -92,7 +92,8 @@ jobs:
           [[ $LAVENDER_DESKTOP_MANAGER_REV =~ ^[0-9a-f]{40}$ ]]
           echo "controls=$LAVENDER_DESKTOP_MANAGER_REV" >> "$GITHUB_OUTPUT"
           if [[ $GITHUB_REF == refs/heads/develop || $GITHUB_REF == refs/heads/unstable ||
-                $GITHUB_REF == refs/heads/review/lavender-window-switcher ]]; then
+                $GITHUB_REF == refs/heads/review/lavender-window-switcher ||
+                $GITHUB_REF == refs/heads/review/lilac-shell-repository ]]; then
             for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
               [[ $rev =~ ^[0-9a-f]{40}$ ]]
             done
@@ -841,8 +842,8 @@ jobs:
           if-no-files-found: error
   apk:
     name: apk (${{ matrix.arch }}, Alpine ${{ matrix.release }})
-    # develop (a manual run) builds and tests everything with a throwaway key and publishes nothing.
-    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop'
+    # Only unstable may publish; develop and the dedicated Lilac review use a throwaway key.
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/review/lilac-shell-repository'
     strategy:
       fail-fast: false
       matrix:
@@ -903,7 +904,7 @@ jobs:
           arch=${{ matrix.arch }}
           up=${arch^^}
           mkdir -p "atl-in/$arch"
-          for p in AGENT DEVICES; do
+          for p in AGENT DEVICES SHELL; do
             repo=LILAC_${p}_APK_REPO; wf=LILAC_${p}_APK_WORKFLOW; name=LILAC_${p}_APK_NAME
             src=LILAC_${p}_APK_SOURCE; run=LILAC_${p}_APK_RUN
             art=LILAC_${p}_APK_ARTIFACT_$up; sum=LILAC_${p}_APK_ARCHIVE_SHA256_$up
@@ -928,7 +929,7 @@ jobs:
           ls -l "atl-in/$arch"
       - name: Build and sign the apk repository with the Onii Rainbow key
         env:
-          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+          APK_SIGNING_KEY: ${{ github.ref == 'refs/heads/unstable' && secrets.APK_SIGNING_KEY || '' }}
         run: |
           set -eu
           umask 077
@@ -953,7 +954,7 @@ jobs:
       - name: Install from it in a clean Alpine container
         run: |
           set -eu
-          docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
+          docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out -e ONII_APK_RELEASE=${{ matrix.release }} alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: onii-apk-${{ matrix.arch }}-${{ matrix.release }}
