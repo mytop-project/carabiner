@@ -2,7 +2,7 @@ project('mytop-compositor', 'c', default_options: ['c_std=c11', 'warning_level=2
 
 wayland_server = dependency('wayland-server')
 wayland_protocols = dependency('wayland-protocols', version: '>=1.39')
-wlroots = dependency('wlroots-0.19', version: ['>=0.19.0', '<0.20.0'])
+wlroots = dependency('wlroots-0.19', version: ['>=0.19.0', '<0.20.0'], static: get_option('wlroots_static'))
 xkbcommon = dependency('xkbcommon')
 libdrm = dependency('libdrm')
 pixman = dependency('pixman-1')

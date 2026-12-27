@@ -1,19 +1,21 @@
 pkgname=mytop-compositor-headless
 pkgver=0.1.0_git20261226
-pkgrel=2
+pkgrel=3
 pkgdesc="Carabiner compositor and private hosted endpoint receiver"
 url="https://github.com/mytop-project/carabiner"
 arch="x86_64 aarch64"
-license="GPL-3.0-only AND MIT-CMU AND LGPL-2.1-or-later"
+license="GPL-3.0-only AND MIT-CMU AND LGPL-2.1-or-later AND MIT"
 depends="xkeyboard-config font-dejavu"
-makedepends="meson ninja wayland-dev wayland-protocols wlroots-dev=0.19.2-r0 libxkbcommon-dev libdrm-dev pixman-dev pango-dev cairo-dev libinput-dev mesa-dev xcb-util-wm-dev expat-dev libxml2-dev"
+# Build the same enabled feature set as Alpine's official wlroots APKBUILD,
+# but link the patched archive into this compositor only.
+makedepends="meson ninja wayland-dev wayland-protocols libxkbcommon-dev libdrm-dev pixman-dev pango-dev cairo-dev libinput-dev mesa-dev xcb-util-wm-dev expat-dev libxml2-dev eudev-dev glslang-dev hwdata-dev libcap-dev libdisplay-info-dev libseat-dev libliftoff-dev libxcb-dev lcms2-dev vulkan-loader-dev xcb-util-image-dev xcb-util-renderutil-dev xkeyboard-config-dev xwayland-dev binutils patch"
 checkdepends="python3"
-source="carabiner.tar.gz wayland-protocols.tar.gz wlroots.tar.gz wayland.tar.gz"
+source="carabiner.tar.gz wayland-protocols.tar.gz wlroots.tar.gz wayland.tar.gz wlroots-buffer-finish.diff"
 builddir="$srcdir/carabiner"
 build() {
 	# Stable Alpine 3.23 has scanner 1.24 and protocol data 1.46.
 	# Build upstream 1.25 scanner for strict validation of 1.49 XML.
-	# Keep the system Wayland libraries and wlroots ABI unchanged.
+	# Keep the system Wayland libraries unchanged.
 	meson setup "$srcdir/scanner-build" "$srcdir/wayland" \
 		--prefix="$srcdir/scanner-prefix" --libdir=lib --buildtype=release \
 		-Dscanner=true -Dlibraries=false -Dtests=false -Ddocumentation=false -Ddtd_validation=true
@@ -26,15 +28,33 @@ build() {
 	meson install -C "$srcdir/protocol-build"
 	export PKG_CONFIG_PATH="$srcdir/protocol-prefix/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 	test "$(pkg-config --modversion wayland-protocols)" = 1.49
+	# Upstream 4279ee509110b020f197351b3fef37fe23ea9e04 fixes the
+	# missing buffer finish notification in 0.19.2's allocators.
+	printf '%s\n' '58d5c66ea7dcd76dbd78f5bf713fe33d033d4364b452302a1748dec694037741  wlroots-buffer-finish.diff' | (cd "$srcdir" && sha256sum -c -)
+	patch --batch --forward --fuzz=0 -p1 -d "$srcdir/wlroots" < "$srcdir/wlroots-buffer-finish.diff"
+	meson setup "$srcdir/wlroots-build" "$srcdir/wlroots" \
+		--prefix="$srcdir/wlroots-prefix" --libdir=lib --buildtype=release \
+		-Ddefault_library=static -Dexamples=false -Dcolor-management=enabled
+	meson compile -C "$srcdir/wlroots-build"
+	meson install -C "$srcdir/wlroots-build"
+	export PKG_CONFIG_PATH="$srcdir/wlroots-prefix/lib/pkgconfig:$PKG_CONFIG_PATH"
 	test "$(pkg-config --modversion wlroots-0.19)" = 0.19.2
+	test "$(pkg-config --variable=libdir wlroots-0.19)" = "$srcdir/wlroots-prefix/lib"
+	test -f "$srcdir/wlroots-prefix/lib/libwlroots-0.19.a"
+	test ! -e "$srcdir/wlroots-prefix/lib/libwlroots-0.19.so"
 	meson setup build --prefix=/usr --buildtype=release \
-		-Dwlroots_source_dir="$srcdir/wlroots" \
+		-Dwlroots_source_dir="$srcdir/wlroots" -Dwlroots_static=true \
 		-Dlaunch_icon_helper=disabled -Ddecoration_helper=disabled
 	meson compile -C build mytop-compositor mytop-host-attach test-output-management
 }
 check() {
 	test -x build/mytop-compositor
 	test -x build/mytop-host-attach
+	readelf -d build/mytop-compositor > "$srcdir/compositor-needed"
+	if grep -F 'NEEDED' "$srcdir/compositor-needed" | grep -q 'libwlroots'; then
+		echo "ERROR: compositor still uses a distribution wlroots library" >&2
+		exit 1
+	fi
 	python3 tests/test_host_broker.py "$builddir/build/mytop-host-attach"
 	# Genuine wlroots policy regression; no skipped test accepted.
 	meson test -C build output-management --print-errorlogs
@@ -44,4 +64,12 @@ package() {
 	install -Dm755 build/mytop-compositor "$pkgdir/usr/bin/mytop-compositor"
 	install -Dm755 build/mytop-host-attach "$pkgdir/usr/bin/mytop-host-attach"
 	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+	install -Dm644 "$srcdir/wlroots/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/wlroots-LICENSE"
+	mkdir -p "$pkgdir/usr/share/doc/$pkgname"
+	printf '%s\n' \
+		'wlroots upstream: https://gitlab.freedesktop.org/wlroots/wlroots' \
+		'wlroots source: 8c9e6b7c9f3c5344f456e97dc29dcd8d8a5f015b (0.19.2)' \
+		'upstream fix: 4279ee509110b020f197351b3fef37fe23ea9e04' \
+		'patch SHA256: 58d5c66ea7dcd76dbd78f5bf713fe33d033d4364b452302a1748dec694037741' \
+		'linkage: static, private to mytop-compositor' > "$pkgdir/usr/share/doc/$pkgname/wlroots-source.txt"
 }

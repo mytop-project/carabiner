@@ -1,0 +1,24 @@
+diff --git a/render/allocator/shm.c b/render/allocator/shm.c
+index 2622f99a..b5be7d01 100644
+--- a/render/allocator/shm.c
++++ b/render/allocator/shm.c
+@@ -23,6 +23,7 @@ static struct wlr_shm_buffer *shm_buffer_from_buffer(
+ 
+ static void buffer_destroy(struct wlr_buffer *wlr_buffer) {
+ 	struct wlr_shm_buffer *buffer = shm_buffer_from_buffer(wlr_buffer);
++	wlr_buffer_finish(wlr_buffer);
+ 	munmap(buffer->data, buffer->size);
+ 	close(buffer->shm.fd);
+ 	free(buffer);
+diff --git a/render/allocator/udmabuf.c b/render/allocator/udmabuf.c
+index e0b01b70..8a7109aa 100644
+--- a/render/allocator/udmabuf.c
++++ b/render/allocator/udmabuf.c
+@@ -31,6 +31,7 @@ static bool buffer_get_dmabuf(struct wlr_buffer *wlr_buffer, struct wlr_dmabuf_a
+ 
+ static void buffer_destroy(struct wlr_buffer *wlr_buffer) {
+ 	struct wlr_udmabuf_buffer *buffer = wl_container_of(wlr_buffer, buffer, base);
++	wlr_buffer_finish(wlr_buffer);
+ 	wlr_dmabuf_attributes_finish(&buffer->dmabuf);
+ 	close(buffer->shm.fd);
+ 	free(buffer);

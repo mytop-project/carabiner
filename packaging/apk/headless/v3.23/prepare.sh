@@ -21,5 +21,7 @@ archive wayland-protocols https://gitlab.freedesktop.org/wayland/wayland-protoco
 archive wayland https://gitlab.freedesktop.org/wayland/wayland.git 1.25.0 3e673a438b0a9749e3bdf5cac4befac86333024c
 archive wlroots https://gitlab.freedesktop.org/wlroots/wlroots.git 0.19.2 8c9e6b7c9f3c5344f456e97dc29dcd8d8a5f015b
 cp "$(dirname "$0")/APKBUILD" "$dest/APKBUILD"
-(cd "$dest" && sha256sum ./*.tar.gz > SOURCE-SHA256SUMS)
+cp "$(dirname "$0")/wlroots-buffer-finish.diff" "$dest/wlroots-buffer-finish.diff"
+printf '%s\n' '58d5c66ea7dcd76dbd78f5bf713fe33d033d4364b452302a1748dec694037741  wlroots-buffer-finish.diff' | (cd "$dest" && sha256sum -c -)
+(cd "$dest" && sha256sum ./*.tar.gz ./wlroots-buffer-finish.diff > SOURCE-SHA256SUMS)
 git rev-parse HEAD > "$dest/SOURCE-COMMIT"
