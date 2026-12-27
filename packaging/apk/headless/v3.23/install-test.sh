@@ -39,4 +39,15 @@ tar -xzf "$sources/wlroots.tar.gz" -C "$tmp"
 chmod 755 "$tmp"
 adduser -D tester
 # Actual installed executables, running as an ordinary user.
-su tester -c "cd '$tmp/carabiner' && sh tests/run-headless-desktop.sh /usr/bin/mytop-compositor '$tmp/wlroots/protocol' /usr/bin/mytop-host-attach"
+if ! su tester -c "cd '$tmp/carabiner' && sh tests/run-headless-desktop.sh /usr/bin/mytop-compositor '$tmp/wlroots/protocol' /usr/bin/mytop-host-attach"; then
+    # Failed direct tests are always fatal. Run a bounded diagnostic only to
+    # identify the native process teardown failure on this stable ABI.
+    apk add --no-cache gdb || exit 1
+    cat > "$tmp/compositor-debug" <<'DEBUG'
+#!/bin/sh
+exec gdb -batch -return-child-result -ex 'set pagination off' -ex run -ex 'thread apply all bt' --args /usr/bin/mytop-compositor "$@"
+DEBUG
+    chmod 755 "$tmp/compositor-debug"
+    timeout 45 su tester -c "cd '$tmp/carabiner' && sh tests/run-headless-desktop.sh '$tmp/compositor-debug' '$tmp/wlroots/protocol' /usr/bin/mytop-host-attach" || :
+    exit 1
+fi

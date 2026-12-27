@@ -42,11 +42,12 @@ jobs:
           ref: ${{ inputs.source_ref }}
           persist-credentials: false
       - name: Verify exact source checkout
+        shell: bash
         env:
           EXPECTED_SHA: ${{ inputs.source_sha }}
         run: |
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$EXPECTED_SHA"
       - name: Fetch the layer-shell protocol of the wlroots release
         run: |
           mkdir -p wlroots/protocol

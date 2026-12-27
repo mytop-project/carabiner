@@ -545,6 +545,11 @@ int main(int argc,char **argv) {
     wl_display_disconnect(guest.display); roundtrip(&host);
     wl_display_disconnect(host.display);
     int status; CHECK(waitpid(child,&status,0)==child); child=0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status)==0) {
+        fprintf(stderr, "host disconnect: compositor wait status=%d exited=%d exit=%d signaled=%d signal=%d\n",
+            status, WIFEXITED(status), WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+            WIFSIGNALED(status), WIFSIGNALED(status) ? WTERMSIG(status) : -1);
+    }
     CHECK(WIFEXITED(status) && WEXITSTATUS(status)!=0);
     puts("headless compositor rendered the guest and delivered real pointer + keyboard input; guest cannot bind host globals; private taskbar, clipboard and dynamic virtual outputs passed");
 }
