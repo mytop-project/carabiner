@@ -42,10 +42,10 @@ adduser -D tester
 if ! su tester -c "cd '$tmp/carabiner' && sh tests/run-headless-desktop.sh /usr/bin/mytop-compositor '$tmp/wlroots/protocol' /usr/bin/mytop-host-attach"; then
     # Failed direct tests are always fatal. Run a bounded diagnostic only to
     # identify the native process teardown failure on this stable ABI.
-    apk add --no-cache gdb || exit 1
+    apk add --no-cache gdb wlroots-dbg=0.19.2-r0 || exit 1
     cat > "$tmp/compositor-debug" <<'DEBUG'
 #!/bin/sh
-exec gdb -batch -return-child-result -ex 'set pagination off' -ex run -ex 'thread apply all bt' --args /usr/bin/mytop-compositor "$@"
+exec gdb -batch -return-child-result -ex 'set pagination off' -ex 'set disable-randomization off' -ex run -ex 'thread apply all bt' --args /usr/bin/mytop-compositor "$@"
 DEBUG
     chmod 755 "$tmp/compositor-debug"
     timeout 45 su tester -c "cd '$tmp/carabiner' && sh tests/run-headless-desktop.sh '$tmp/compositor-debug' '$tmp/wlroots/protocol' /usr/bin/mytop-host-attach" || :
