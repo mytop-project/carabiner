@@ -1,13 +1,18 @@
 name: compositor tests
-# Builds the compositor and runs its meson tests on every change to its code, without the full package build.
+# Manually builds the selected exact compositor revision and runs its meson tests without a full package build.
 # The same tests still run in the RPM's %check in fedora-unstable.yml; this is the quick check while working.
 on:
-  push:
-    branches: [develop]
-    paths: ['*.c', '*.h', '*.xml', 'meson.build', 'meson_options.txt', 'protocols/**', 'tests/*.c', 'tests/*.h',
-      '.github/workflows/compositor-tests.yml',
-      'tools/rainbow-decoration.cpp']
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch, tag or full commit to qualify
+        type: string
+        required: true
+        default: develop
+      source_sha:
+        description: Expected full source commit SHA
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -34,7 +39,14 @@ jobs:
         run: dnf -y install cmake 'cmake(KDecoration3)' 'cmake(KF6CoreAddons)' 'cmake(KF6Config)' 'cmake(KF6ColorScheme)'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ inputs.source_ref }}
           persist-credentials: false
+      - name: Verify exact source checkout
+        env:
+          EXPECTED_SHA: ${{ inputs.source_sha }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - name: Fetch the layer-shell protocol of the wlroots release
         run: |
           mkdir -p wlroots/protocol

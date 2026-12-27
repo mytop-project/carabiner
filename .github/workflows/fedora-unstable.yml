@@ -4,6 +4,15 @@ on:
     branches: [unstable]
   workflow_dispatch:
     inputs:
+      source_ref:
+        description: Branch, tag or full commit to qualify (release publication requires unstable)
+        type: string
+        required: true
+        default: develop
+      source_sha:
+        description: Expected full source commit SHA
+        type: string
+        required: true
       lavender_management_a4:
         description: Build the pinned Fedora 45 Lavender management test artifacts (develop only)
         type: boolean
@@ -31,6 +40,8 @@ jobs:
     if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop'
     runs-on: ubuntu-24.04
     outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+      release_allowed: ${{ steps.source.outputs.release_allowed }}
       a4: ${{ steps.revisions.outputs.a4 }}
       fedora: ${{ steps.revisions.outputs.fedora }}
       controls: ${{ steps.revisions.outputs.controls }}
@@ -45,13 +56,33 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || github.sha }}
           persist-credentials: false
           path: lockstep
           sparse-checkout: |
             packaging/lavender-lockstep.env
             packaging/mytop-unstable.repo
             packaging/onii-rainbow-unstable.repo
+      - name: Resolve and verify the requested source commit
+        id: source
+        env:
+          SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || github.ref }}
+          EXPECTED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SOURCE_REF" != main && "$SOURCE_REF" != refs/heads/main ]]
+          resolved=$(git -C lockstep rev-parse HEAD)
+          test "$resolved" = "$EXPECTED_SHA"
+          echo "sha=$resolved" >> "$GITHUB_OUTPUT"
+          echo "Source ref $SOURCE_REF resolved to $resolved" >> "$GITHUB_STEP_SUMMARY"
+          release_allowed=false
+          if [[ $GITHUB_REF == refs/heads/unstable && $resolved == "$GITHUB_SHA" &&
+                ( $SOURCE_REF == unstable || $SOURCE_REF == refs/heads/unstable ) ]]; then
+            release_allowed=true
+          fi
+          echo "release_allowed=$release_allowed" >> "$GITHUB_OUTPUT"
       - name: Verify Onii Rainbow DNF repo definitions
         shell: bash
         working-directory: lockstep/packaging
@@ -120,7 +151,7 @@ jobs:
         run: dnf -y install gcc-c++ 'pkgconfig(Qt6Gui)'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.sources.outputs.source_sha }}
           persist-credentials: false
           path: compositor
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -204,6 +235,7 @@ jobs:
       - name: Build the native session RPMs
         shell: bash
         env:
+          SOURCE_SHA: ${{ needs.sources.outputs.source_sha }}
           BUILD_A4: ${{ needs.sources.outputs.a4 }}
           CONTROLS_REVISION: ${{ needs.sources.outputs.controls }}
           CONTAINERS_REVISION: ${{ needs.sources.outputs.containers }}
@@ -216,7 +248,7 @@ jobs:
           WORKSPACE_SHA: ${{ needs.sources.outputs.workspace_sha }}
         run: |
           set -eu
-          test "$(git -C compositor rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C compositor rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C containers rev-parse HEAD)" = "$CONTAINERS_REVISION"
           test "$(git -C lavender rev-parse HEAD)" = "$LAVENDER_REVISION"
           test "$(git -C windowcast rev-parse HEAD)" = "$WINDOWCAST_REVISION"
@@ -280,7 +312,7 @@ jobs:
               cp "$top"/RPMS/noarch/onii-lavender-desktop-[0-9]*.rpm repository/
             fi
           fi
-          printf 'mytop-compositor %s\nmytop-containers %s\nlavender-session %s\nwindowcast %s\n' "$GITHUB_SHA" \
+          printf 'mytop-compositor %s\nmytop-containers %s\nlavender-session %s\nwindowcast %s\n' "$SOURCE_SHA" \
             "$CONTAINERS_REVISION" "$LAVENDER_REVISION" "$WINDOWCAST_REVISION" > repository/source-revisions.txt
           if test "$BUILD_A4" = true; then
             test "$(rpm -E '%fedora')" = 45
@@ -776,6 +808,7 @@ jobs:
       - run: dnf -y install git createrepo_c unzip curl
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ needs.sources.outputs.source_sha }}
           path: compositor
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -791,11 +824,12 @@ jobs:
       - name: Install the released Fedora 45 desktop and upgrade only its metapackage
         shell: bash
         env:
+          SOURCE_SHA: ${{ needs.sources.outputs.source_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           (cd repository && sha256sum -c SHA256SUMS)
-          grep -Fx "mytop-compositor $GITHUB_SHA" repository/source-revisions.txt
+          grep -Fx "mytop-compositor $SOURCE_SHA" repository/source-revisions.txt
           mkdir -p previous proof
           curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
             https://api.github.com/repos/mytop-project/carabiner/actions/artifacts/17028246999/zip -o previous.zip
@@ -824,6 +858,7 @@ jobs:
           path: proof/
           if-no-files-found: error
   apk:
+    needs: sources
     name: apk (${{ matrix.arch }}, Alpine ${{ matrix.release }})
     # Only unstable may publish; develop uses a throwaway key.
     if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop'
@@ -840,11 +875,16 @@ jobs:
     permissions:
       contents: read
     # The signing key is the secret APK_SIGNING_KEY of this environment, which only the unstable branch may use.
-    environment: ${{ github.ref == 'refs/heads/unstable' && 'unstable' || '' }}
+    environment: ${{ needs.sources.outputs.release_allowed == 'true' && 'unstable' || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ needs.sources.outputs.source_sha }}
           persist-credentials: false
+      - name: Verify exact source checkout
+        env:
+          SOURCE_SHA: ${{ needs.sources.outputs.source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - name: Fetch the verified ATL apks
         if: matrix.atl
         shell: bash
@@ -912,7 +952,7 @@ jobs:
           ls -l "atl-in/$arch"
       - name: Build and sign the apk repository with the Onii Rainbow key
         env:
-          APK_SIGNING_KEY: ${{ github.ref == 'refs/heads/unstable' && secrets.APK_SIGNING_KEY || '' }}
+          APK_SIGNING_KEY: ${{ needs.sources.outputs.release_allowed == 'true' && secrets.APK_SIGNING_KEY || '' }}
         run: |
           set -eu
           umask 077
@@ -944,9 +984,9 @@ jobs:
           path: out/
           if-no-files-found: error
   publish:
-    needs: [rpm, apk]
+    needs: [sources, rpm, apk]
     # A failed apk build must not stop the Fedora repository from publishing.
-    if: ${{ !cancelled() && needs.rpm.result == 'success' && github.ref == 'refs/heads/unstable' }}
+    if: ${{ !cancelled() && needs.rpm.result == 'success' && github.ref == 'refs/heads/unstable' && needs.sources.outputs.release_allowed == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -959,6 +999,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ needs.sources.outputs.source_sha }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
