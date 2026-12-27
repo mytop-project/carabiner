@@ -796,7 +796,7 @@ struct window {
     struct window *xwayland_popup_parent;
     bool xwayland_activated;
     struct wl_listener associate, dissociate, request_configure, set_geometry, set_override_redirect, tree_destroy;
-    struct wl_listener set_decorations, set_window_type;
+    struct wl_listener set_decorations, set_window_type, request_skip_taskbar;
     struct wlr_scene_tree *xwayland_contents;  // the X11 surface's tree, inside the decoration frame
 #endif
 };
@@ -4336,6 +4336,11 @@ static struct output *window_output(struct server *server, double x, double y) {
 
 static bool task_in_scope(const struct window *window) {
     const struct server *server = window->server;
+#if WLR_HAS_XWAYLAND
+    if (window->xsurface && window->xsurface->skip_taskbar) {
+        return false;
+    }
+#endif
     return server->taskbar && (server->panel_client || headless_host_admitted(server->headless_host)) && !server->locked
         && window_on_current_desktop(window) && window->surface->mapped && !window->skip_taskbar
         && !plasma_shell_is_applet_popup(server->plasma_shell, window->surface);
@@ -6752,6 +6757,7 @@ static void xwayland_destroy_window(struct wl_listener *listener, void *data) {
     wl_list_remove(&window->set_override_redirect.link);
     wl_list_remove(&window->set_decorations.link);
     wl_list_remove(&window->set_window_type.link);
+    wl_list_remove(&window->request_skip_taskbar.link);
     free(window);
 }
 
@@ -6828,6 +6834,15 @@ static void xwayland_window_type_changed(struct wl_listener *listener, void *dat
     update_window_decoration(window);
 }
 
+static void xwayland_request_skip_taskbar(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct window *window = wl_container_of(listener, window, request_skip_taskbar);
+    // wlroots updates the state before emitting the request signal.
+    if (!wl_list_empty(&window->mapped_link)) {
+        sync_taskbar_window(window);
+    }
+}
+
 static void new_xwayland_surface(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_xwayland_surface);
     struct wlr_xwayland_surface *surface = data;
@@ -6856,6 +6871,8 @@ static void new_xwayland_surface(struct wl_listener *listener, void *data) {
     listen_wayland(&surface->events.set_override_redirect, &window->set_override_redirect, xwayland_override_redirect_changed);
     listen_wayland(&surface->events.set_decorations, &window->set_decorations, xwayland_decorations_changed);
     listen_wayland(&surface->events.set_window_type, &window->set_window_type, xwayland_window_type_changed);
+    listen_wayland(&surface->events.request_skip_taskbar, &window->request_skip_taskbar,
+        xwayland_request_skip_taskbar);
 }
 #endif
 

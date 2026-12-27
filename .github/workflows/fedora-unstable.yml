@@ -1,7 +1,7 @@
 name: Fedora Unstable packages
 on:
   push:
-    branches: [unstable, "review/**"]
+    branches: [unstable]
   workflow_dispatch:
     inputs:
       lavender_management_a4:
@@ -28,7 +28,7 @@ jobs:
   sources:
     env:
       A4_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.lavender_management_a4 }}
-    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop'
     runs-on: ubuntu-24.04
     outputs:
       a4: ${{ steps.revisions.outputs.a4 }}
@@ -91,34 +91,17 @@ jobs:
           . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"
           [[ $LAVENDER_DESKTOP_MANAGER_REV =~ ^[0-9a-f]{40}$ ]]
           echo "controls=$LAVENDER_DESKTOP_MANAGER_REV" >> "$GITHUB_OUTPUT"
-          if [[ $GITHUB_REF == refs/heads/develop || $GITHUB_REF == refs/heads/unstable ||
-                $GITHUB_REF == refs/heads/review/lavender-window-switcher ||
-                $GITHUB_REF == refs/heads/review/lilac-shell-repository ]]; then
-            for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
-              [[ $rev =~ ^[0-9a-f]{40}$ ]]
-            done
-            {
-              echo "containers=$LAVENDER_DESKTOP_CONTAINERS_REV"
-              echo "lavender=$LAVENDER_DESKTOP_SESSION_REV"
-              echo "windowcast=$LAVENDER_DESKTOP_WINDOWCAST_REV"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          source_ref=$GITHUB_REF
-          for source in containers:mytop-containers lavender:lavender-session windowcast:windowcast; do
-            name=${source%%:*}
-            repository=${source#*:}
-            revision=$(git ls-remote --exit-code "https://github.com/mytop-project/$repository.git" \
-              "$source_ref" | cut -f1)
-            if [[ ! $revision =~ ^[0-9a-f]{40}$ ]]; then
-              printf 'Invalid Unstable revision for %s\n' "$repository" >&2
-              exit 1
-            fi
-            printf '%s=%s\n' "$name" "$revision" >> "$GITHUB_OUTPUT"
+          for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
+            [[ $rev =~ ^[0-9a-f]{40}$ ]]
           done
+          {
+            echo "containers=$LAVENDER_DESKTOP_CONTAINERS_REV"
+            echo "lavender=$LAVENDER_DESKTOP_SESSION_REV"
+            echo "windowcast=$LAVENDER_DESKTOP_WINDOWCAST_REV"
+          } >> "$GITHUB_OUTPUT"
   rpm:
     needs: sources
-    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/review/')
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -842,8 +825,8 @@ jobs:
           if-no-files-found: error
   apk:
     name: apk (${{ matrix.arch }}, Alpine ${{ matrix.release }})
-    # Only unstable may publish; develop and the dedicated Lilac review use a throwaway key.
-    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/review/lilac-shell-repository'
+    # Only unstable may publish; develop uses a throwaway key.
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop'
     strategy:
       fail-fast: false
       matrix:
