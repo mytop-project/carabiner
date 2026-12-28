@@ -268,6 +268,9 @@ test -x %{buildroot}%{_libexecdir}/mytop-screenshot
 test -x %{buildroot}%{_libexecdir}/rainbow-launch-icon
 test -x %{buildroot}%{_libexecdir}/rainbow-decoration
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell
+%if 0%{?with_lavender_desktop}
+test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-user-scope
+%endif
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-launcher
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-lock
 test -r %{buildroot}%{_datadir}/mytop-session/mytop-lavender-env
@@ -301,6 +304,9 @@ rm %{buildroot}%{_datadir}/xdg-desktop-portal/mytop-portals.conf \
 %meson_test
 %if 0%{?with_lavender_session}
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell"
+%if 0%{?with_lavender_desktop}
+/bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-user-scope"
+%endif
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-env"
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-autostart"
 /bin/sh -n "%{buildroot}%{_datadir}/mytop-session/mytop-lavender-bus-run"
@@ -342,6 +348,10 @@ fi
 %{_libexecdir}/rainbow-decoration
 %{_datadir}/mytop-session/mytop-lavender-env
 %{_datadir}/mytop-session/mytop-lavender-shell
+# Historical A4 intentionally keeps its older session source.
+%if 0%{?with_lavender_desktop}
+%{_datadir}/mytop-session/mytop-lavender-user-scope
+%endif
 %{_datadir}/mytop-session/mytop-lavender-launcher
 %{_datadir}/mytop-session/mytop-lavender-lock
 %{_datadir}/mytop-session/mytop-lavender-autostart
