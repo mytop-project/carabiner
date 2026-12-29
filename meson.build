@@ -847,6 +847,15 @@ launch_feedback_test = executable(
   include_directories: include_directories('.'),
 )
 test('launch-feedback', launch_feedback_test, timeout: 30)
+
+launch_icon_pipe_test = executable(
+  'test-launch-icon-pipe',
+  ['tests/test_launch_icon_pipe.c', 'launch_feedback.c'],
+  dependencies: [libm],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('launch-icon-pipe', launch_icon_pipe_test, timeout: 30)
 decoration_test = executable(
   'test-decoration',
   ['tests/test_decoration.c', 'decoration.c'],

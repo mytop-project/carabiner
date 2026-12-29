@@ -212,7 +212,7 @@ static void request_icon(struct launch_session *session, const struct startup *s
     int pixels = launch_feedback_icon_size(session->host.cursor_size) * scale;
     if (pixels > HELPER_MAX_SIZE) pixels = HELPER_MAX_SIZE;
     int pipe_fds[2];
-    if (pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK) != 0) return;
+    if (launch_feedback_pipe(pipe_fds) != 0) return;
     char size_arg[16];
     snprintf(size_arg, sizeof(size_arg), "%d", pixels);
     char *argv[] = {(char *)path, (char *)(startup->icon[0] ? startup->icon : "system-run"), size_arg, NULL};

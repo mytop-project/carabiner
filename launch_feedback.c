@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /* Launch feedback: KDE's klaunchrc, desktop file lookup and KWin's bounce maths. */
+#define _GNU_SOURCE
 #include "launch_feedback.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,4 +221,17 @@ void launch_feedback_clamp(int cursor_size, int pointer_x, int pointer_y, int bo
     if (top < box_y + margin) top = box_y + margin;
     frame->dx = left - pointer_x;
     frame->dy = top - pointer_y;
+}
+
+int launch_feedback_pipe(int fds[2]) {
+    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+    const int flags = fcntl(fds[0], F_GETFL);
+    if (flags < 0 || fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+        const int error = errno;
+        close(fds[0]);
+        close(fds[1]);
+        errno = error;
+        return -1;
+    }
+    return 0;
 }

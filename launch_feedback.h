@@ -58,3 +58,6 @@ void launch_feedback_frame_at(int cursor_size, bool bouncing, uint32_t elapsed_m
 // Keeps the icon at least a quarter of the offset inside the output box (KWin does the same).
 void launch_feedback_clamp(int cursor_size, int pointer_x, int pointer_y, int box_x, int box_y, int box_width,
     int box_height, struct launch_feedback_frame *frame);
+
+// The compositor reads asynchronously; its helper must be able to write a complete icon.
+int launch_feedback_pipe(int fds[2]);
