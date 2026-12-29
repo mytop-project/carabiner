@@ -80,6 +80,10 @@ static void test_desktop_files(void) {
     write_file("system/applications/kdequiet.desktop",
         "[Desktop Entry]\nIcon=kq\nStartupNotify=true\nX-KDE-StartupNotify=false\n");
     write_file("system/applications/hidden.desktop", "[Desktop Entry]\nIcon=h\nHidden=true\n");
+    write_file("home/applications/masked.desktop", "[Desktop Entry]\nHidden=true\n");
+    write_file("system/applications/masked.desktop", "[Desktop Entry]\nIcon=system-masked\n");
+    write_file("local/applications/masked-local.desktop", "[Desktop Entry]\nHidden=true\n");
+    write_file("system/applications/masked-local.desktop", "[Desktop Entry]\nIcon=system-masked\n");
     write_file("system/applications/badicon.desktop", "[Desktop Entry]\nIcon=../../evil\n");
     write_file("system/applications/pathicon.desktop", "[Desktop Entry]\nIcon=/usr/share/pixmaps/app.png\n");
     write_file("local/applications/override.desktop", "[Desktop Entry]\nIcon=from-local\n");
@@ -93,6 +97,8 @@ static void test_desktop_files(void) {
     CHECK(launch_feedback_find_app("quiet", home, dirs, &app) && !app.notify);
     CHECK(launch_feedback_find_app("kdequiet", home, dirs, &app) && !app.notify);
     CHECK(!launch_feedback_find_app("hidden", home, dirs, &app) && !app.found);
+    CHECK(!launch_feedback_find_app("masked", home, dirs, &app) && !app.found);
+    CHECK(!launch_feedback_find_app("masked-local", home, dirs, &app) && !app.found);
     CHECK(launch_feedback_find_app("badicon", home, dirs, &app) && app.icon[0] == '\0');
     CHECK(launch_feedback_find_app("pathicon", home, dirs, &app) && strcmp(app.icon, "/usr/share/pixmaps/app.png") == 0);
     CHECK(launch_feedback_find_app("override", home, dirs, &app) && strcmp(app.icon, "from-home") == 0);

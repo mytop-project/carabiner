@@ -35,7 +35,7 @@ struct launch_app {
 };
 
 // Finds applications/<app_id>.desktop in data_home, then each ':'-separated entry of data_dirs (NULL or
-// empty: /usr/local/share:/usr/share) and reads its [Desktop Entry]. Hidden=true counts as not found.
+// empty: /usr/local/share:/usr/share) and reads its [Desktop Entry]. Hidden=true masks lower-priority entries.
 bool launch_feedback_find_app(const char *app_id, const char *data_home, const char *data_dirs,
     struct launch_app *app);
 // Reads one .desktop file (exposed for the tests).

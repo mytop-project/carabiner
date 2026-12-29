@@ -113,9 +113,11 @@ static bool valid_icon(const char *icon) {
     return icon[0] != '.';
 }
 
-bool launch_feedback_read_desktop_file(const char *path, struct launch_app *app) {
+enum desktop_file_result { DESKTOP_FILE_ABSENT, DESKTOP_FILE_HIDDEN, DESKTOP_FILE_FOUND };
+
+static enum desktop_file_result read_desktop_file(const char *path, struct launch_app *app) {
     FILE *file = fopen(path, "re");
-    if (!file) return false;
+    if (!file) return DESKTOP_FILE_ABSENT;
     *app = (struct launch_app){.notify = true};
     char buffer[MAX_LINE];
     bool in_entry = false, seen_entry = false, hidden = false;
@@ -145,31 +147,43 @@ bool launch_feedback_read_desktop_file(const char *path, struct launch_app *app)
     fclose(file);
     if (!seen_entry || hidden) {
         *app = (struct launch_app){0};
-        return false;
+        return seen_entry && hidden ? DESKTOP_FILE_HIDDEN : DESKTOP_FILE_ABSENT;
     }
     // KWin: X-KDE-StartupNotify wins, then StartupNotify, then true.
     app->notify = kde_notify >= 0 ? kde_notify : notify >= 0 ? notify : true;
     app->found = true;
-    return true;
+    return DESKTOP_FILE_FOUND;
 }
 
-static bool try_dir(const char *dir, size_t dir_length, const char *app_id, struct launch_app *app) {
-    if (dir_length == 0 || dir[0] != '/') return false;
+bool launch_feedback_read_desktop_file(const char *path, struct launch_app *app) {
+    return read_desktop_file(path, app) == DESKTOP_FILE_FOUND;
+}
+
+static enum desktop_file_result try_dir(const char *dir, size_t dir_length, const char *app_id,
+        struct launch_app *app) {
+    if (dir_length == 0 || dir[0] != '/') return DESKTOP_FILE_ABSENT;
     char path[1024];
     int n = snprintf(path, sizeof(path), "%.*s/applications/%s.desktop", (int)dir_length, dir, app_id);
-    return n > 0 && (size_t)n < sizeof(path) && launch_feedback_read_desktop_file(path, app);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return DESKTOP_FILE_ABSENT;
+    return read_desktop_file(path, app);
 }
 
 bool launch_feedback_find_app(const char *app_id, const char *data_home, const char *data_dirs,
         struct launch_app *app) {
     *app = (struct launch_app){0};
     if (!launch_feedback_valid_app_id(app_id)) return false;
-    if (data_home && try_dir(data_home, strlen(data_home), app_id, app)) return true;
+    // A higher-priority Hidden=true desktop entry masks every lower-priority
+    // copy of that id. It is not the same as a missing entry.
+    if (data_home) {
+        enum desktop_file_result result = try_dir(data_home, strlen(data_home), app_id, app);
+        if (result != DESKTOP_FILE_ABSENT) return result == DESKTOP_FILE_FOUND;
+    }
     const char *dirs = data_dirs && *data_dirs ? data_dirs : "/usr/local/share:/usr/share";
     for (const char *start = dirs; *start;) {
         const char *end = strchr(start, ':');
         size_t length = end ? (size_t)(end - start) : strlen(start);
-        if (try_dir(start, length, app_id, app)) return true;
+        enum desktop_file_result result = try_dir(start, length, app_id, app);
+        if (result != DESKTOP_FILE_ABSENT) return result == DESKTOP_FILE_FOUND;
         if (!end) break;
         start = end + 1;
     }
