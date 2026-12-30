@@ -842,6 +842,24 @@ jobs:
           xvfb-run -a ctest --test-dir "$RUNNER_TEMP/atl-kcm-build" \
             -R '^android_apps_native_kcm_test$' --output-on-failure -V | tee proof/atl-settings-native.txt
           rpm -V onii-lavender-settings onii-atl
+      - name: Qualify native shared ATL App Info against the installed marked Settings module
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          dnf -y --repofrompath="lavender-local,file://$PWD/repository" --setopt=lavender-local.gpgcheck=0 \
+            install lavender-workspace-devel
+          test "$(rpm -q --qf '%{URL}' lavender-libkworkspace)" = "https://github.com/mytop-project/lavender-workspace/tree/$LAVENDER_DESKTOP_WORKSPACE_SOURCE"
+          source="$RUNNER_TEMP/rainbow-atl-app-info-source"
+          git init "$source"
+          git -C "$source" remote add origin https://github.com/mytop-project/lavender-workspace.git
+          git -C "$source" fetch --depth 1 --filter=blob:none origin "$LAVENDER_DESKTOP_WORKSPACE_SOURCE"
+          git -C "$source" sparse-checkout set packaging/fedora45
+          git -C "$source" checkout --detach FETCH_HEAD
+          test "$(git -C "$source" rev-parse HEAD)" = "$LAVENDER_DESKTOP_WORKSPACE_SOURCE"
+          bash "$source/packaging/fedora45/check-atl-app-info.sh" present | tee proof/atl-app-info-native.txt
+          rpm -V lavender-libkworkspace lavender-kicker-plugin onii-lavender-settings onii-atl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
         with:
