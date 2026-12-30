@@ -810,6 +810,38 @@ jobs:
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
         shell: bash
         run: bash compositor/packaging/check-native-manager.sh
+      - name: Open the installed Fedora 45 Android Apps Settings module against its native fixture
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        env:
+          ATL_LAVENDER_SETTINGS_EXECUTABLE: /usr/bin/lavender-settings
+        run: |
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          test "$(rpm -qf --qf '%{NAME}' /usr/bin/lavender-settings)" = onii-lavender-settings
+          plugin=/usr/lib64/lavender-settings/plugins/plasma/kcms/systemsettings/kcm_rainbow_android_apps.so
+          test "$(rpm -qf --qf '%{NAME}' "$plugin")" = onii-atl
+          rpm -V onii-lavender-settings onii-atl
+          dnf -y install gcc-c++ cmake ninja-build qt6-qtbase-devel qt6-qtdeclarative-devel \
+            extra-cmake-modules 'cmake(KF6KCMUtils)' 'cmake(KF6CoreAddons)' 'cmake(KF6I18n)' \
+            kf6-kirigami dbus-daemon xorg-x11-server-Xvfb xorg-x11-xauth
+          source="$RUNNER_TEMP/atl-kcm-source"
+          git init "$source"
+          git -C "$source" remote add origin https://github.com/bi0shacker001/android_translation_layer.git
+          git -C "$source" fetch --depth 1 --filter=blob:none origin "$LAVENDER_ATL_SOURCE"
+          git -C "$source" sparse-checkout set onii/android-apps
+          git -C "$source" checkout --detach FETCH_HEAD
+          test "$(git -C "$source" rev-parse HEAD)" = "$LAVENDER_ATL_SOURCE"
+          cmake -S "$source/onii/android-apps/kcm" -B "$RUNNER_TEMP/atl-kcm-build" -G Ninja \
+            -DCMAKE_INSTALL_PREFIX=/usr -DKDE_INSTALL_LIBDIR=lib64 -DBUILD_TESTING=ON \
+            -DATL_KCM_TEST_ROOT=/usr/lib64/lavender-settings/plugins
+          cmake --build "$RUNNER_TEMP/atl-kcm-build" --target android_apps_native_kcm_test -j3
+          # Do not install the freshly built module. Exercise the unchanged RPM-installed
+          # private plugin and maintained Settings executable, on the fixture's private bus.
+          mkdir -p proof
+          xvfb-run -a ctest --test-dir "$RUNNER_TEMP/atl-kcm-build" \
+            -R '^android_apps_native_kcm_test$' --output-on-failure -V | tee proof/atl-settings-native.txt
+          rpm -V onii-lavender-settings onii-atl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
         with:
