@@ -1090,6 +1090,10 @@ jobs:
             done
           done
           cmp packaging/apk/onii-rainbow.rsa.pub site/apk/onii-rainbow.rsa.pub
+      - name: Preserve exact Carabiner package source snapshots
+        run: |
+          python3 packaging/apk/test-preserve-carabiner-snapshots.py
+          python3 packaging/apk/preserve-carabiner-snapshots.py site
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
         with:
           name: github-pages-${{ github.run_attempt }}
