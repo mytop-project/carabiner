@@ -12,7 +12,13 @@ permissions:
   contents: read
 
 jobs:
+  headless:
+    uses: ./.github/workflows/headless-apk-review.yml
+    with:
+      source_ref: ${{ github.sha }}
+      source_sha: ${{ github.sha }}
   apk:
+    needs: headless
     name: apk (${{ matrix.arch }}, Alpine ${{ matrix.release }})
     strategy:
       fail-fast: false
@@ -20,20 +26,37 @@ jobs:
         include:
           - {arch: x86_64, runner: ubuntu-24.04, release: "3.23"}
           - {arch: aarch64, runner: ubuntu-24.04-arm, release: "3.23"}
+          - {arch: x86_64, runner: ubuntu-24.04, release: "3.24"}
+          - {arch: aarch64, runner: ubuntu-24.04-arm, release: "3.24"}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Fetch the exact same-run Carabiner package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: carabiner-headless-alpine-${{ matrix.release }}-${{ matrix.arch }}
+          path: carabiner-in/${{ matrix.arch }}
+      - name: Verify exact source and artifact
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          RELEASE: ${{ matrix.release }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 packaging/apk/test-verify-carabiner-artifact.py
+          python3 packaging/apk/verify-carabiner-artifact.py "carabiner-in/$ARCH" "$SOURCE_SHA" "$RELEASE" "$ARCH"
       - name: Build the packages and the signed index in an Alpine container
         run: |
           set -eu
-          docker run --rm -v "$PWD:/w" -w /w -e ONII_APK_RELEASE=${{ matrix.release }} -e OUT=/w/out \
+          docker run --rm -v "$PWD:/w" -w /w -e ONII_APK_RELEASE=${{ matrix.release }} -e ONII_APK_SOURCE_SHA="$GITHUB_SHA" -e ONII_APK_EXTRA=/w/carabiner-in -e OUT=/w/out \
             alpine:${{ matrix.release }} sh /w/packaging/apk/ci-build.sh
       - name: Install from it in a clean Alpine container
         run: |
           set -eu
-          docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
+          docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out -e ONII_APK_RELEASE=${{ matrix.release }} -e ONII_APK_SOURCE_SHA="$GITHUB_SHA" alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: onii-apk-test-${{ matrix.arch }}-${{ matrix.release }}

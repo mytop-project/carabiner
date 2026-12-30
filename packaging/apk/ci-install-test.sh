@@ -44,6 +44,38 @@ if ls "$out/$arch"/onii-atl-*.apk >/dev/null 2>&1; then
     apk info --provides onii-atl | grep -q android-translation-layer || fail "onii-atl does not provide android-translation-layer"
     echo "ATL installed from the Onii Rainbow repository on $arch"
 fi
+# 4b. Carabiner (durable standard package) on the stable releases: the exact package must be in the signed repository,
+# install from it with only the Onii Rainbow key trusted, run natively and match the published provenance.
+case "${ONII_APK_RELEASE:-}" in 3.23) crel=4 ;; 3.24) crel=3 ;; *) crel= ;; esac
+if [ -n "$crel" ]; then
+    cver=0.1.0_git20261226-r$crel
+    # Use the exact stock repositories used by the standalone native qualification.
+    for channel in main community; do
+        url="https://dl-cdn.alpinelinux.org/alpine/v$ONII_APK_RELEASE/$channel"
+        grep -Fxq "$url" /etc/apk/repositories || echo "$url" >> /etc/apk/repositories
+    done
+    cpkg=mytop-compositor-headless-$cver.apk
+    test -f "$out/$arch/$cpkg" || fail "missing Carabiner package $cpkg"
+    test "$(ls "$out/$arch"/mytop-compositor-headless-*.apk | wc -l)" = 1 || fail "expected exactly one Carabiner package"
+    prov="$out/$arch/carabiner-provenance.json"
+    pkgsha=$(sha256sum "$out/$arch/$cpkg" | cut -d' ' -f1)
+    keysha=$(sha256sum "$out/onii-rainbow.rsa.pub" | cut -d' ' -f1)
+    echo "${ONII_APK_SOURCE_SHA:-}" | grep -Eq '^[0-9a-f]{40}$' || fail "missing expected source commit"
+    apk verify "$out/$arch/$cpkg" || fail "final package signature was refused"
+    for want in "\"source\":\"$ONII_APK_SOURCE_SHA\"" "\"key\":\"onii-rainbow.rsa.pub\"" "\"package\":\"$cpkg\"" "\"packageSha256\":\"$pkgsha\"" "\"keySha256\":\"$keysha\"" "\"series\":\"$ONII_APK_RELEASE\"" "\"arch\":\"$arch\""; do
+        grep -Fq -- "$want" "$prov" || fail "provenance lacks $want"
+    done
+    echo "$repo" > /etc/apk/repositories.d/onii-rainbow.list
+    apk update >/dev/null
+    apk add --no-cache "mytop-compositor-headless=$cver" || fail "Carabiner did not install from the signed repository"
+    apk info -e mytop-compositor-headless >/dev/null || fail "Carabiner is not installed"
+    for binary in /usr/bin/mytop-compositor /usr/bin/mytop-host-attach; do
+        test -x "$binary" || fail "$binary missing"
+        ldd "$binary" > /tmp/ldd-output 2>&1 || fail "ldd failed for $binary"
+        if grep -E "not found|Error loading|Error relocating" /tmp/ldd-output; then fail "$binary has unresolved libraries"; fi
+    done
+    echo "Carabiner $cver installed from the Onii Rainbow repository on $arch"
+fi
 # 5. Lilac stage 1 (tracker #1012), when the repository carries it: one package pulls in ATL, stock KDE Connect, the agent and
 # the Devices page; the agent answers on a private session bus through D-Bus activation.
 if ls "$out/$arch"/onii-lilac-[0-9]*.apk >/dev/null 2>&1; then

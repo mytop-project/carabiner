@@ -862,8 +862,17 @@ jobs:
           name: manager-upgrade-proof
           path: proof/
           if-no-files-found: error
-  apk:
+  headless:
     needs: sources
+    if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/headless-apk-review.yml
+    with:
+      source_ref: ${{ needs.sources.outputs.source_sha }}
+      source_sha: ${{ needs.sources.outputs.source_sha }}
+  apk:
+    needs: [sources, headless]
     name: apk (${{ matrix.arch }}, Alpine ${{ matrix.release }})
     # Only unstable may publish; develop uses a throwaway key.
     if: github.ref == 'refs/heads/unstable' || github.ref == 'refs/heads/develop'
@@ -873,6 +882,8 @@ jobs:
         include:
           - {arch: x86_64, runner: ubuntu-24.04, release: "3.23"}
           - {arch: aarch64, runner: ubuntu-24.04-arm, release: "3.23"}
+          - {arch: x86_64, runner: ubuntu-24.04, release: "3.24"}
+          - {arch: aarch64, runner: ubuntu-24.04-arm, release: "3.24"}
           # edge carries ATL: postmarketOS edge (OnePlus 6T, tracker #1007) resolves libraries from Alpine edge.
           - {arch: x86_64, runner: ubuntu-24.04, release: edge, atl: true}
           - {arch: aarch64, runner: ubuntu-24.04-arm, release: edge, atl: true}
@@ -890,6 +901,22 @@ jobs:
         env:
           SOURCE_SHA: ${{ needs.sources.outputs.source_sha }}
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Fetch the exact same-run Carabiner package
+        if: matrix.release != 'edge'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: carabiner-headless-alpine-${{ matrix.release }}-${{ matrix.arch }}
+          path: carabiner-in/${{ matrix.arch }}
+      - name: Validate the Carabiner package before re-signing
+        if: matrix.release != 'edge'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.sources.outputs.source_sha }}
+          RELEASE: ${{ matrix.release }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          python3 packaging/apk/verify-carabiner-artifact.py "carabiner-in/$ARCH" "$SOURCE_SHA" "$RELEASE" "$ARCH"
       - name: Fetch the verified ATL apks
         if: matrix.atl
         shell: bash
@@ -958,12 +985,18 @@ jobs:
       - name: Build and sign the apk repository with the Onii Rainbow key
         env:
           APK_SIGNING_KEY: ${{ needs.sources.outputs.release_allowed == 'true' && secrets.APK_SIGNING_KEY || '' }}
+          RELEASE_ALLOWED: ${{ needs.sources.outputs.release_allowed }}
+          SOURCE_SHA: ${{ needs.sources.outputs.source_sha }}
         run: |
           set -eu
           umask 077
           keydir=$(mktemp -d)
           trap 'rm -rf "$keydir"' EXIT
           keyargs=""
+          if [ "$RELEASE_ALLOWED" = true ] && [ -z "$APK_SIGNING_KEY" ]; then
+            echo "Release build requires the APK_SIGNING_KEY secret; refusing a throwaway key." >&2
+            exit 1
+          fi
           if [ -n "$APK_SIGNING_KEY" ]; then
             printf '%s\n' "$APK_SIGNING_KEY" > "$keydir/onii-rainbow.rsa"
             # The published public key must be the one that belongs to the secret.
@@ -976,21 +1009,25 @@ jobs:
             echo "No signing key on this branch: throwaway key, nothing is published."
           fi
           extra=""
-          if [ -d atl-in ]; then extra="-e ONII_APK_EXTRA=/w/atl-in"; fi
-          docker run --rm -v "$PWD:/w" $keyargs -w /w -e ONII_APK_RELEASE=${{ matrix.release }} $extra \
+          if [ -d carabiner-in ]; then extra="-e ONII_APK_EXTRA=/w/carabiner-in"
+          elif [ -d atl-in ]; then extra="-e ONII_APK_EXTRA=/w/atl-in"; fi
+          docker run --rm -v "$PWD:/w" $keyargs -w /w -e ONII_APK_RELEASE=${{ matrix.release }} -e ONII_APK_SOURCE_SHA="$SOURCE_SHA" $extra \
             -e OUT=/w/out alpine:${{ matrix.release }} sh /w/packaging/apk/ci-build.sh
       - name: Install from it in a clean Alpine container
+        env:
+          SOURCE_SHA: ${{ needs.sources.outputs.source_sha }}
         run: |
           set -eu
-          docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out -e ONII_APK_RELEASE=${{ matrix.release }} alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
+          docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out -e ONII_APK_RELEASE=${{ matrix.release }} -e ONII_APK_SOURCE_SHA="$SOURCE_SHA" alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: onii-apk-${{ matrix.arch }}-${{ matrix.release }}
           path: out/
           if-no-files-found: error
   publish:
-    needs: [sources, rpm, apk]
-    # A failed apk build must not stop the Fedora repository from publishing.
+    needs: [sources, rpm, headless, apk]
+    # RPM builds stay independent of apk, but the Pages site is one complete site: a failed mandatory
+    # APK matrix must never replace the previous APK repository with partial output (see first step).
     if: ${{ !cancelled() && needs.rpm.result == 'success' && github.ref == 'refs/heads/unstable' && needs.sources.outputs.release_allowed == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -1002,6 +1039,15 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Refuse to replace the Pages site with a partial APK repository
+        env:
+          HEADLESS_RESULT: ${{ needs.headless.result }}
+          APK_RESULT: ${{ needs.apk.result }}
+        run: |
+          if [ "$HEADLESS_RESULT" != success ] || [ "$APK_RESULT" != success ]; then
+            echo "A mandatory APK build failed (headless=$HEADLESS_RESULT, apk=$APK_RESULT). Pages is one complete site and no exact prior APK subtree is available, so the previous site stays in place." >&2
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.sources.outputs.source_sha }}
@@ -1031,6 +1077,17 @@ jobs:
             cp "$dir/$arch/"* "site/apk/unstable/v$release/$arch/"
             cp "$dir/onii-rainbow.rsa.pub" site/apk/onii-rainbow.rsa.pub
           done
+          for release in 3.23 3.24; do
+            for arch in x86_64 aarch64; do
+              test -s "site/apk/unstable/v$release/$arch/carabiner-provenance.json"
+            done
+          done
+          for release in 3.23 3.24 edge; do
+            for arch in x86_64 aarch64; do
+              test -s "site/apk/unstable/v$release/$arch/APKINDEX.tar.gz"
+            done
+          done
+          cmp packaging/apk/onii-rainbow.rsa.pub site/apk/onii-rainbow.rsa.pub
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
         with:
           name: github-pages-${{ github.run_attempt }}

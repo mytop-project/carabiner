@@ -1,5 +1,15 @@
 name: Carabiner hosted Alpine qualification
 on:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Branch, tag or exact commit to qualify
+        required: true
+        type: string
+      source_sha:
+        description: Expected full commit SHA of the requested source
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       source_ref:

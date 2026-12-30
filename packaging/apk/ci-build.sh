@@ -73,4 +73,15 @@ done | head -40
 (cd "$out/$arch" && apk index -o APKINDEX.tar.gz ./*.apk && abuild-sign -k /root/.abuild/onii-rainbow.rsa APKINDEX.tar.gz)
 # The public key is published beside the repository.
 cp /root/.abuild/onii-rainbow.rsa.pub "$out/onii-rainbow.rsa.pub"
+# Durable Carabiner provenance (stable releases): final signed package, exact source and signing key.
+case "$ONII_APK_RELEASE" in 3.23) crel=4 ;; 3.24) crel=3 ;; *) crel= ;; esac
+if [ -n "$crel" ]; then
+    cpkg=mytop-compositor-headless-0.1.0_git20261226-r$crel.apk
+    test -f "$out/$arch/$cpkg" || { echo "missing $cpkg" >&2; exit 1; }
+    echo "${ONII_APK_SOURCE_SHA:-}" | grep -Eq '^[0-9a-f]{40}$' || { echo "ONII_APK_SOURCE_SHA must be a full commit SHA" >&2; exit 1; }
+    pkgsha=$(sha256sum "$out/$arch/$cpkg" | cut -d' ' -f1)
+    keysha=$(sha256sum /root/.abuild/onii-rainbow.rsa.pub | cut -d' ' -f1)
+    printf '{"source":"%s","series":"%s","arch":"%s","package":"%s","packageSha256":"%s","key":"onii-rainbow.rsa.pub","keySha256":"%s"}\n' \
+        "$ONII_APK_SOURCE_SHA" "$ONII_APK_RELEASE" "$arch" "$cpkg" "$pkgsha" "$keysha" > "$out/$arch/carabiner-provenance.json"
+fi
 ls -l "$out/$arch"
