@@ -1174,6 +1174,24 @@ jobs:
           fi
           docker run --rm -v "$PWD:/w" $keyargs -w /w -e ONII_APK_RELEASE=${{ matrix.release }} -e ONII_APK_SOURCE_SHA="$SOURCE_SHA" $extra \
             -e OUT=/w/out alpine:${{ matrix.release }} sh /w/packaging/apk/ci-build.sh
+      - name: Read the exact native ATL and Workspace application info fixtures
+        if: matrix.atl
+        shell: bash
+        run: |
+          set -euo pipefail
+          . packaging/lavender-lockstep.env
+          fetch_fixture() {
+            local destination=$1 repo=$2 revision=$3
+            shift 3
+            git init "$destination"
+            git -C "$destination" remote add origin "https://github.com/$repo.git"
+            git -C "$destination" fetch --depth 1 --filter=blob:none origin "$revision"
+            git -C "$destination" sparse-checkout set "$@"
+            git -C "$destination" checkout --detach FETCH_HEAD
+            test "$(git -C "$destination" rev-parse HEAD)" = "$revision"
+          }
+          fetch_fixture workspace-appinfo-source mytop-project/lavender-workspace "$RAINBOW_WORKSPACE_APK_SOURCE" packaging/fedora45
+          fetch_fixture atl-appinfo-source bi0shacker001/android_translation_layer "$LAVENDER_ATL_APK_SOURCE" .github/atl/tests onii/android-apps
       - name: Install from it in a clean Alpine container
         env:
           SOURCE_SHA: ${{ needs.sources.outputs.source_sha }}

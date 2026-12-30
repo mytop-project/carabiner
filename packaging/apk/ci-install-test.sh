@@ -130,6 +130,14 @@ if ls "$out/$arch"/onii-lilac-shell-[0-9]*.apk >/dev/null 2>&1; then
             apk verify "$out/$arch/$pkg" || fail "signed shared workspace package failed verification"
         done
         sha256sum -c /tmp/stock-mobile.sha256 || fail "stock Plasma Mobile changed"
+        nm -D --undefined-only "$plugin" | grep -E 'RainbowWorkSpace.*resolveAndroidApplicationIdentity'
+        nm -D --undefined-only "$plugin" | grep -E 'RainbowWorkSpace.*openAndroidApplicationInfo'
+        # These exact native fixtures now exercise the actual signed-installed Workspace/ATL pair,
+        # rather than advertising support based on an executable name or the old personal-only CLI.
+        apk add --no-cache bash cmake samurai build-base pkgconf dbus qt6-qtbase-dev qt6-qtdeclarative-dev >/dev/null
+        bash /w/workspace-appinfo-source/packaging/fedora45/check-atl-app-info.sh standalone /usr
+        bash /w/atl-appinfo-source/.github/atl/tests/check-installed-standalone.sh \
+            /w/atl-appinfo-source/onii/android-apps "$(command -v rainbow-android-apps)"
         echo "Signed Rainbow Workspace $ver runtime/dev and native Folio qualified on $arch"
     fi
     echo "Optional Lilac shell installed beside stock Plasma Mobile on $arch"
