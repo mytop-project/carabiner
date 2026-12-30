@@ -871,6 +871,13 @@ jobs:
     with:
       source_ref: ${{ needs.sources.outputs.source_sha }}
       source_sha: ${{ needs.sources.outputs.source_sha }}
+  debian:
+    needs: sources
+    if: needs.sources.outputs.release_allowed == 'true'
+    uses: ./.github/workflows/debian-headless.yml
+    with:
+      source_ref: ${{ needs.sources.outputs.source_sha }}
+      source_sha: ${{ needs.sources.outputs.source_sha }}
   apk:
     needs: [sources, headless]
     name: apk (${{ matrix.arch }}, Alpine ${{ matrix.release }})
@@ -1025,7 +1032,7 @@ jobs:
           path: out/
           if-no-files-found: error
   publish:
-    needs: [sources, rpm, headless, apk]
+    needs: [sources, rpm, headless, apk, debian]
     # RPM and qualified APK lanes publish independently in one Pages deployment.
     # A failed edge lane may retain only its exact already-published package snapshot.
     if: ${{ !cancelled() && needs.rpm.result == 'success' && github.ref == 'refs/heads/unstable' && needs.sources.outputs.release_allowed == 'true' }}
@@ -1056,6 +1063,11 @@ jobs:
         with:
           pattern: onii-apk-*
           path: packages-apk
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: needs.debian.result == 'success'
+        with:
+          pattern: carabiner-headless-debian13-*
+          path: packages-debian
       - name: Stage successful APK lanes and retain any failed edge snapshot
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1094,6 +1106,13 @@ jobs:
         run: |
           python3 packaging/apk/test-preserve-carabiner-snapshots.py
           python3 packaging/apk/preserve-carabiner-snapshots.py site
+      - name: Preserve qualified raw Debian package source snapshots
+        env:
+          DEBIAN_RESULT: ${{ needs.debian.result }}
+          SOURCE_SHA: ${{ needs.sources.outputs.source_sha }}
+        run: |
+          python3 packaging/debian/headless/test-preserve-packages.py
+          python3 packaging/debian/headless/preserve-packages.py site packages-debian "$SOURCE_SHA" "$DEBIAN_RESULT"
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
         with:
           name: github-pages-${{ github.run_attempt }}

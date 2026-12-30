@@ -1,5 +1,13 @@
 name: Carabiner hosted Debian qualification
 on:
+  workflow_call:
+    inputs:
+      source_ref:
+        required: true
+        type: string
+      source_sha:
+        required: true
+        type: string
   push:
     branches: [develop]
     paths: ["packaging/debian/headless/**", ".github/workflows/debian-headless.yml"]
