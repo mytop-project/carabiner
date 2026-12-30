@@ -10090,6 +10090,7 @@ static void check_screen_edges(struct server *server, uint32_t time) {
 }
 
 static void focus_follows_pointer(struct server *server, struct focus_target *target);
+static bool surface_layout_origin(struct server *server, const struct wlr_surface *surface, double *x, double *y);
 
 static void pointer_motion(struct server *server, uint32_t time) {
     launch_session_pointer_moved(server->launch);
@@ -10122,6 +10123,27 @@ static void pointer_motion(struct server *server, uint32_t time) {
             layout_coordinate(server->cursor->x - server->move_offset_x),
             layout_coordinate(server->cursor->y - server->move_offset_y));
         update_snap_preview(server);
+        return;
+    }
+    // Wayland's implicit pointer grab keeps the surface that received the
+    // first button press until all buttons are released. wlroots' default
+    // grab does not enforce this: notify_enter on a different surface also
+    // resets its held buttons. Do not let hit-testing or decorations turn a
+    // drag into a leave/tap. Explicit grabs (such as data-device DND) keep
+    // their own focus policy.
+    struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
+    if (pointer->button_count > 0 && pointer->focused_surface &&
+            !wlr_seat_pointer_has_grab(server->seat)) {
+        double origin_x, origin_y;
+        if (surface_layout_origin(server, pointer->focused_surface, &origin_x, &origin_y)) {
+            const double sx = server->cursor->x - origin_x;
+            const double sy = server->cursor->y - origin_y;
+            update_pointer_constraint(server, pointer->focused_surface, sx, sy);
+            if (!server->pointer_constraint ||
+                    server->pointer_constraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+                wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
+            }
+        }
         return;
     }
     if (pointer_on_decoration(server, time)) {
@@ -10696,7 +10718,7 @@ static void cursor_button(struct wl_listener *listener, void *data) {
     struct window *press_window = NULL;
 #endif
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED &&
-            !wlr_seat_pointer_has_grab(server->seat)) {
+            !wlr_seat_pointer_has_grab(server->seat) && server->seat->pointer_state.button_count == 0) {
         pointer_motion(server, event->time_msec);
         struct wlr_surface *surface = NULL;
         double sx, sy;

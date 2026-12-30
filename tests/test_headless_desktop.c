@@ -178,7 +178,9 @@ static void top_config(void *data, struct xdg_toplevel *top, int32_t w, int32_t 
 }
 static void top_close(void *data, struct xdg_toplevel *top) {(void)data;(void)top;}
 static const struct xdg_toplevel_listener top_listener={.configure=top_config,.close=top_close};
-static unsigned presses,releases,clicks;
+static unsigned presses,releases,clicks,pointer_releases,held_motion,right_presses,right_releases;
+static bool pointer_held,right_held;
+static struct wl_surface *left_release_surface,*right_release_surface;
 static struct wl_surface *pointer_surface,*keyboard_surface;
 static double pointer_x,pointer_y;
 static void keymap(void *data, struct wl_keyboard *k, uint32_t format,int32_t fd,uint32_t size) {
@@ -200,9 +202,15 @@ static void p_enter(void *d,struct wl_pointer *p,uint32_t s,struct wl_surface *s
 static void p_leave(void *d,struct wl_pointer *p,uint32_t s,struct wl_surface *sf)
 {(void)d;(void)p;(void)s;if(pointer_surface==sf) pointer_surface=NULL;}
 static void p_motion(void *d,struct wl_pointer *p,uint32_t t,wl_fixed_t x,wl_fixed_t y)
-{(void)d;(void)p;(void)t;pointer_x=wl_fixed_to_double(x);pointer_y=wl_fixed_to_double(y);}
+{(void)d;(void)p;(void)t;pointer_x=wl_fixed_to_double(x);pointer_y=wl_fixed_to_double(y);if(pointer_held || right_held)held_motion++;}
 static void p_button(void *d,struct wl_pointer *p,uint32_t s,uint32_t t,uint32_t b,uint32_t state)
-{(void)d;(void)p;(void)s;(void)t;if(b==BTN_LEFT && state==WL_POINTER_BUTTON_STATE_PRESSED)clicks++;}
+{(void)d;(void)p;(void)s;(void)t;if(b==BTN_LEFT){
+    pointer_held=state==WL_POINTER_BUTTON_STATE_PRESSED;
+    if(pointer_held)clicks++;else {pointer_releases++;left_release_surface=pointer_surface;}
+}else if(b==BTN_RIGHT){
+    right_held=state==WL_POINTER_BUTTON_STATE_PRESSED;
+    if(right_held)right_presses++;else {right_releases++;right_release_surface=pointer_surface;}
+}}
 static void p_axis(void *d,struct wl_pointer *p,uint32_t t,uint32_t a,wl_fixed_t v)
 {(void)d;(void)p;(void)t;(void)a;(void)v;}
 static const struct wl_pointer_listener p_listener={.enter=p_enter,.leave=p_leave,.motion=p_motion,.button=p_button,.axis=p_axis};
@@ -364,6 +372,60 @@ static void expect_output_input(struct client *host,struct client *guest,struct 
     CHECK(keyboard_surface==target && presses==before_presses+1 && releases==before_releases+1);
 }
 
+// A held pointer belongs to the original client surface, even beyond its
+// geometry. The target of a normal unpressed pointer still changes with motion.
+static void expect_held_drag(struct client *host,struct client *guest,
+    struct zwlr_virtual_pointer_v1 *pointer,struct wl_surface *start,struct wl_surface *end) {
+    const unsigned before_clicks=clicks,before_releases=pointer_releases,before_motion=held_motion;
+    zwlr_virtual_pointer_v1_motion_absolute(pointer,24,800,200,1760,600);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(pointer_surface==start);
+    zwlr_virtual_pointer_v1_button(pointer,25,BTN_LEFT,WL_POINTER_BUTTON_STATE_PRESSED);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(clicks==before_clicks+1 && pointer_held && pointer_releases==before_releases);
+    // In-surface slider-like drag: motion must arrive before releasing.
+    zwlr_virtual_pointer_v1_motion_absolute(pointer,26,850,200,1760,600);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(pointer_surface==start && pointer_held && held_motion>before_motion);
+    CHECK(pointer_x>=848 && pointer_x<=852);
+    const unsigned inside_motion=held_motion;
+    // Drag beyond the original surface into the neighbouring output's app.
+    zwlr_virtual_pointer_v1_motion_absolute(pointer,27,1000,200,1760,600);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    fprintf(stderr,"held crossing: focus retained=%d, held=%d, motion=%u, coordinates=%g,%g\n",
+        pointer_surface==start,pointer_held,held_motion,pointer_x,pointer_y);
+    CHECK(pointer_surface==start && pointer_held && held_motion>inside_motion);
+    CHECK(pointer_x>=998 && pointer_x<=1002);
+    // An additional pressed button and the first release must not end the
+    // implicit grab; only the final release returns to the hovered surface.
+    const unsigned before_right_presses=right_presses,before_right_releases=right_releases;
+    zwlr_virtual_pointer_v1_button(pointer,28,BTN_RIGHT,WL_POINTER_BUTTON_STATE_PRESSED);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(right_held && right_presses==before_right_presses+1 && pointer_surface==start);
+    zwlr_virtual_pointer_v1_button(pointer,29,BTN_LEFT,WL_POINTER_BUTTON_STATE_RELEASED);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(pointer_releases==before_releases+1 && !pointer_held && left_release_surface==start);
+    CHECK(pointer_surface==start && right_held);
+    const unsigned before_right_motion=held_motion;
+    zwlr_virtual_pointer_v1_motion_absolute(pointer,30,1040,210,1760,600);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(pointer_surface==start && right_held && held_motion>before_right_motion);
+    CHECK(pointer_x>=1038 && pointer_x<=1042);
+    zwlr_virtual_pointer_v1_button(pointer,31,BTN_RIGHT,WL_POINTER_BUTTON_STATE_RELEASED);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(!right_held && right_releases==before_right_releases+1 && right_release_surface==start);
+    CHECK(pointer_surface==end);
+    puts("held pointer motion and both releases retained the originating surface; then ordinary hover switched");
+}
+
 int main(int argc,char **argv) {
     CHECK((argc==2 || argc==3) && mkdtemp(runtime)); atexit(cleanup); alarm(45);
     CHECK(setenv("XDG_RUNTIME_DIR",runtime,1)==0 && setenv("HOME",runtime,1)==0 &&
@@ -500,6 +562,7 @@ int main(int argc,char **argv) {
     expect_capture(&host,primary->object,960,540,primary_color);
     expect_capture(&host,secondary->object,800,600,secondary_color);
     expect_output_input(&host,&guest,pointer,keyboard,secondary_paint.surface,1360,300,1760,600,400,300,20);
+    expect_held_drag(&host,&guest,pointer,primary_paint.surface,secondary_paint.surface);
     unpaint_output(&guest,&secondary_paint);
     mytop_host_outputs_v1_configure(host.host_outputs,15,secondary->object,640,480,960,0,120,WL_OUTPUT_TRANSFORM_90);
     roundtrip(&host); roundtrip(&host); roundtrip(&guest);
@@ -511,7 +574,7 @@ int main(int argc,char **argv) {
     struct painted_output rotated_paint=paint_output(&guest,guest.outputs[1].object,480,640,rotated_color);
     expect_capture(&host,secondary->object,640,480,rotated_color);
     expect_capture(&host,primary->object,960,540,primary_color);
-    expect_output_input(&host,&guest,pointer,keyboard,rotated_paint.surface,1200,320,1440,640,240,320,30);
+    expect_output_input(&host,&guest,pointer,keyboard,rotated_paint.surface,1200,320,1440,640,240,320,35);
     unpaint_output(&guest,&rotated_paint);
 
     // Fractional resolution preferences must retain their actual physical
