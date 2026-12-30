@@ -2,7 +2,7 @@
 # The staged dependency must install on native Alpine without changing the active Lilac repository.
 set -eu
 arch=$(apk --print-arch)
-stage="/w/out/workspace-next/$arch"
+stage="/w/snapshot-next/$arch"
 key=/w/out/onii-rainbow.rsa.pub
 main="onii-rainbow-workspace-$NEXT_VERSION.apk"
 dev="onii-rainbow-workspace-dev-$NEXT_VERSION.apk"

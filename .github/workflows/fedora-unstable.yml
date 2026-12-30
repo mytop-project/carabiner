@@ -1192,12 +1192,6 @@ jobs:
           if [ -z "${RAINBOW_WORKSPACE_NEXT_SOURCE:-}" ]; then exit 0; fi
           docker run --rm -v "$PWD:/w:ro" -w /w -e NEXT_SOURCE="$RAINBOW_WORKSPACE_NEXT_SOURCE" \
             -e NEXT_VERSION="$RAINBOW_WORKSPACE_NEXT_VERSION" alpine:edge sh /w/packaging/apk/ci-install-next-workspace.sh
-      - name: Keep the next signed Workspace snapshot outside the active edge artifact
-        if: matrix.atl
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -d out/workspace-next ]; then mv out/workspace-next snapshot-next; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: matrix.atl && hashFiles('snapshot-next/**') != ''
         with:

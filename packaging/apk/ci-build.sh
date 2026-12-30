@@ -117,7 +117,7 @@ if [ "$ONII_APK_RELEASE" = edge ] && [ -n "${ONII_RAINBOW_WORKSPACE_NEXT_SOURCE:
     ver=${ONII_RAINBOW_WORKSPACE_NEXT_VERSION:?Next Workspace version required}
     echo "$ONII_RAINBOW_WORKSPACE_NEXT_SOURCE" | grep -Eq '^[0-9a-f]{40}$'
     echo "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$'
-    stage="$out/workspace-next/$arch"
+    stage="/w/snapshot-next/$arch"
     mkdir -p "$stage" /tmp/next-keys
     cp "$next/"*.rsa.pub /tmp/next-keys/
     main=onii-rainbow-workspace-$ver.apk
