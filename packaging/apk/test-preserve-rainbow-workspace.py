@@ -72,6 +72,30 @@ class SnapshotTest(unittest.TestCase):
             m.fetch_published(source, version, arch, "0"*64, self.site/"rejected", prior)
         self.assertFalse((self.site/"rejected").exists())
 
+    def test_stage_next_without_replacing_active_index(self):
+        for arch in m.ARCHES:
+            self.lane("a"*40, "6.8.4-r12", arch, arch.encode())
+        m.preserve(self.site, lambda _: None)
+        prior = self.published()
+        for arch in m.ARCHES:
+            active = self.apk / f"unstable/vedge/{arch}"
+            old = {p.name:p.read_bytes() for p in active.iterdir()}
+            self.lane("e"*40,"6.8.4-r15",arch,b"next"+arch.encode())
+            stage = self.apk / f"unstable/workspace-next/{arch}"
+            stage.mkdir(parents=True)
+            for p in active.iterdir():
+                if p.name == m.MANIFEST or 'r15' in p.name:
+                    (stage / p.name).write_bytes(p.read_bytes())
+                    p.unlink()
+            for name, data in old.items(): (active / name).write_bytes(data)
+        m.preserve(self.site, prior)
+        entries=json.loads((self.apk/m.INDEX).read_text())
+        self.assertEqual(len(entries),4)
+        self.assertFalse((self.apk/"unstable/workspace-next").exists())
+        for arch in m.ARCHES:
+            self.assertEqual((self.apk/f"unstable/vedge/{arch}/"/m.MANIFEST).read_bytes(),prior(f"unstable/vedge/{arch}/"+m.MANIFEST))
+            self.assertIn("e"*40+f"/6.8.4-r15/{arch}",entries)
+
     def test_no_new_manifest_retains_previous(self):
         self.lane("c"*40,"6.8.4-r12","x86_64",b"old")
         m.preserve(self.site,lambda _:None)

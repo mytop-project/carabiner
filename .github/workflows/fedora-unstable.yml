@@ -1105,6 +1105,38 @@ jobs:
           unzip -q "$tmp/a.zip" -d "$tmp/x"
           sh packaging/apk/verify-rainbow-workspace-artifact.sh "$tmp/x" "$ARCH" "$RAINBOW_WORKSPACE_APK_SOURCE" "$RAINBOW_WORKSPACE_APK_VERSION"
           cp "$tmp/x/repo/onii/$ARCH/"*.apk "$tmp/x/signing-key/"*.rsa.pub "atl-in/$ARCH/"
+      - name: Fetch the next native-qualified Workspace dependency snapshot
+        if: matrix.atl
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          . packaging/lavender-lockstep.env
+          if [ -z "${RAINBOW_WORKSPACE_NEXT_SOURCE:-}" ]; then exit 0; fi
+          up=${ARCH^^}
+          art=RAINBOW_WORKSPACE_NEXT_ARTIFACT_$up
+          sum=RAINBOW_WORKSPACE_NEXT_ARCHIVE_SHA256_$up
+          api=https://api.github.com/repos/$LILAC_SHELL_APK_REPO/actions
+          get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          get "runs/$RAINBOW_WORKSPACE_NEXT_RUN" | jq -e --arg sha "$RAINBOW_WORKSPACE_NEXT_BUILD_SOURCE" \
+            --arg repo "$LILAC_SHELL_APK_REPO" '
+            .head_sha == $sha and .conclusion == "success" and .head_branch == "develop" and
+            .path == ".github/workflows/alpine-edge.yml" and .head_repository.full_name == $repo'
+          get "artifacts/${!art}" | jq -e --arg sha "$RAINBOW_WORKSPACE_NEXT_BUILD_SOURCE" \
+            --argjson run "$RAINBOW_WORKSPACE_NEXT_RUN" --arg name "alpine-edge-$ARCH-onii-rainbow-workspace-qualification" \
+            --arg digest "sha256:${!sum}" '
+            (.expired | not) and .name == $name and .digest == $digest and
+            .workflow_run.id == $run and .workflow_run.head_sha == $sha'
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          get "artifacts/${!art}/zip" > "$tmp/a.zip"
+          printf '%s  %s\n' "${!sum}" "$tmp/a.zip" | sha256sum -c
+          unzip -q "$tmp/a.zip" -d "$tmp/x"
+          sh packaging/apk/verify-rainbow-workspace-artifact.sh "$tmp/x" "$ARCH" "$RAINBOW_WORKSPACE_NEXT_SOURCE" "$RAINBOW_WORKSPACE_NEXT_VERSION"
+          mkdir -p "workspace-next-in/$ARCH"
+          cp "$tmp/x/repo/onii/$ARCH/"*.apk "$tmp/x/signing-key/"*.rsa.pub "workspace-next-in/$ARCH/"
       - name: Build and sign the apk repository with the Onii Rainbow key
         env:
           APK_SIGNING_KEY: ${{ needs.sources.outputs.release_allowed == 'true' && secrets.APK_SIGNING_KEY || '' }}
@@ -1137,6 +1169,9 @@ jobs:
           elif [ -d atl-in ]; then
             extra="-e ONII_APK_EXTRA=/w/atl-in -e ONII_RAINBOW_WORKSPACE_SOURCE=$RAINBOW_WORKSPACE_APK_SOURCE -e ONII_RAINBOW_WORKSPACE_VERSION=$RAINBOW_WORKSPACE_APK_VERSION -e ONII_RAINBOW_WORKSPACE_INPUT=$RAINBOW_WORKSPACE_APK_INPUT"
           fi
+          if [ -d workspace-next-in ]; then
+            extra="$extra -e ONII_APK_NEXT=/w/workspace-next-in -e ONII_RAINBOW_WORKSPACE_NEXT_SOURCE=$RAINBOW_WORKSPACE_NEXT_SOURCE -e ONII_RAINBOW_WORKSPACE_NEXT_VERSION=$RAINBOW_WORKSPACE_NEXT_VERSION"
+          fi
           docker run --rm -v "$PWD:/w" $keyargs -w /w -e ONII_APK_RELEASE=${{ matrix.release }} -e ONII_APK_SOURCE_SHA="$SOURCE_SHA" $extra \
             -e OUT=/w/out alpine:${{ matrix.release }} sh /w/packaging/apk/ci-build.sh
       - name: Install from it in a clean Alpine container
@@ -1148,6 +1183,27 @@ jobs:
           docker run --rm -v "$PWD:/w" -w /w -e OUT=/w/out -e ONII_APK_RELEASE=${{ matrix.release }} -e ONII_APK_SOURCE_SHA="$SOURCE_SHA" \
             -e ONII_RAINBOW_WORKSPACE_SOURCE="$RAINBOW_WORKSPACE_APK_SOURCE" -e ONII_RAINBOW_WORKSPACE_VERSION="$RAINBOW_WORKSPACE_APK_VERSION" \
             alpine:${{ matrix.release }} sh /w/packaging/apk/ci-install-test.sh
+      - name: Qualify the next signed Workspace dependency in a separate clean native container
+        if: matrix.atl
+        shell: bash
+        run: |
+          set -euo pipefail
+          . packaging/lavender-lockstep.env
+          if [ -z "${RAINBOW_WORKSPACE_NEXT_SOURCE:-}" ]; then exit 0; fi
+          docker run --rm -v "$PWD:/w:ro" -w /w -e NEXT_SOURCE="$RAINBOW_WORKSPACE_NEXT_SOURCE" \
+            -e NEXT_VERSION="$RAINBOW_WORKSPACE_NEXT_VERSION" alpine:edge sh /w/packaging/apk/ci-install-next-workspace.sh
+      - name: Keep the next signed Workspace snapshot outside the active edge artifact
+        if: matrix.atl
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d out/workspace-next ]; then mv out/workspace-next snapshot-next; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.atl && hashFiles('snapshot-next/**') != ''
+        with:
+          name: rainbow-workspace-next-${{ matrix.arch }}
+          path: snapshot-next/
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: onii-apk-${{ matrix.arch }}-${{ matrix.release }}
@@ -1190,12 +1246,27 @@ jobs:
         with:
           pattern: carabiner-headless-debian13-*
           path: packages-debian
+      - name: Check for a staged Workspace dependency
+        id: workspace-stage
+        run: |
+          . packaging/lavender-lockstep.env
+          if [ -n "${RAINBOW_WORKSPACE_NEXT_SOURCE:-}" ]; then echo enabled=true >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.workspace-stage.outputs.enabled == 'true'
+        with:
+          pattern: rainbow-workspace-next-*
+          path: packages-workspace-next
       - name: Stage successful APK lanes and retain any failed edge snapshot
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 packaging/apk/test-preserve-published-edge.py
-          python3 packaging/apk/preserve-published-edge.py packages-apk
+          . packaging/lavender-lockstep.env
+          if [ -n "${RAINBOW_WORKSPACE_NEXT_SOURCE:-}" ]; then
+            python3 packaging/apk/preserve-published-edge.py packages-apk --retain-active
+          else
+            python3 packaging/apk/preserve-published-edge.py packages-apk
+          fi
       - name: Prepare the DNF repository site
         run: |
           for release in 44 45; do
@@ -1224,6 +1295,13 @@ jobs:
             done
           done
           cmp packaging/apk/onii-rainbow.rsa.pub site/apk/onii-rainbow.rsa.pub
+          . packaging/lavender-lockstep.env
+          if [ -n "${RAINBOW_WORKSPACE_NEXT_SOURCE:-}" ]; then
+            for arch in aarch64 x86_64; do
+              mkdir -p "site/apk/unstable/workspace-next/$arch"
+              cp "packages-workspace-next/rainbow-workspace-next-$arch/$arch/"* "site/apk/unstable/workspace-next/$arch/"
+            done
+          fi
       - name: Preserve exact Carabiner package source snapshots
         run: |
           python3 packaging/apk/test-preserve-carabiner-snapshots.py

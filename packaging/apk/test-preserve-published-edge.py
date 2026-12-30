@@ -2,6 +2,9 @@
 import hashlib
 import importlib.util
 import io
+import json
+import os
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -83,6 +86,30 @@ class PreserveEdge(unittest.TestCase):
             answers["actions/runs/101/jobs?per_page=100"]["jobs"][0]["conclusion"] = "failure"
             with self.assertRaisesRegex(ValueError, "no intact"):
                 MOD.previous_snapshot("aarch64", b"committed public key", 200)
+
+    def test_stage_only_keeps_exact_old_edge_despite_current_success(self):
+        key = (Path(MOD.__file__).parent / MOD.KEY).read_bytes()
+        jobs = []
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for series in ("3.23", "3.24", "edge"):
+                for arch in MOD.ARCHES:
+                    target = root / f"onii-apk-{arch}-{series}"
+                    (target / arch).mkdir(parents=True)
+                    (target / MOD.KEY).write_bytes(key)
+                    (target / arch / "APKINDEX.tar.gz").write_bytes(b"new build index")
+                    if series != "edge":
+                        (target / arch / "carabiner-provenance.json").write_text(json.dumps({"source":"a"*40}))
+                    jobs.append({"name":f"apk ({arch}, Alpine {series})","status":"completed","conclusion":"success"})
+            env = {"GITHUB_REPOSITORY":MOD.REPO,"GITHUB_RUN_ID":"200","GITHUB_SHA":"a"*40,"GITHUB_STEP_SUMMARY":str(root/"summary")}
+            def old_snapshot(arch, *_):
+                return 101, 103, {MOD.KEY:key, f"{arch}/APKINDEX.tar.gz":b"old live index",f"{arch}/old.apk":b"old live bytes"}
+            with patch.dict(os.environ,env), patch.object(MOD,"gh",return_value={"jobs":jobs}), patch.object(MOD,"previous_snapshot",side_effect=old_snapshot):
+                MOD.prepare(root, retain_active=True)
+            for arch in MOD.ARCHES:
+                target=root/f"onii-apk-{arch}-edge"/arch
+                self.assertEqual((target/"APKINDEX.tar.gz").read_bytes(),b"old live index")
+                self.assertEqual((target/"old.apk").read_bytes(),b"old live bytes")
 
     def test_wrong_or_missing_prior_live_key_is_not_adopted(self):
         with patch.object(MOD, "public", return_value=b"unexpected key or index"):

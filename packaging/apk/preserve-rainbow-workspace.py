@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 from urllib.error import HTTPError
 from urllib.request import urlopen
@@ -95,6 +96,22 @@ def preserve(site, read=public):
         if identity in entries and entries[identity] != files:
             raise ValueError("Immutable Rainbow Workspace package snapshot changed")
         entries[identity] = files
+    # A new qualified dependency can be staged as an immutable snapshot without replacing the
+    # actively indexed Workspace/Lilac versions. The native lane has signed and installed it.
+    staged = apk / "unstable/workspace-next"
+    if staged.exists():
+        next_version = None
+        for arch in ARCHES:
+            prefix = f"unstable/workspace-next/{arch}/"
+            identity, files = snapshot(local, prefix, KEY, arch)
+            version = identity.rsplit("/", 1)[0]
+            if next_version is not None and version != next_version:
+                raise ValueError("Staged Workspace architectures disagree on source/version")
+            next_version = version
+            if identity in entries and entries[identity] != files:
+                raise ValueError("Immutable Rainbow Workspace package snapshot changed")
+            entries[identity] = files
+        shutil.rmtree(staged)
     for identity, files in entries.items():
         for name, content in files.items():
             path = apk / PREFIX / identity / name

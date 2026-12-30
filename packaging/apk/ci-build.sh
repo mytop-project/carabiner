@@ -110,4 +110,28 @@ if [ "$ONII_APK_RELEASE" = edge ] && [ -n "${ONII_RAINBOW_WORKSPACE_SOURCE:-}" ]
     printf '{"source":"%s","version":"%s","arch":"%s","packages":{"%s":"%s","%s":"%s"},"keySha256":"%s"}\n' \
         "$ONII_RAINBOW_WORKSPACE_SOURCE" "$ver" "$arch" "$main" "$mainsha" "$dev" "$devsha" "$keysha" > "$out/$arch/rainbow-workspace-provenance.json"
 fi
+# Sign an explicitly qualified next Workspace as an immutable dependency snapshot only. It is
+# not included in the active edge APKINDEX, so the existing Lilac package stays on its exact ABI.
+if [ "$ONII_APK_RELEASE" = edge ] && [ -n "${ONII_RAINBOW_WORKSPACE_NEXT_SOURCE:-}" ]; then
+    next="$ONII_APK_NEXT/$arch"
+    ver=${ONII_RAINBOW_WORKSPACE_NEXT_VERSION:?Next Workspace version required}
+    echo "$ONII_RAINBOW_WORKSPACE_NEXT_SOURCE" | grep -Eq '^[0-9a-f]{40}$'
+    echo "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$'
+    stage="$out/workspace-next/$arch"
+    mkdir -p "$stage" /tmp/next-keys
+    cp "$next/"*.rsa.pub /tmp/next-keys/
+    main=onii-rainbow-workspace-$ver.apk
+    dev=onii-rainbow-workspace-dev-$ver.apk
+    for pkg in "$main" "$dev"; do
+        apk verify --keys-dir /tmp/next-keys "$next/$pkg" >/dev/null
+        python3 -I "$here/resign-apk.py" "$next/$pkg" "$stage/$pkg" /root/.abuild/onii-rainbow.rsa onii-rainbow.rsa.pub
+        apk verify --keys-dir /etc/apk/keys "$stage/$pkg" >/dev/null
+        test "$(tar -tzf "$stage/$pkg" 2>/dev/null | grep -c '^\.SIGN')" = 1
+    done
+    mainsha=$(sha256sum "$stage/$main" | cut -d' ' -f1)
+    devsha=$(sha256sum "$stage/$dev" | cut -d' ' -f1)
+    keysha=$(sha256sum "$out/onii-rainbow.rsa.pub" | cut -d' ' -f1)
+    printf '{"source":"%s","version":"%s","arch":"%s","packages":{"%s":"%s","%s":"%s"},"keySha256":"%s"}\n' \
+        "$ONII_RAINBOW_WORKSPACE_NEXT_SOURCE" "$ver" "$arch" "$main" "$mainsha" "$dev" "$devsha" "$keysha" > "$stage/rainbow-workspace-provenance.json"
+fi
 ls -l "$out/$arch"

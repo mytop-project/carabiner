@@ -121,7 +121,7 @@ def check_current(directory: Path, arch: str, key: bytes):
         raise ValueError(f"missing or invalid signed repository output: {directory.name}")
 
 
-def prepare(directory: Path):
+def prepare(directory: Path, retain_active=False):
     if os.environ.get("GITHUB_REPOSITORY") != REPO:
         raise ValueError("package publication must run in the canonical repository")
     run = int(os.environ["GITHUB_RUN_ID"])
@@ -144,7 +144,10 @@ def prepare(directory: Path):
         target = directory / f"onii-apk-{arch}-edge"
         if succeeded(jobs, name):
             check_current(target, arch, key)
-            continue
+            if not retain_active:
+                continue
+        elif retain_active:
+            raise ValueError(f"required staged Workspace qualification lane failed: {name}")
         previous, artifact, data = previous_snapshot(arch, key, run)
         if target.exists():
             # Keep failed build output out of the publishing glob.
@@ -154,7 +157,7 @@ def prepare(directory: Path):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(content)
         line = (f"Retained the currently published {arch} edge package snapshot "
-                f"from run {previous}, artifact {artifact}; current edge qualification failed.")
+                f"from run {previous}, artifact {artifact}; " + ("next dependency snapshot only." if retain_active else "current edge qualification failed."))
         print(line)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as report:
             report.write(f"- {line}\n")
@@ -162,6 +165,6 @@ def prepare(directory: Path):
 
 if __name__ == "__main__":
     try:
-        prepare(Path(sys.argv[1]))
+        prepare(Path(sys.argv[1]), "--retain-active" in sys.argv[2:])
     except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         raise SystemExit(f"Pages package staging failed: {error}") from error
