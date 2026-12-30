@@ -84,4 +84,18 @@ if [ -n "$crel" ]; then
     printf '{"source":"%s","series":"%s","arch":"%s","package":"%s","packageSha256":"%s","key":"onii-rainbow.rsa.pub","keySha256":"%s"}\n' \
         "$ONII_APK_SOURCE_SHA" "$ONII_APK_RELEASE" "$arch" "$cpkg" "$pkgsha" "$keysha" > "$out/$arch/carabiner-provenance.json"
 fi
+# Record the existing Rainbow key and both final re-signed workspace packages.
+if [ "$ONII_APK_RELEASE" = edge ] && [ -n "${ONII_RAINBOW_WORKSPACE_SOURCE:-}" ]; then
+    test -n "${ONII_RAINBOW_WORKSPACE_VERSION:?Workspace package version required}"
+    echo "$ONII_RAINBOW_WORKSPACE_SOURCE" | grep -Eq '^[0-9a-f]{40}$'
+    echo "$ONII_RAINBOW_WORKSPACE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$'
+    ver=$ONII_RAINBOW_WORKSPACE_VERSION
+    main=onii-rainbow-workspace-$ver.apk
+    dev=onii-rainbow-workspace-dev-$ver.apk
+    mainsha=$(sha256sum "$out/$arch/$main" | cut -d' ' -f1)
+    devsha=$(sha256sum "$out/$arch/$dev" | cut -d' ' -f1)
+    keysha=$(sha256sum "$out/onii-rainbow.rsa.pub" | cut -d' ' -f1)
+    printf '{"source":"%s","version":"%s","arch":"%s","packages":{"%s":"%s","%s":"%s"},"keySha256":"%s"}\n' \
+        "$ONII_RAINBOW_WORKSPACE_SOURCE" "$ver" "$arch" "$main" "$mainsha" "$dev" "$devsha" "$keysha" > "$out/$arch/rainbow-workspace-provenance.json"
+fi
 ls -l "$out/$arch"

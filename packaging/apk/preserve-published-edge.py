@@ -54,7 +54,7 @@ def read_snapshot(archive: bytes, digest: str, arch: str, index: bytes, key: byt
                 raise ValueError("unexpected symlink in previous package artifact")
             valid = member.parts == (KEY,) or (
                 len(member.parts) == 2 and member.parts[0] == arch
-                and (member.name == "APKINDEX.tar.gz"
+                and (member.name in ("APKINDEX.tar.gz", "rainbow-workspace-provenance.json")
                      or re.fullmatch(r"[A-Za-z0-9._+-]+\.apk", member.name))
             )
             if not valid or info.filename != str(member) or info.filename in results:

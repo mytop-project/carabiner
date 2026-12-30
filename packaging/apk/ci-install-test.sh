@@ -117,6 +117,21 @@ if ls "$out/$arch"/onii-lilac-shell-[0-9]*.apk >/dev/null 2>&1; then
     if grep -v -e '^usr/lib/lilac/' -e '^usr/share/dbus-1/system-services/com\.oniimediaworks\.lilac\.' -e '^usr/share/dbus-1/system.d/com\.oniimediaworks\.lilac\.' -e '^usr/share/polkit-1/actions/com\.oniimediaworks\.lilac\.' /tmp/lilac-shell-files; then
         fail "Lilac shell contains files outside its allowed paths"
     fi
+    if [ "$ONII_APK_RELEASE" = edge ] && [ -n "${ONII_RAINBOW_WORKSPACE_SOURCE:-}" ]; then
+        ver=${ONII_RAINBOW_WORKSPACE_VERSION:?Workspace package version required}
+        apk info -v onii-rainbow-workspace | grep -Fx "onii-rainbow-workspace-$ver" >/dev/null || fail "shared workspace runtime not selected by Lilac"
+        apk info -R onii-lilac-shell | grep -Fx "onii-rainbow-workspace=$ver" || fail "wrong shared workspace dependency"
+        apk add --no-cache "onii-rainbow-workspace-dev=$ver" binutils >/dev/null
+        test -r /usr/lib/cmake/RainbowWorkspace/RainbowWorkspaceConfig.cmake || fail "Rainbow workspace development package missing"
+        plugin=/usr/lib/lilac/lib/plugins/plasma/applets/com.oniimediaworks.lilac.homescreen.folio.so
+        readelf -d "$plugin" | grep 'NEEDED.*librainbow-workspace.so.1' || fail "Folio missing shared workspace linkage"
+        if readelf -d "$plugin" | grep -q 'NEEDED.*libkworkspace6'; then fail "Folio links stock workspace"; fi
+        for pkg in "onii-rainbow-workspace-$ver.apk" "onii-rainbow-workspace-dev-$ver.apk"; do
+            apk verify "$out/$arch/$pkg" || fail "signed shared workspace package failed verification"
+        done
+        sha256sum -c /tmp/stock-mobile.sha256 || fail "stock Plasma Mobile changed"
+        echo "Signed Rainbow Workspace $ver runtime/dev and native Folio qualified on $arch"
+    fi
     echo "Optional Lilac shell installed beside stock Plasma Mobile on $arch"
 fi
 echo "apk install test passed on $arch"
