@@ -972,11 +972,15 @@ jobs:
             art=LILAC_${p}_APK_ARTIFACT_$up; sum=LILAC_${p}_APK_ARCHIVE_SHA256_$up
             api=https://api.github.com/repos/${!repo}/actions
             get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
-            get "runs/${!run}" | jq -e --arg sha "${!src}" --arg wf "${!wf}" --arg repo "${!repo}" '
-              .head_sha == $sha and .head_branch == "develop" and .conclusion == "success" and
-              .path == $wf and .head_repository.full_name == $repo'
+            branch=develop
             suffix=apk
-            [ "$p" != SHELL ] || suffix=rainbow-workspace-qualification
+            if [ "$p" = SHELL ]; then
+              branch=$LILAC_SHELL_APK_BRANCH
+              suffix=$LILAC_SHELL_APK_SUFFIX
+            fi
+            get "runs/${!run}" | jq -e --arg sha "${!src}" --arg wf "${!wf}" --arg repo "${!repo}" --arg branch "$branch" '
+              .head_sha == $sha and .head_branch == $branch and .conclusion == "success" and
+              .path == $wf and .head_repository.full_name == $repo'
             get "artifacts/${!art}" | jq -e \
               --arg sha "${!src}" --argjson run "${!run}" \
               --arg name "${!name}-alpine-edge-$arch-$suffix" --arg digest "sha256:${!sum}" '
@@ -995,7 +999,7 @@ jobs:
             rm -rf "$tmp"
           done
           ls -l "atl-in/$arch"
-      - name: Fetch the exact same-run qualified Rainbow Workspace APKs
+      - name: Fetch the exact signed or newly qualified Rainbow Workspace APKs
         if: matrix.atl
         shell: bash
         env:
@@ -1005,12 +1009,23 @@ jobs:
           set -euo pipefail
           . packaging/lavender-lockstep.env
           up=${ARCH^^}
+          if [ "$RAINBOW_WORKSPACE_APK_INPUT" = published ]; then
+            sum=RAINBOW_WORKSPACE_APK_MANIFEST_SHA256_$up
+            python3 packaging/apk/preserve-rainbow-workspace.py fetch "$RAINBOW_WORKSPACE_APK_SOURCE" \
+              "$RAINBOW_WORKSPACE_APK_VERSION" "$ARCH" "${!sum}" "atl-in/$ARCH"
+            exit 0
+          fi
+          test "$RAINBOW_WORKSPACE_APK_INPUT" = qualification
           art=RAINBOW_WORKSPACE_APK_ARTIFACT_$up
           sum=RAINBOW_WORKSPACE_APK_ARCHIVE_SHA256_$up
           api=https://api.github.com/repos/$LILAC_SHELL_APK_REPO/actions
           get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
-          get "artifacts/${!art}" | jq -e --arg sha "$LILAC_SHELL_APK_SOURCE" \
-            --argjson run "$LILAC_SHELL_APK_RUN" --arg name "alpine-edge-$ARCH-onii-rainbow-workspace-qualification" \
+          get "runs/$RAINBOW_WORKSPACE_APK_RUN" | jq -e --arg sha "$RAINBOW_WORKSPACE_APK_BUILD_SOURCE" \
+            --arg repo "$LILAC_SHELL_APK_REPO" '
+            .head_sha == $sha and .conclusion == "success" and
+            .path == ".github/workflows/alpine-edge.yml" and .head_repository.full_name == $repo'
+          get "artifacts/${!art}" | jq -e --arg sha "$RAINBOW_WORKSPACE_APK_BUILD_SOURCE" \
+            --argjson run "$RAINBOW_WORKSPACE_APK_RUN" --arg name "alpine-edge-$ARCH-onii-rainbow-workspace-qualification" \
             --arg digest "sha256:${!sum}" \
             '(.expired | not) and .name == $name and .digest == $digest and .workflow_run.id == $run and .workflow_run.head_sha == $sha'
           tmp=$(mktemp -d)
@@ -1050,7 +1065,7 @@ jobs:
           extra=""
           if [ -d carabiner-in ]; then extra="-e ONII_APK_EXTRA=/w/carabiner-in"
           elif [ -d atl-in ]; then
-            extra="-e ONII_APK_EXTRA=/w/atl-in -e ONII_RAINBOW_WORKSPACE_SOURCE=$RAINBOW_WORKSPACE_APK_SOURCE -e ONII_RAINBOW_WORKSPACE_VERSION=$RAINBOW_WORKSPACE_APK_VERSION"
+            extra="-e ONII_APK_EXTRA=/w/atl-in -e ONII_RAINBOW_WORKSPACE_SOURCE=$RAINBOW_WORKSPACE_APK_SOURCE -e ONII_RAINBOW_WORKSPACE_VERSION=$RAINBOW_WORKSPACE_APK_VERSION -e ONII_RAINBOW_WORKSPACE_INPUT=$RAINBOW_WORKSPACE_APK_INPUT"
           fi
           docker run --rm -v "$PWD:/w" $keyargs -w /w -e ONII_APK_RELEASE=${{ matrix.release }} -e ONII_APK_SOURCE_SHA="$SOURCE_SHA" $extra \
             -e OUT=/w/out alpine:${{ matrix.release }} sh /w/packaging/apk/ci-build.sh

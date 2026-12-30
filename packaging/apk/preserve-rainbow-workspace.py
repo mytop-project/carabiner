@@ -106,5 +106,26 @@ def preserve(site, read=public):
     print(f"Preserved {len(entries)} immutable signed Rainbow Workspace package snapshots")
 
 
+def fetch_published(source, version, arch, manifest_digest, destination, read=public):
+    if not SHA.fullmatch(source) or not VERSION.fullmatch(version) or arch not in ARCHES:
+        raise ValueError("Invalid requested Rainbow Workspace source, version or architecture")
+    identity = f"{source}/{version}/{arch}"
+    prefix = PREFIX + identity + "/"
+    _, files = snapshot(read, prefix, prefix + KEY, arch, identity)
+    if sha(files[MANIFEST]) != manifest_digest:
+        raise ValueError("Published Rainbow Workspace manifest digest differs from pin")
+    if files[KEY] != Path(__file__).with_name(KEY).read_bytes():
+        raise ValueError("Published Rainbow Workspace signing key changed")
+    destination.mkdir(parents=True, exist_ok=True)
+    for name, content in files.items():
+        if name == MANIFEST:
+            continue
+        (destination / name).write_bytes(content)
+    print(f"Fetched immutable signed Rainbow Workspace {identity}")
+
+
 if __name__ == "__main__":
-    preserve(Path(sys.argv[1]))
+    if sys.argv[1] == "fetch":
+        fetch_published(*sys.argv[2:6], Path(sys.argv[6]))
+    else:
+        preserve(Path(sys.argv[1]))

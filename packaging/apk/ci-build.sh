@@ -57,7 +57,19 @@ if [ -n "${ONII_APK_EXTRA:-}" ] && ls "$ONII_APK_EXTRA/$arch"/*.apk >/dev/null 2
         # Debug-symbol packages are not published: one is 139 MB and the Pages site is shared with the Fedora repository.
         case "${f##*/}" in *-dbg-*) continue ;; esac
         apk verify --keys-dir /tmp/extra-keys "$f" >/dev/null || { echo "$f does not verify against the CI key" >&2; exit 1; }
-        python3 -I "$here/resign-apk.py" "$f" "$out/$arch/${f##*/}" /root/.abuild/onii-rainbow.rsa onii-rainbow.rsa.pub
+        # The normal unstable release carries the already-published Workspace bytes unchanged.
+        # Develop still exercises the same dependencies under its throwaway signing key.
+        if [ "${ONII_RAINBOW_WORKSPACE_INPUT:-}" = published ] && [ -n "${ONII_APK_KEY_DIR:-}" ]; then
+            case "${f##*/}" in
+                "onii-rainbow-workspace-$ONII_RAINBOW_WORKSPACE_VERSION.apk"|"onii-rainbow-workspace-dev-$ONII_RAINBOW_WORKSPACE_VERSION.apk")
+                    apk verify --keys-dir /etc/apk/keys "$f" >/dev/null
+                    cp "$f" "$out/$arch/${f##*/}"
+                    ;;
+                *) python3 -I "$here/resign-apk.py" "$f" "$out/$arch/${f##*/}" /root/.abuild/onii-rainbow.rsa onii-rainbow.rsa.pub ;;
+            esac
+        else
+            python3 -I "$here/resign-apk.py" "$f" "$out/$arch/${f##*/}" /root/.abuild/onii-rainbow.rsa onii-rainbow.rsa.pub
+        fi
         apk verify --keys-dir /etc/apk/keys "$out/$arch/${f##*/}" >/dev/null || { echo "${f##*/} does not verify after re-signing" >&2; exit 1; }
         echo "signatures on ${f##*/}: $(tar -tzf "$out/$arch/${f##*/}" 2>/dev/null | grep '^\.SIGN' | tr '\n' ' ')"
         test "$(tar -tzf "$out/$arch/${f##*/}" 2>/dev/null | grep -c '^\.SIGN')" = 1 || { echo "${f##*/} must carry exactly one signature" >&2; exit 1; }

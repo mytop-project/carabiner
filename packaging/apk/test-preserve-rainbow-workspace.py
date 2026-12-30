@@ -54,6 +54,24 @@ class SnapshotTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"digest mismatch"):
             m.preserve(self.site,lambda p: b"bad" if p.startswith(m.PREFIX) and p.endswith(".apk") else prior(p))
 
+    def test_fetch_exact_published_bytes_and_reject_bad_manifest_pin(self):
+        self.key = Path(m.__file__).with_name(m.KEY).read_bytes()
+        self.write(m.KEY, self.key)
+        source, version, arch = "d"*40, "6.8.4-r14", "aarch64"
+        self.lane(source, version, arch, b"published package")
+        m.preserve(self.site, lambda _: None)
+        prior = self.published()
+        prefix = m.PREFIX + f"{source}/{version}/{arch}/"
+        receipt = prior(prefix + m.MANIFEST)
+        output = self.site / "fetched"
+        m.fetch_published(source, version, arch, m.sha(receipt), output, prior)
+        for pkg in json.loads(receipt)["packages"]:
+            self.assertEqual((output/pkg).read_bytes(), prior(prefix+pkg))
+        self.assertEqual((output/m.KEY).read_bytes(), self.key)
+        with self.assertRaisesRegex(ValueError, "digest differs"):
+            m.fetch_published(source, version, arch, "0"*64, self.site/"rejected", prior)
+        self.assertFalse((self.site/"rejected").exists())
+
     def test_no_new_manifest_retains_previous(self):
         self.lane("c"*40,"6.8.4-r12","x86_64",b"old")
         m.preserve(self.site,lambda _:None)
