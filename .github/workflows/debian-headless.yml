@@ -1,0 +1,58 @@
+name: Carabiner hosted Debian qualification
+on:
+  push:
+    branches: [develop]
+    paths: ["packaging/debian/headless/**", ".github/workflows/debian-headless.yml"]
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch, tag or exact commit to qualify
+        required: true
+        default: develop
+        type: string
+      source_sha:
+        description: Expected full commit SHA of the requested source
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  deb:
+    name: Debian 13 native ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Archive the same exact qualified upstream dependency sources
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: |
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          sh packaging/apk/headless/v3.23/prepare.sh inputs
+          version="0.1.0+git$(git show -s --format=%cd --date=format:%Y%m%d%H%M%S).${EXPECTED_SOURCE_SHA:0:12}-1"
+          echo "$version" > inputs/SOURCE-VERSION
+      - name: Build native Debian package
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w debian:13 \
+            sh packaging/debian/headless/build.sh /w/inputs "/w/artifacts/${{ matrix.arch }}" "${{ matrix.arch }}"
+      - name: Install and exercise the hosted compositor as an ordinary user
+        run: |
+          docker run --rm -v "$PWD:/w:ro" -w /w debian:13 \
+            sh packaging/debian/headless/install-test.sh "/w/artifacts/${{ matrix.arch }}" /w/inputs "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: carabiner-headless-debian13-${{ matrix.arch }}
+          path: artifacts/${{ matrix.arch }}/
+          if-no-files-found: error
+          retention-days: 7
