@@ -47,6 +47,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           python3 packaging/apk/test-verify-carabiner-artifact.py
+          python3 packaging/apk/test-preserve-published-edge.py
           python3 packaging/apk/verify-carabiner-artifact.py "carabiner-in/$ARCH" "$SOURCE_SHA" "$RELEASE" "$ARCH"
       - name: Build the packages and the signed index in an Alpine container
         run: |

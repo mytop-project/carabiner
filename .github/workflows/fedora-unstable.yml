@@ -1026,8 +1026,8 @@ jobs:
           if-no-files-found: error
   publish:
     needs: [sources, rpm, headless, apk]
-    # RPM builds stay independent of apk, but the Pages site is one complete site: a failed mandatory
-    # APK matrix must never replace the previous APK repository with partial output (see first step).
+    # RPM and qualified APK lanes publish independently in one Pages deployment.
+    # A failed edge lane may retain only its exact already-published package snapshot.
     if: ${{ !cancelled() && needs.rpm.result == 'success' && github.ref == 'refs/heads/unstable' && needs.sources.outputs.release_allowed == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -1035,19 +1035,15 @@ jobs:
       actions: read
       pages: write
       id-token: write
+      deployments: read
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Refuse to replace the Pages site with a partial APK repository
+      - name: Require the current native Carabiner qualification
         env:
           HEADLESS_RESULT: ${{ needs.headless.result }}
-          APK_RESULT: ${{ needs.apk.result }}
-        run: |
-          if [ "$HEADLESS_RESULT" != success ] || [ "$APK_RESULT" != success ]; then
-            echo "A mandatory APK build failed (headless=$HEADLESS_RESULT, apk=$APK_RESULT). Pages is one complete site and no exact prior APK subtree is available, so the previous site stays in place." >&2
-            exit 1
-          fi
+        run: test "$HEADLESS_RESULT" = success
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.sources.outputs.source_sha }}
@@ -1060,6 +1056,12 @@ jobs:
         with:
           pattern: onii-apk-*
           path: packages-apk
+      - name: Stage successful APK lanes and retain any failed edge snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 packaging/apk/test-preserve-published-edge.py
+          python3 packaging/apk/preserve-published-edge.py packages-apk
       - name: Prepare the DNF repository site
         run: |
           for release in 44 45; do
