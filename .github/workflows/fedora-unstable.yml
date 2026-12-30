@@ -349,20 +349,36 @@ jobs:
           . compositor/packaging/lavender-lockstep.env
           [[ $LAVENDER_DESKTOP_WORKSPACE_ARTIFACT =~ ^[0-9]+$ ]]
           [[ $LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256 =~ ^[0-9a-f]{64}$ ]]
+          api=https://api.github.com/repos/mytop-project/lavender-workspace/actions
+          get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          get "runs/$LAVENDER_DESKTOP_WORKSPACE_RUN" | jq -e --arg sha "$LAVENDER_DESKTOP_WORKSPACE_SOURCE" '
+            .head_sha == $sha and .head_branch == "develop" and .conclusion == "success" and
+            .path == ".github/workflows/fedora-lavender-workspace.yml" and
+            .head_repository.full_name == "mytop-project/lavender-workspace"'
+          get "artifacts/$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT" | jq -e \
+            --arg sha "$LAVENDER_DESKTOP_WORKSPACE_SOURCE" --argjson run "$LAVENDER_DESKTOP_WORKSPACE_RUN" \
+            --arg name "lavender-fedora-45-x86_64-workspace-$LAVENDER_DESKTOP_PLASMA" \
+            --arg digest "sha256:$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" '
+            (.expired | not) and .name == $name and .digest == $digest and
+            .workflow_run.id == $run and .workflow_run.head_sha == $sha'
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          curl -fsSL --retry 3 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/mytop-project/lavender-workspace/actions/artifacts/$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT/zip" \
-            -o "$tmp/workspace.zip"
+          get "artifacts/$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT/zip" > "$tmp/workspace.zip"
           printf '%s  %s\n' "$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" "$tmp/workspace.zip" | sha256sum -c
-          unzip -jq "$tmp/workspace.zip" '*.rpm' -d "$tmp"
+          unzip -jq "$tmp/workspace.zip" '*.rpm' source-revisions.txt -d "$tmp"
+          grep -Fx "source-version $LAVENDER_DESKTOP_PLASMA" "$tmp/source-revisions.txt"
+          grep -Fx "lavender-workspace-source $LAVENDER_DESKTOP_WORKSPACE_SOURCE" "$tmp/source-revisions.txt"
+          grep -Fx "source-archive-sha256 $LAVENDER_DESKTOP_WORKSPACE_SOURCE_ARCHIVE_SHA256" "$tmp/source-revisions.txt"
+          grep -Fx 'fedora-repositories updates' "$tmp/source-revisions.txt"
+          grep -Fx 'qt-lockstep-variable LAVENDER_DESKTOP_QT_SERIES' "$tmp/source-revisions.txt"
           for rpm in "$tmp"/*.rpm; do
             test "$(rpm -qp --qf '%{VERSION}' "$rpm")" = "$LAVENDER_DESKTOP_PLASMA"
+            test "$(rpm -qp --qf '%{URL}' "$rpm")" = "https://github.com/mytop-project/lavender-workspace/tree/$LAVENDER_DESKTOP_WORKSPACE_SOURCE"
           done
           cp "$tmp"/lavender-*.rpm repository/
-          printf 'lavender-workspace-artifact %s\nlavender-workspace-archive-sha256 %s\n' \
-            "$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT" "$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" \
+          printf 'lavender-workspace %s\nlavender-workspace-run %s\nlavender-workspace-artifact %s\nlavender-workspace-archive-sha256 %s\nlavender-workspace-source-archive-sha256 %s\n' \
+            "$LAVENDER_DESKTOP_WORKSPACE_SOURCE" "$LAVENDER_DESKTOP_WORKSPACE_RUN" \
+            "$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT" "$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" "$LAVENDER_DESKTOP_WORKSPACE_SOURCE_ARCHIVE_SHA256" \
             >> repository/source-revisions.txt
           printf 'lavender-containers %s\n' "$LAVENDER_DESKTOP_MANAGER_REV" >> repository/source-revisions.txt
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
@@ -675,6 +691,10 @@ jobs:
             fi
             if test "$target" = onii-lavender-desktop; then
               rpm -q onii-lavender-desktop lavender-session rainbow-session-common onii-carabiner rainbow-environment-tools rainbow-virtd rainbow-virtd-vm
+              test "$(rpm -q --qf '%{URL}' lavender-libkworkspace)" = "https://github.com/mytop-project/lavender-workspace/tree/$LAVENDER_DESKTOP_WORKSPACE_SOURCE"
+              nm -D --defined-only /usr/lib/lavender/lib64/librainbow-workspace.so.1 | grep -E 'RainbowWorkSpace.*resolveApplicationIdentity' > rainbow-workspace-app-management-symbols.txt
+              echo 'Installed maintained Lavender Workspace exports shared application management API.'
+
               rpm -q bluedevil dolphin kscreen plasma-nm powerdevil plasma-pa
               test -e /usr/share/applications/org.kde.dolphin.desktop
               release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.unstable.fc45"
