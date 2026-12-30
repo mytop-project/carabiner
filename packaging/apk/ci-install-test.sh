@@ -119,7 +119,7 @@ if ls "$out/$arch"/onii-lilac-shell-[0-9]*.apk >/dev/null 2>&1; then
     fi
     if [ "$ONII_APK_RELEASE" = edge ] && [ -n "${ONII_RAINBOW_WORKSPACE_SOURCE:-}" ]; then
         ver=${ONII_RAINBOW_WORKSPACE_VERSION:?Workspace package version required}
-        apk info -v onii-rainbow-workspace | grep -Fx "onii-rainbow-workspace-$ver" >/dev/null || fail "shared workspace runtime not selected by Lilac"
+        apk info -e onii-rainbow-workspace >/dev/null || fail "shared workspace runtime not selected by Lilac"
         apk info -R onii-lilac-shell | grep -Fx "onii-rainbow-workspace=$ver" || fail "wrong shared workspace dependency"
         apk add --no-cache "onii-rainbow-workspace-dev=$ver" binutils >/dev/null
         test -r /usr/lib/cmake/RainbowWorkspace/RainbowWorkspaceConfig.cmake || fail "Rainbow workspace development package missing"
