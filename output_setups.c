@@ -128,18 +128,48 @@ double setup_choose_scale(const struct setup_output *output, int mode_width, int
 
 // ------------------------------------------------------------- lookup
 
-static int find_saved(const struct saved_setup *setup, const char *id) {
-    for (size_t i = 0; i < setup->count; i++) {
-        if (!strcmp(setup->outputs[i].id, id)) return (int)i;
+// The existing on-disk format uses a whitespace-free identity token.
+// Normalize both remembered and newly reported IDs in exactly that form,
+// otherwise an EDID make/model with spaces stops matching after a restart.
+static void write_id(char *dst, size_t size, const char *id) {
+    size_t n = 0;
+    for (; id[n] && n + 1 < size; n++) {
+        dst[n] = (isspace((unsigned char)id[n]) || iscntrl((unsigned char)id[n])) ? '_' : id[n];
     }
-    return -1;
+    dst[n] = 0;
+}
+
+static int find_saved(const struct saved_setup *setup, const char *id) {
+    char key[SETUPS_ID_LEN];
+    write_id(key, sizeof(key), id);
+    int found = -1;
+    for (size_t i = 0; i < setup->count; i++) {
+        if (strcmp(setup->outputs[i].id, key)) continue;
+        // Legacy tokens can collide (e.g. a literal underscore and a space).
+        // Never restore one ambiguous identity's settings to another display.
+        if (found >= 0) return -1;
+        found = (int)i;
+    }
+    return found;
+}
+
+static int find_saved_for_output(const struct saved_setup *setup, const struct setup_output *outputs,
+        size_t count, size_t index) {
+    char key[SETUPS_ID_LEN], other[SETUPS_ID_LEN];
+    write_id(key, sizeof(key), outputs[index].id);
+    for (size_t i = 0; i < count; i++) {
+        if (i == index) continue;
+        write_id(other, sizeof(other), outputs[i].id);
+        if (!strcmp(key, other)) return -1;
+    }
+    return find_saved(setup, outputs[index].id);
 }
 
 static bool setup_matches(const struct saved_setup *setup, const struct setup_output *outputs, size_t count,
         bool lid_closed) {
     if (setup->lid_closed != lid_closed || setup->count != count) return false;
     for (size_t i = 0; i < count; i++) {
-        if (find_saved(setup, outputs[i].id) < 0) return false;
+        if (find_saved_for_output(setup, outputs, count, i) < 0) return false;
     }
     return true;
 }
@@ -162,7 +192,7 @@ static const struct saved_setup *find_partial(const struct setup_store *store, c
         if (setup->lid_closed != lid_closed) continue;
         size_t known = 0;
         for (size_t j = 0; j < count; j++) {
-            if (find_saved(setup, outputs[j].id) >= 0) known++;
+            if (find_saved_for_output(setup, outputs, count, j) >= 0) known++;
         }
         if (known > best_known) {
             best_known = known;
@@ -175,7 +205,7 @@ static const struct saved_setup *find_partial(const struct setup_store *store, c
 static bool exact_usable(const struct saved_setup *setup, const struct setup_output *outputs, size_t count) {
     // A saved "disabled" for an output that cannot be disabled is not honoured.
     for (size_t i = 0; i < count; i++) {
-        const int index = find_saved(setup, outputs[i].id);
+        const int index = find_saved_for_output(setup, outputs, count, i);
         if (index >= 0 && !setup->outputs[index].state.enabled && !outputs[i].can_disable) return false;
     }
     return true;
@@ -269,7 +299,7 @@ static void generate(const struct setup_store *store, const struct setup_output 
     // Outputs with saved settings first, then the new ones to the right of everything enabled.
     for (int pass = 0; pass < 2; pass++) {
         for (size_t i = 0; i < count; i++) {
-            const int saved = closest ? find_saved(closest, outputs[i].id) : -1;
+            const int saved = closest ? find_saved_for_output(closest, outputs, count, i) : -1;
             if ((pass == 0) != (saved >= 0)) continue;
             struct setup_state *state = &states[i];
             if (saved >= 0) {
@@ -311,7 +341,7 @@ enum setup_source setup_store_query(const struct setup_store *store, const struc
     const struct saved_setup *exact = find_exact(store, outputs, count, lid_closed);
     if (exact && exact_usable(exact, outputs, count)) {
         for (size_t i = 0; i < count; i++) {
-            state_from_saved(&outputs[i], &exact->outputs[find_saved(exact, outputs[i].id)], &states[i]);
+            state_from_saved(&outputs[i], &exact->outputs[find_saved_for_output(exact, outputs, count, i)], &states[i]);
         }
         if (any_enabled(states, count)) return SETUP_SAVED;
     }
@@ -321,7 +351,7 @@ enum setup_source setup_store_query(const struct setup_store *store, const struc
         const struct saved_setup *open_exact = find_exact(store, outputs, count, false);
         if (open_exact && exact_usable(open_exact, outputs, count)) {
             for (size_t i = 0; i < count; i++) {
-                state_from_saved(&outputs[i], &open_exact->outputs[find_saved(open_exact, outputs[i].id)], &open[i]);
+                state_from_saved(&outputs[i], &open_exact->outputs[find_saved_for_output(open_exact, outputs, count, i)], &open[i]);
             }
         } else {
             generate(store, outputs, count, false, open);
@@ -356,20 +386,12 @@ void setup_store_remember(struct setup_store *store, const struct setup_output *
     setup->lid_closed = lid_closed;
     setup->count = count;
     for (size_t i = 0; i < count; i++) {
-        snprintf(setup->outputs[i].id, sizeof(setup->outputs[i].id), "%s", outputs[i].id);
+        write_id(setup->outputs[i].id, sizeof(setup->outputs[i].id), outputs[i].id);
         setup->outputs[i].state = states[i];
     }
 }
 
 // ------------------------------------------------------------ text form
-
-static void write_id(char *dst, size_t size, const char *id) {
-    size_t n = 0;
-    for (; id[n] && n + 1 < size; n++) {
-        dst[n] = (isspace((unsigned char)id[n]) || iscntrl((unsigned char)id[n])) ? '_' : id[n];
-    }
-    dst[n] = 0;
-}
 
 char *setup_store_serialize(const struct setup_store *store) {
     size_t cap = 256 + store->count * (SETUPS_MAX_OUTPUTS * 220 + 32);
@@ -417,7 +439,7 @@ bool setup_store_parse(struct setup_store *store, const char *text) {
         if (current && current->count < SETUPS_MAX_OUTPUTS
                 && sscanf(line, "output %95s enabled=%d pos=%d,%d mode=%dx%d@%d scale=%lf transform=%d vrr=%u priority=%d",
                     id, &enabled, &x, &y, &w, &h, &refresh, &scale, &transform, &vrr, &priority) == 11
-                && w > 0 && h > 0 && refresh > 0 && scale >= 0.1 && scale <= 8 && transform >= 0 && transform <= 7
+                && w > 0 && h > 0 && refresh >= 0 && scale >= 0.1 && scale <= 8 && transform >= 0 && transform <= 7
                 && vrr <= 2 && abs(x) < 100000 && abs(y) < 100000) {
             struct saved_output *out = &current->outputs[current->count++];
             snprintf(out->id, sizeof(out->id), "%s", id);

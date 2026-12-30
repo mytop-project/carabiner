@@ -115,16 +115,71 @@ static void test_lid_closed(void) {
     setup_store_destroy(store);
 }
 
-static void test_text_roundtrip_and_limits(void) {
+static void test_unknown_refresh_roundtrip(void) {
+    // wlroots headless and some nested outputs expose their real current
+    // dimensions with an unknown refresh of zero. The compositor writes
+    // exactly that; restarting must not discard the chosen scale.
+    struct setup_output output = {.can_disable = true};
+    snprintf(output.id, sizeof(output.id), "HEADLESS-1");
+    add_mode(&output, 1280, 720, 0, true);
     struct setup_store *store = setup_store_create();
-    struct setup_output outputs[2] = {laptop(), monitor("DELL 123")};
-    struct setup_state states[2];
-    setup_store_query(store, outputs, 2, false, states);
-    setup_store_remember(store, outputs, states, 2, false);
+    struct setup_state state;
+    CHECK(setup_store_query(store, &output, 1, false, &state) == SETUP_GENERATED);
+    state.scale = 1.75;
+    setup_store_remember(store, &output, &state, 1, false);
     char *text = setup_store_serialize(store);
-    CHECK(text && strstr(text, "DELL_123"));
+    CHECK(text && strstr(text, "mode=1280x720@0 scale=1.75000"));
     struct setup_store *loaded = setup_store_create();
     CHECK(setup_store_parse(loaded, text));
+    struct setup_state restored;
+    CHECK(setup_store_query(loaded, &output, 1, false, &restored) == SETUP_SAVED);
+    CHECK(restored.refresh == 0 && fabs(restored.scale - 1.75) < 0.0001);
+    free(text);
+    setup_store_destroy(loaded);
+    setup_store_destroy(store);
+}
+
+static void test_ambiguous_legacy_identity(void) {
+    // The old text format cannot distinguish these two EDID spellings.
+    // A unique saved entry must not be applied to both live monitors.
+    struct setup_store *store = setup_store_create();
+    struct setup_output outputs[2] = {monitor("MODEL A"), monitor("MODEL_A")};
+    struct setup_state saved, restored[2];
+    setup_store_query(store, outputs, 1, false, &saved);
+    saved.scale = 1.75;
+    setup_store_remember(store, outputs, &saved, 1, false);
+    CHECK(setup_store_query(store, outputs, 2, false, restored) == SETUP_GENERATED);
+    CHECK(restored[0].scale == 1.0 && restored[1].scale == 1.0);
+    const char *ambiguous = "setup lid=0\n"
+        "output MODEL_A enabled=1 pos=0,0 mode=1920x1080@60000 scale=1.25 transform=0 vrr=0 priority=0\n"
+        "output MODEL_A enabled=1 pos=0,0 mode=1920x1080@60000 scale=1.75 transform=0 vrr=0 priority=1\n";
+    CHECK(setup_store_parse(store, ambiguous));
+    CHECK(setup_store_query(store, outputs, 1, false, &saved) == SETUP_GENERATED);
+    CHECK(saved.scale == 1.0);
+    setup_store_destroy(store);
+}
+
+static void test_text_roundtrip_and_limits(void) {
+    struct setup_store *store = setup_store_create();
+    struct setup_output outputs[2] = {monitor("LG Electronics-Ultra HD-1234"), monitor("DELL Monitor-AB 123")};
+    struct setup_state states[2];
+    setup_store_query(store, outputs, 2, false, states);
+    states[0].scale = 1.25;
+    states[1].scale = 1.75;
+    states[1].x = -1920;
+    setup_store_remember(store, outputs, states, 2, false);
+    char *text = setup_store_serialize(store);
+    CHECK(text && strstr(text, "LG_Electronics-Ultra_HD-1234"));
+    CHECK(text && strstr(text, "DELL_Monitor-AB_123"));
+    struct setup_store *loaded = setup_store_create();
+    CHECK(setup_store_parse(loaded, text));
+    // The compositor reads raw EDID descriptions afresh after a restart.
+    // Their spaces must still match the existing on-disk token format.
+    struct setup_output reordered[2] = {outputs[1], outputs[0]};
+    struct setup_state restored[2];
+    CHECK(setup_store_query(loaded, reordered, 2, false, restored) == SETUP_SAVED);
+    CHECK(fabs(restored[0].scale - 1.75) < 0.0001 && restored[0].x == -1920);
+    CHECK(fabs(restored[1].scale - 1.25) < 0.0001);
     char *again = setup_store_serialize(loaded);
     CHECK(again && !strcmp(text, again));
     free(text);
@@ -132,7 +187,8 @@ static void test_text_roundtrip_and_limits(void) {
     // Garbage and hostile lines are ignored, and a setup that disables everything is dropped.
     const char *bad = "rm -rf /\nsetup lid=0\noutput X enabled=0 pos=0,0 mode=1x1@1 scale=1 transform=0 vrr=0 priority=0\n"
         "output Y enabled=1 pos=999999999,0 mode=10x10@1 scale=1 transform=0 vrr=0 priority=0\n"
-        "setup lid=0\noutput Z enabled=1 pos=0,0 mode=800x600@60000 scale=99 transform=0 vrr=0 priority=0\n";
+        "setup lid=0\noutput Z enabled=1 pos=0,0 mode=800x600@60000 scale=99 transform=0 vrr=0 priority=0\n"
+        "setup lid=0\noutput NEG enabled=1 pos=0,0 mode=800x600@-1 scale=2 transform=0 vrr=0 priority=0\n";
     struct setup_store *hostile = setup_store_create();
     CHECK(setup_store_parse(hostile, bad));
     char *none = setup_store_serialize(hostile);
@@ -149,6 +205,8 @@ int main(void) {
     test_generate_places_right();
     test_remember_and_restore();
     test_lid_closed();
+    test_unknown_refresh_roundtrip();
+    test_ambiguous_legacy_identity();
     test_text_roundtrip_and_limits();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
