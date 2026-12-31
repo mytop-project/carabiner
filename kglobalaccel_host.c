@@ -151,6 +151,7 @@ struct pending_call {
 static int guard(struct kglobalaccel_host *host, sd_bus_message *m, enum kglobalaccel_guarded what,
     const char *detail);
 static void store_save(struct kglobalaccel_host *host);
+static void store_load(struct kglobalaccel_host *host);
 
 #define QT_MODIFIER_MASK ((int)0xfe000000u)
 #define QT_KEY_SHIFT 0x01000020
