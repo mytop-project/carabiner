@@ -199,7 +199,103 @@ static void test_text_roundtrip_and_limits(void) {
     setup_store_destroy(store);
 }
 
+// Tracker #1040, item 03: identity of identical monitors, monitors moved between connectors, a display unplugged and
+// plugged back, and the restore ladder.
+static void test_identical_monitors(void) {
+    struct setup_store *store = setup_store_create();
+    struct setup_output outputs[2] = {monitor("DELL-U2720Q-"), monitor("DELL-U2720Q-")};
+    const char *connectors[2] = {"DP-1", "DP-2"};
+    setup_disambiguate(outputs, connectors, 2);
+    CHECK(!strcmp(outputs[0].id, "DELL-U2720Q-@DP-1") && !strcmp(outputs[1].id, "DELL-U2720Q-@DP-2"));
+    struct setup_state states[2], back[2];
+    CHECK(setup_store_query(store, outputs, 2, false, states) == SETUP_GENERATED);
+    states[1].x = -1920;
+    states[1].scale = 1.25;
+    setup_store_remember(store, outputs, states, 2, false);
+    // Before, the shared identity made both ambiguous and the layout never came back.
+    CHECK(setup_store_query(store, outputs, 2, false, back) == SETUP_SAVED);
+    CHECK(back[1].x == -1920 && fabs(back[1].scale - 1.25) < 0.0001 && back[0].x != -1920);
+    // Remembering again replaces the same setup instead of piling up copies.
+    char *text = setup_store_serialize(store);
+    setup_store_remember(store, outputs, back, 2, false);
+    char *again = setup_store_serialize(store);
+    CHECK(text && again && !strcmp(text, again));
+    free(text);
+    free(again);
+    // One of them alone keeps the plain EDID identity, so its own saved layouts keep matching.
+    struct setup_output one[1] = {monitor("DELL-U2720Q-")};
+    setup_disambiguate(one, connectors, 1);
+    CHECK(!strcmp(one[0].id, "DELL-U2720Q-"));
+    // Outputs without an EDID are known by their connector already.
+    struct setup_output bare[2] = {monitor("HEADLESS-1"), monitor("HEADLESS-2")};
+    const char *bare_connectors[2] = {"HEADLESS-1", "HEADLESS-2"};
+    setup_disambiguate(bare, bare_connectors, 2);
+    CHECK(!strcmp(bare[0].id, "HEADLESS-1") && !strcmp(bare[1].id, "HEADLESS-2"));
+    setup_store_destroy(store);
+}
+
+static void test_reordered_connectors(void) {
+    struct setup_store *store = setup_store_create();
+    struct setup_output outputs[2] = {monitor("DELL-AAA-111"), monitor("LG-BBB-222")};
+    const char *connectors[2] = {"DP-1", "DP-2"};
+    setup_disambiguate(outputs, connectors, 2);
+    struct setup_state states[2];
+    setup_store_query(store, outputs, 2, false, states);
+    states[0].x = 1920; // the Dell on the right
+    states[1].x = 0;
+    states[1].priority = 0;
+    states[0].priority = 1;
+    setup_store_remember(store, outputs, states, 2, false);
+    // The cables swapped: the connectors report the monitors the other way round.
+    struct setup_output swapped[2] = {monitor("LG-BBB-222"), monitor("DELL-AAA-111")};
+    setup_disambiguate(swapped, connectors, 2);
+    struct setup_state back[2];
+    CHECK(setup_store_query(store, swapped, 2, false, back) == SETUP_SAVED);
+    CHECK(back[0].x == 0 && back[0].priority == 0);   // the LG, wherever it is plugged in
+    CHECK(back[1].x == 1920 && back[1].priority == 1); // the Dell
+    setup_store_destroy(store);
+}
+
+static void test_unplug_and_return(void) {
+    struct setup_store *store = setup_store_create();
+    struct setup_output outputs[2] = {laptop(), monitor("DELL-123")};
+    struct setup_state states[2];
+    setup_store_query(store, outputs, 2, false, states);
+    states[1].x = -1920;
+    setup_store_remember(store, outputs, states, 2, false);
+    // Unplugged: the laptop alone is placed on its own and stays on.
+    struct setup_state alone[1];
+    CHECK(setup_store_query(store, outputs, 1, false, alone) == SETUP_GENERATED);
+    CHECK(alone[0].enabled && alone[0].x == states[0].x);
+    // Plugged back: the saved pair returns as it was.
+    struct setup_state back[2];
+    CHECK(setup_store_query(store, outputs, 2, false, back) == SETUP_SAVED);
+    CHECK(back[1].x == -1920 && back[1].enabled);
+    setup_store_destroy(store);
+}
+
+static void test_restore_fallback(void) {
+    struct setup_state wanted[2] = {
+        {.enabled = true, .x = 0, .width = 1920, .height = 1200, .refresh = 60000, .scale = 1.5},
+        {.enabled = true, .x = 1280, .width = 3840, .height = 2160, .refresh = 30000, .scale = 2.0},
+    };
+    const struct setup_state current[2] = {
+        {.enabled = true, .x = 0, .width = 1920, .height = 1200, .refresh = 60000, .scale = 1.0},
+        {.enabled = true, .x = 0, .width = 1920, .height = 1080, .refresh = 60000, .scale = 1.0},
+    };
+    CHECK(setup_restore_fallback(wanted, current, 2, 0));
+    CHECK(wanted[1].width == 3840 && wanted[1].refresh == 30000); // the saved layout as it is
+    CHECK(setup_restore_fallback(wanted, current, 2, 1));
+    CHECK(wanted[1].width == 1920 && wanted[1].height == 1080 && wanted[1].refresh == 60000);
+    CHECK(wanted[1].x == 1280 && fabs(wanted[1].scale - 2.0) < 0.0001); // the rest still applies
+    CHECK(!setup_restore_fallback(wanted, current, 2, 2));
+}
+
 int main(void) {
+    test_identical_monitors();
+    test_reordered_connectors();
+    test_unplug_and_return();
+    test_restore_fallback();
     test_mode_choice();
     test_scale_choice();
     test_generate_places_right();

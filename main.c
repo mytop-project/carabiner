@@ -365,6 +365,10 @@ struct server {
     struct setup_store *setups;
     struct wl_event_source *setups_idle;
     bool setups_idle_remember, setups_idle_reconcile, setups_skip_remember;
+    // A reconcile wanted while locked runs at unlock; an output set whose saved layout was refused is not tried again
+    // until the set changes (tracker #1040, item 03).
+    bool setups_reconcile_pending;
+    char setups_failed[SETUPS_MAX_OUTPUTS * (SETUPS_ID_LEN + 1) + 8];
     struct global_shortcuts *global_shortcuts;
     struct plasma_shell *plasma_shell;
     struct activation_feedback *activation_feedback;
@@ -634,6 +638,15 @@ struct output {
     // Blanked by a DPMS request. The wlr_output is disabled but the display
     // stays in the layout and its windows stay where they are.
     bool dpms_off;
+    // What the display was when it was blanked: saved layouts count it as on with this state, and waking goes back
+    // to this mode (tracker #1040, item 03).
+    struct {
+        bool valid;
+        int x, y;
+        int32_t width, height, refresh;
+        float scale;
+        int transform;
+    } blank_state;
     // Switched off because the lid is closed and another display is in use.
     bool lid_disabled;
     int lid_x, lid_y;
@@ -1602,9 +1615,11 @@ static void output_arrangement_applied(struct output *output) {
 static bool lid_is_closed(const struct server *server);
 
 struct setups_snapshot {
+    struct server *server;
     struct setup_output outputs[SETUPS_MAX_OUTPUTS];
     struct setup_state current[SETUPS_MAX_OUTPUTS];
     char names[SETUPS_MAX_OUTPUTS][64];
+    bool blanked[SETUPS_MAX_OUTPUTS];
     size_t count;
 };
 
@@ -1632,6 +1647,42 @@ static void setups_visit(void *data, const struct output_management_info *info) 
     snapshot->current[i] = (struct setup_state){.enabled = info->enabled, .x = info->x, .y = info->y,
         .width = info->width, .height = info->height, .refresh = info->refresh, .scale = info->scale,
         .transform = info->transform, .vrr = info->vrr_policy, .priority = info->priority};
+    // A display blanked by DPMS is on as far as layouts go: it counts with the state it had when it was blanked.
+    struct output *output;
+    wl_list_for_each(output, &snapshot->server->outputs, link) {
+        if (strcmp(output->handle->name, info->name) != 0) continue;
+        if (output->dpms_off && output->blank_state.valid) {
+            snapshot->blanked[i] = true;
+            struct setup_state *state = &snapshot->current[i];
+            state->enabled = true;
+            state->x = output->blank_state.x;
+            state->y = output->blank_state.y;
+            state->width = output->blank_state.width;
+            state->height = output->blank_state.height;
+            state->refresh = output->blank_state.refresh;
+            state->scale = output->blank_state.scale;
+            state->transform = output->blank_state.transform;
+        }
+        break;
+    }
+}
+
+// Every connected output as the setup store sees it, identical monitors told apart by their connectors.
+static void setups_take(struct server *server, struct setups_snapshot *snapshot) {
+    memset(snapshot, 0, sizeof(*snapshot));
+    snapshot->server = server;
+    output_management_foreach(server->output_management, setups_visit, snapshot);
+    const char *connectors[SETUPS_MAX_OUTPUTS];
+    for (size_t i = 0; i < snapshot->count; i++) connectors[i] = snapshot->names[i];
+    setup_disambiguate(snapshot->outputs, connectors, snapshot->count);
+}
+
+// The output set and lid state, to know whether a refused layout is being asked for again.
+static void setups_signature(const struct setups_snapshot *snapshot, bool lid, char *out, size_t size) {
+    size_t used = (size_t)snprintf(out, size, "lid=%d", lid ? 1 : 0);
+    for (size_t i = 0; i < snapshot->count && used < size; i++) {
+        used += (size_t)snprintf(out + used, size - used, ";%s", snapshot->outputs[i].id);
+    }
 }
 
 static void setups_save(struct server *server) {
@@ -1649,8 +1700,8 @@ static void setups_remember(struct server *server) {
         wlr_log(WLR_INFO, "Not saving the display layout: %s", server->setups ? "the session is locked" : "no setup store");
         return;
     }
-    struct setups_snapshot snapshot = {0};
-    output_management_foreach(server->output_management, setups_visit, &snapshot);
+    struct setups_snapshot snapshot;
+    setups_take(server, &snapshot);
     if (snapshot.count == 0) {
         wlr_log(WLR_INFO, "Not saving the display layout: no displays are reported");
         return;
@@ -1660,25 +1711,19 @@ static void setups_remember(struct server *server) {
     wlr_log(WLR_INFO, "Saved the display layout for %zu display(s)", snapshot.count);
 }
 
-// Applies the saved setup for the displays now connected, when there is one.
-static void setups_reconcile(struct server *server) {
-    if (!server->setups || server->locked) return;
-    struct setups_snapshot snapshot = {0};
-    output_management_foreach(server->output_management, setups_visit, &snapshot);
-    if (snapshot.count == 0) return;
-    const bool lid = lid_is_closed(server);
-    struct setup_state wanted[SETUPS_MAX_OUTPUTS];
-    if (setup_store_query(server->setups, snapshot.outputs, snapshot.count, lid, wanted) != SETUP_SAVED) {
-        return;
-    }
+// Sends what differs between `wanted` and now. 1 when applied, 0 when nothing differed, -1 when refused.
+static int setups_apply(struct server *server, const struct setups_snapshot *snapshot,
+        const struct setup_state *wanted, bool lid) {
     struct output_management_request requests[SETUPS_MAX_OUTPUTS];
     size_t count = 0;
-    for (size_t i = 0; i < snapshot.count; i++) {
-        const struct setup_state *have = &snapshot.current[i], *want = &wanted[i];
+    for (size_t i = 0; i < snapshot->count; i++) {
+        // A blanked display is left alone; it is on as far as the layout goes and gets it when it wakes.
+        if (snapshot->blanked[i]) continue;
+        const struct setup_state *have = &snapshot->current[i], *want = &wanted[i];
         // The lid policy decides whether the built-in panel is on.
-        const bool keep_enable = snapshot.outputs[i].internal && lid;
+        const bool keep_enable = snapshot->outputs[i].internal && lid;
         struct output_management_request request = {0};
-        snprintf(request.name, sizeof(request.name), "%s", snapshot.names[i]);
+        snprintf(request.name, sizeof(request.name), "%s", snapshot->names[i]);
         bool changed = false;
         if (!keep_enable && have->enabled != want->enabled) {
             request.has_enable = true;
@@ -1720,22 +1765,52 @@ static void setups_reconcile(struct server *server) {
             requests[count++] = request;
         }
     }
-    if (count == 0) return;
+    if (count == 0) return 0;
     char reason[160] = "";
     server->setups_skip_remember = true;
     if (output_management_apply_requests(server->output_management, requests, count, reason, sizeof(reason))) {
-        wlr_log(WLR_INFO, "Applied the saved display layout for these %zu display(s)", snapshot.count);
-    } else {
-        server->setups_skip_remember = false;
-        wlr_log(WLR_ERROR, "The saved display layout could not be applied: %s", reason);
+        wlr_log(WLR_INFO, "Applied the saved display layout for these %zu display(s)", snapshot->count);
+        return 1;
     }
+    server->setups_skip_remember = false;
+    wlr_log(WLR_ERROR, "The saved display layout could not be applied: %s", reason);
+    return -1;
 }
 
-static void setups_idle_run(void *data) {
-    struct server *server = data;
-    server->setups_idle = NULL;
-    const bool reconcile = server->setups_idle_reconcile;
-    const bool remember = server->setups_idle_remember;
+// Applies the saved setup for the displays now connected, when there is one.
+static void setups_reconcile(struct server *server) {
+    if (!server->setups) return;
+    if (server->locked) {
+        // The saved layout is the compositor's, not a client's, but it waits for the unlock all the same.
+        server->setups_reconcile_pending = true;
+        return;
+    }
+    struct setups_snapshot snapshot;
+    setups_take(server, &snapshot);
+    if (snapshot.count == 0) return;
+    const bool lid = lid_is_closed(server);
+    char signature[sizeof(server->setups_failed)];
+    setups_signature(&snapshot, lid, signature, sizeof(signature));
+    if (server->setups_failed[0] && strcmp(server->setups_failed, signature) == 0) return; // refused before
+    server->setups_failed[0] = '\0';
+    struct setup_state wanted[SETUPS_MAX_OUTPUTS];
+    if (setup_store_query(server->setups, snapshot.outputs, snapshot.count, lid, wanted) != SETUP_SAVED) {
+        return;
+    }
+    // The saved layout; if it is refused, the same without mode changes; then the current state stays.
+    for (int attempt = 0; setup_restore_fallback(wanted, snapshot.current, snapshot.count, attempt); attempt++) {
+        const int result = setups_apply(server, &snapshot, wanted, lid);
+        if (result >= 0) {
+            if (attempt > 0) wlr_log(WLR_INFO, "Applied the saved display layout without its modes");
+            return;
+        }
+    }
+    snprintf(server->setups_failed, sizeof(server->setups_failed), "%s", signature);
+    wlr_log(WLR_ERROR, "The saved display layout for these displays was refused; keeping the current one until "
+        "the connected displays change");
+}
+
+nst bool remember = server->setups_idle_remember;
     server->setups_idle_reconcile = server->setups_idle_remember = false;
     if (reconcile) {
         setups_reconcile(server);
@@ -2993,7 +3068,17 @@ static bool output_commit_dpms(struct output *output, bool on) {
         committed = wlr_output_commit_state(output->handle, &state);
     } else {
         if (!output->handle->current_mode && !wl_list_empty(&output->handle->modes)) {
-            wlr_output_state_set_mode(&state, wlr_output_preferred_mode(output->handle));
+            // Back to the mode it had when it was blanked, when the display still offers it; else its preferred one.
+            struct wlr_output_mode *mode, *wake_mode = NULL;
+            wl_list_for_each(mode, &output->handle->modes, link) {
+                if (output->blank_state.valid && mode->width == output->blank_state.width
+                        && mode->height == output->blank_state.height
+                        && mode->refresh == output->blank_state.refresh) {
+                    wake_mode = mode;
+                    break;
+                }
+            }
+            wlr_output_state_set_mode(&state, wake_mode ? wake_mode : wlr_output_preferred_mode(output->handle));
         }
         struct wlr_scene_output *view = wlr_scene_get_scene_output(server->scene, output->handle);
         if (view) {
@@ -3021,11 +3106,25 @@ static void output_set_dpms(struct output *output, bool on) {
     if (!on && !output->handle->enabled) {
         return; // already off for another reason
     }
+    if (!on) {
+        // Kept so saved layouts count it as on, and so it wakes in the same mode (tracker #1040, item 03).
+        struct wlr_box box = {0};
+        wlr_output_layout_get_box(server->layout, output->handle, &box);
+        output->blank_state.valid = true;
+        output->blank_state.x = box.x;
+        output->blank_state.y = box.y;
+        output->blank_state.width = output->handle->width;
+        output->blank_state.height = output->handle->height;
+        output->blank_state.refresh = output->handle->refresh;
+        output->blank_state.scale = output->handle->scale;
+        output->blank_state.transform = (int)output->handle->transform;
+    }
     if (!output_commit_dpms(output, on)) {
         wlr_log(WLR_ERROR, "Could not %s display %s", on ? "wake" : "blank", output->handle->name);
         return;
     }
     output->dpms_off = !on;
+    if (on) output->blank_state.valid = false;
     output->lock_frame_pending = false;
     output->lock_frame_presented = false;
     if (on) {
@@ -3135,6 +3234,11 @@ static void set_locked(struct server *server, bool locked) {
     cancel_touches(server);
     const bool lock_changed = server->locked != locked;
     server->locked = locked;
+    if (lock_changed && !locked && server->setups_reconcile_pending) {
+        // A display change seen while locked gets its saved layout now (tracker #1040, item 03).
+        server->setups_reconcile_pending = false;
+        setups_schedule(server, true, false);
+    }
     if (lock_changed) {
         screensaver_host_set_active(server->screensaver, locked);
         lock_logind_set_locked(server->lock_logind, locked);
@@ -3588,6 +3692,8 @@ void sleep_veil_end(struct server *server) {
     }
     server->sleep_veil = false;
     server->resume_locker_pending = true;
+    // Displays may have changed while asleep (a dock, a lid): their saved layout follows at unlock.
+    server->setups_reconcile_pending = true;
     restart_locker_after_resume(server);
 }
 

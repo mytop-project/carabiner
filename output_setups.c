@@ -459,3 +459,33 @@ bool setup_store_parse(struct setup_store *store, const char *text) {
     store->count = kept;
     return true;
 }
+
+// ------------------------------------------------------------ identity and restore (tracker #1040, item 03)
+
+void setup_disambiguate(struct setup_output *outputs, const char *const *connectors, size_t count) {
+    if (!outputs || !connectors || count > SETUPS_MAX_OUTPUTS) return;
+    char original[SETUPS_MAX_OUTPUTS][SETUPS_ID_LEN];
+    for (size_t i = 0; i < count; i++) write_id(original[i], sizeof(original[i]), outputs[i].id);
+    for (size_t i = 0; i < count; i++) {
+        if (!connectors[i] || !connectors[i][0] || !strcmp(outputs[i].id, connectors[i])) continue;
+        bool shared = false;
+        for (size_t j = 0; j < count && !shared; j++) shared = j != i && !strcmp(original[i], original[j]);
+        if (!shared) continue;
+        char id[SETUPS_ID_LEN];
+        snprintf(id, sizeof(id), "%.*s@%s", (int)(sizeof(id) / 2), original[i], connectors[i]);
+        snprintf(outputs[i].id, sizeof(outputs[i].id), "%s", id);
+    }
+}
+
+bool setup_restore_fallback(struct setup_state *wanted, const struct setup_state *current, size_t count, int attempt) {
+    if (attempt == 0) return true;
+    if (attempt != 1 || !wanted || !current) return false;
+    for (size_t i = 0; i < count; i++) {
+        if (current[i].width > 0 && current[i].height > 0) {
+            wanted[i].width = current[i].width;
+            wanted[i].height = current[i].height;
+            wanted[i].refresh = current[i].refresh;
+        }
+    }
+    return true;
+}

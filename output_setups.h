@@ -62,3 +62,13 @@ enum setup_source setup_store_query(const struct setup_store *store, const struc
 // KWin's rules, exposed for tests and for the Display page's "reset to default".
 size_t setup_choose_mode(const struct setup_output *output);
 double setup_choose_scale(const struct setup_output *output, int mode_width, int mode_height);
+
+// Identity of identical monitors (tracker #1040, item 03; KWin's OutputConfigurationStore): an EDID identity that two
+// connected outputs share gets "@CONNECTOR" appended, so each keeps a layout of its own. `connectors[i]` names
+// outputs[i]'s connector. Unique EDID identities stay as they are, so saved setups keep matching; an identity that is
+// already the connector name (no EDID) is left alone.
+void setup_disambiguate(struct setup_output *outputs, const char *const *connectors, size_t count);
+
+// The restore ladder: attempt 0 is the saved layout as it is; attempt 1 keeps the mode each output has now and applies
+// the rest (position, scale, transform, enable, priority). False when `attempt` has no further step.
+bool setup_restore_fallback(struct setup_state *wanted, const struct setup_state *current, size_t count, int attempt);
