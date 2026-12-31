@@ -275,11 +275,13 @@ jobs:
           if test "$lavender_session" = 1 && test "$BUILD_A4" != true; then
             python3 compositor/packaging/check-lavender-composition.py lavender
             . compositor/packaging/lavender-lockstep.env
-            [[ $LAVENDER_DESKTOP_PLASMA =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ $LAVENDER_DESKTOP_PLASMA =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]
+            # The first Plasma version the desktop packages do not accept (tracker #1035 ranges).
+            plasma_next="${BASH_REMATCH[1]}.$((10#${BASH_REMATCH[2]} + 1))"
             [[ $LAVENDER_DESKTOP_QT_SERIES =~ ^([0-9]+)\.([0-9]+)$ ]]
             qt_next="${BASH_REMATCH[1]}.$((10#${BASH_REMATCH[2]} + 1))"
             desktop_args=(--define "with_lavender_desktop 1"
-              --define "lavender_desktop_plasma $LAVENDER_DESKTOP_PLASMA"
+              --define "lavender_desktop_plasma $LAVENDER_DESKTOP_PLASMA" --define "lavender_desktop_plasma_next $plasma_next"
               --define "lavender_desktop_qt $LAVENDER_DESKTOP_QT_SERIES"
               --define "lavender_desktop_qt_next $qt_next" --define "lavender_atl_version_release $LAVENDER_ATL_VERSION_RELEASE")
           fi
@@ -700,10 +702,11 @@ jobs:
               release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.unstable.fc45"
               rpm -q "rainbow-environment-manager-0.2.0-$release" "rainbow-environment-tools-0.1-$release" \
                 "rainbow-virtd-0.2-$release" "rainbow-virtd-vm-0.2-$release"
-              rpm -q --requires "$target" | grep -Fx "rainbow-environment-manager = 0.2.0-$release"
-              rpm -q --requires "$target" | grep -Fx "rainbow-virtd-vm = 0.2-$release"
+              # Ranges up to the next breaking version (tracker #1035); the installed builds above are the qualified ones.
+              rpm -q --requires "$target" | grep -Fx "(rainbow-environment-manager >= 0.2.0 with rainbow-environment-manager < 0.3)"
+              rpm -q --requires "$target" | grep -Fx "(rainbow-virtd-vm >= 0.2 with rainbow-virtd-vm < 0.3)"
               rpm -V rainbow-environment-manager
-              rpm -q --requires "$target" | grep -Fx "onii-atl = $LAVENDER_ATL_VERSION_RELEASE"
+              rpm -q --requires "$target" | grep -Fx "(onii-atl >= $LAVENDER_ATL_VERSION_RELEASE with onii-atl < 0.1)"
               rpm -q "onii-atl-$LAVENDER_ATL_VERSION_RELEASE.x86_64"
               rpm -V onii-atl
               /usr/bin/android-translation-layer --help | grep -i usage
@@ -714,9 +717,11 @@ jobs:
                 if rpm -q "$legacy_package"; then echo "Unexpected installed old RPM: $legacy_package" >&2; exit 1; fi
               done
               rpm -q --requires lavender-session > lavender-session-requires
-              grep -Fx "lavender-workspace = $stub_version" lavender-session-requires
-              grep -Fx "plasma-workspace = $stub_version" lavender-session-requires
-              grep -Fx "plasma-desktop = $stub_version" lavender-session-requires
+              [[ $stub_version =~ ^([0-9]+)\.([0-9]+)\. ]]
+              stub_next="${BASH_REMATCH[1]}.$((10#${BASH_REMATCH[2]} + 1))"
+              for p in lavender-workspace plasma-workspace plasma-desktop; do
+                grep -Fx "($p >= $stub_version with $p < $stub_next)" lavender-session-requires
+              done
               grep -F "(qt6-qtbase >= $LAVENDER_DESKTOP_QT_SERIES with qt6-qtbase < " lavender-session-requires
               grep -F "(qt6-qtwayland >= $LAVENDER_DESKTOP_QT_SERIES with qt6-qtwayland < " lavender-session-requires
             fi

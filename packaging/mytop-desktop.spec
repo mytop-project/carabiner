@@ -91,11 +91,14 @@ Requires:       rainbow-session-common = %{version}-%{release}
 # Lavender's own workspace pieces. Stock Plasma, KDE Frameworks, Qt and the KDE
 # applications are consumed as installed, and nothing here replaces them.
 %if 0%{?with_lavender_desktop}
-Requires:       lavender-workspace = %{lavender_desktop_plasma}
+# Ranges, not exact versions (tracker #1035): Plasma's bugfix releases within the
+# supported Plasma version keep working; the next Plasma version needs a Lavender
+# built for it. lavender-lockstep.env still records the exact builds qualified together.
+Requires:       (lavender-workspace >= %{lavender_desktop_plasma} with lavender-workspace < %{lavender_desktop_plasma_next})
 # Lavender's own shell package and applets (com.oniimediaworks.lavender.*), tracker #1013.
-Requires:       lavender-desktop = %{lavender_desktop_plasma}
-Requires:       plasma-desktop = %{lavender_desktop_plasma}
-Requires:       plasma-workspace = %{lavender_desktop_plasma}
+Requires:       (lavender-desktop >= %{lavender_desktop_plasma} with lavender-desktop < %{lavender_desktop_plasma_next})
+Requires:       (plasma-desktop >= %{lavender_desktop_plasma} with plasma-desktop < %{lavender_desktop_plasma_next})
+Requires:       (plasma-workspace >= %{lavender_desktop_plasma} with plasma-workspace < %{lavender_desktop_plasma_next})
 Requires:       (qt6-qtbase >= %{lavender_desktop_qt} with qt6-qtbase < %{lavender_desktop_qt_next})
 Requires:       (qt6-qtwayland >= %{lavender_desktop_qt} with qt6-qtwayland < %{lavender_desktop_qt_next})
 %else
@@ -143,17 +146,19 @@ Requires:       dolphin
 Requires:       kscreen
 Requires:       plasma-nm
 Requires:       powerdevil
-Requires:       rainbow-environment-manager = 0.2.0-%{release}
-Requires:       rainbow-virtd = 0.2-%{release}
-Requires:       rainbow-virtd-vm = 0.2-%{release}
+# Built from mytop-containers, not this spec: any release up to the next breaking
+# version (tracker #1035), not only the one built in the same run.
+Requires:       (rainbow-environment-manager >= 0.2.0 with rainbow-environment-manager < 0.3)
+Requires:       (rainbow-virtd >= 0.2 with rainbow-virtd < 0.3)
+Requires:       (rainbow-virtd-vm >= 0.2 with rainbow-virtd-vm < 0.3)
 Requires:       qemu-kvm
 # The VM RPM only recommends the graphical console dependencies.
 Requires:       gtk3
 Requires:       gtk-vnc2
 Requires:       python3-gobject
-Requires:       onii-atl = %{lavender_atl_version_release}
-Requires:       onii-lavender-settings >= %{lavender_desktop_plasma}
-Requires:       onii-lavender-power >= %{lavender_desktop_plasma}
+Requires:       (onii-atl >= %{lavender_atl_version_release} with onii-atl < 0.1)
+Requires:       (onii-lavender-settings >= %{lavender_desktop_plasma} with onii-lavender-settings < %{lavender_desktop_plasma_next})
+Requires:       (onii-lavender-power >= %{lavender_desktop_plasma} with onii-lavender-power < %{lavender_desktop_plasma_next})
 
 %description -n onii-lavender-desktop
 Install this package to select the compatible Lavender session, workspace
