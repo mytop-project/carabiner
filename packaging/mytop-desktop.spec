@@ -33,6 +33,8 @@ BuildRequires:  pkgconfig(xcb-ewmh)
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  pkgconfig(egl)
 BuildRequires:  pkgconfig(glesv2)
+# A private session bus for the CaptureInteractive test (tracker #1040, item 01).
+BuildRequires:  dbus-daemon
 # Launch feedback's icon helper draws the icon with Qt, outside the compositor.
 BuildRequires:  gcc-c++
 BuildRequires:  pkgconfig(Qt6Gui)

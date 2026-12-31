@@ -37,6 +37,7 @@
 #include <wlr/util/log.h>
 
 #include "caller_identity.h"
+#include "screenshot_pick.h"
 #include "ext-image-capture-source-v1-server-protocol.h"
 
 extern char **environ;
@@ -71,6 +72,11 @@ struct shot_options {
 struct shot_request {
     struct kwin_screenshot *owner;
     sd_bus_message *message;
+    // CaptureInteractive: the person picks what is captured before anything is (tracker #1040, item 01).
+    bool interactive;
+    enum shot_pick_kind pick_kind;
+    char caller_exe[256];
+    sd_bus_track *caller; // the caller on the bus; its leaving cancels the request
     int fd;
     struct shot_options options;
     struct shot_plan plan;
@@ -93,6 +99,7 @@ struct kwin_screenshot {
     struct kwin_screenshot_host host;
     struct wl_event_loop *loop;
     sd_bus *bus;
+    bool own_bus; // opened here (not handed in by a test)
     sd_event *event;
     sd_bus_slot *slot;
     struct wl_event_source *bus_source;
@@ -107,6 +114,7 @@ struct kwin_screenshot {
     size_t waiting;
 
     struct shot_request *running;
+    bool picking; // the running request waits for the person to pick
     pid_t pid;
     struct wl_client *client;
     struct wl_listener client_destroy;
@@ -184,6 +192,10 @@ static void reply_results(struct shot_request *request, uint32_t stride, uint32_
 static void request_free(struct shot_request *request) {
     if (!request) return;
     if (!request->replied) reply_error(request, ERROR_CANCELLED, "The screenshot was cancelled");
+    if (request->caller) {
+        sd_bus_track_set_userdata(request->caller, NULL);
+        sd_bus_track_unref(request->caller);
+    }
     if (request->surface) wl_list_remove(&request->surface_destroy.link);
     if (request->fd >= 0) close(request->fd);
     sd_bus_message_unref(request->message);
@@ -248,6 +260,11 @@ static struct wlr_surface *surface_for_window_id(struct kwin_screenshot *screens
 // The helper run.
 
 static void stop_run(struct kwin_screenshot *screenshot) {
+    if (screenshot->picking) {
+        // The pick on screen goes without calling back.
+        screenshot->picking = false;
+        if (screenshot->host.pick_cancel) screenshot->host.pick_cancel(screenshot->host.data);
+    }
     if (screenshot->status_source) {
         wl_event_source_remove(screenshot->status_source);
         screenshot->status_source = NULL;
@@ -733,6 +750,30 @@ static bool launch(struct kwin_screenshot *screenshot, struct shot_request *requ
     return true;
 }
 
+// Plans a window capture from the window as it is now (a screen capture is already planned) and starts the helper.
+// False when the error reply has been sent; the caller then ends the run.
+static bool begin_capture(struct kwin_screenshot *screenshot, struct shot_request *request) {
+    if (request->plan.source_count == 0) {
+        struct kwin_screenshot_window window = {0};
+        if (!request->surface
+                || !screenshot->host.window_for_surface(screenshot->host.data, request->surface, &window)) {
+            reply_error(request, ERROR_INVALID_WINDOW, "The window is gone");
+            return false;
+        }
+        if (!prepare_window(screenshot, request, &window)) {
+            reply_error(request, ERROR_INVALID_WINDOW, "The window cannot be captured");
+            return false;
+        }
+    }
+    if (!launch(screenshot, request)) {
+        reply_error(request, ERROR_CANCELLED, "The screenshot could not be started");
+        return false;
+    }
+    return true;
+}
+
+static void pick_done(void *token, struct wlr_surface *window, const char *screen);
+
 static void start_next(struct kwin_screenshot *screenshot) {
     while (!screenshot->running && screenshot->queue) {
         struct shot_request *request = screenshot->queue;
@@ -745,26 +786,19 @@ static void start_next(struct kwin_screenshot *screenshot) {
             stop_run(screenshot);
             continue;
         }
-        if (request->plan.source_count == 0) {
-            // A window capture is planned now, from the window as it is.
-            struct kwin_screenshot_window window = {0};
-            if (!request->surface
-                    || !screenshot->host.window_for_surface(screenshot->host.data, request->surface, &window)) {
-                reply_error(request, ERROR_INVALID_WINDOW, "The window is gone");
+        if (request->interactive) {
+            // Nothing is captured until the person picks: no helper, no capture global, no pixels.
+            screenshot->picking = true;
+            if (!screenshot->host.pick_begin || !screenshot->host.pick_begin(screenshot->host.data,
+                    request->pick_kind, request->caller_exe, pick_done, screenshot)) {
+                screenshot->picking = false;
+                reply_error(request, ERROR_CANCELLED, "Nothing can be picked now");
                 stop_run(screenshot);
                 continue;
             }
-            if (!prepare_window(screenshot, request, &window)) {
-                reply_error(request, ERROR_INVALID_WINDOW, "The window cannot be captured");
-                stop_run(screenshot);
-                continue;
-            }
+            return; // pick_done carries on
         }
-        if (!launch(screenshot, request)) {
-            reply_error(request, ERROR_CANCELLED, "The screenshot could not be started");
-            stop_run(screenshot);
-            continue;
-        }
+        if (!begin_capture(screenshot, request)) stop_run(screenshot);
     }
 }
 
@@ -812,25 +846,29 @@ static void log_refusal(struct kwin_screenshot *screenshot, const struct caller_
 }
 
 // True when the caller may capture; otherwise the refusal has been sent.
-static bool check_caller(struct kwin_screenshot *screenshot, sd_bus_message *m) {
+static bool check_caller(struct kwin_screenshot *screenshot, sd_bus_message *m, struct caller_identity *out) {
     if (screenshot->host.locked(screenshot->host.data)) {
         sd_bus_reply_method_errorf(m, ERROR_NO_AUTHORIZED, "The session is locked");
         return false;
     }
-    struct caller_identity caller;
-    if (!caller_identity_from_message(m, &caller)) {
+    struct caller_identity local;
+    struct caller_identity *caller = out ? out : &local;
+    if (!caller_identity_from_message(m, caller)) {
         log_refusal(screenshot, NULL, "the bus could not say who asked");
         sd_bus_reply_method_errorf(m, ERROR_NO_AUTHORIZED, "The caller could not be identified");
         return false;
     }
-    if (!caller_identity_is_trustworthy(&caller, (uint32_t)geteuid())) {
-        log_refusal(screenshot, &caller, "not a usable identity");
+    if (!caller_identity_is_trustworthy(caller, (uint32_t)geteuid())) {
+        log_refusal(screenshot, caller, "not a usable identity");
         sd_bus_reply_method_errorf(m, ERROR_NO_AUTHORIZED, "The caller could not be identified");
         return false;
     }
-    char why[160];
-    if (!screenshot_policy_allows(screenshot_policy_system(), caller.exe, INTERFACE, why, sizeof(why))) {
-        log_refusal(screenshot, &caller, why);
+    char why[160] = "";
+    const bool allowed = screenshot->host.caller_allowed
+        ? screenshot->host.caller_allowed(screenshot->host.data, caller->exe, why, sizeof(why))
+        : screenshot_policy_allows(screenshot_policy_system(), caller->exe, INTERFACE, why, sizeof(why));
+    if (!allowed) {
+        log_refusal(screenshot, caller, why);
         sd_bus_reply_method_errorf(m, ERROR_NO_AUTHORIZED, "This program may not take screenshots");
         return false;
     }
@@ -901,7 +939,7 @@ static int fail_request(struct shot_request *request, const char *name, const ch
 enum screen_kind { WORKSPACE, NAMED_SCREEN, ACTIVE_SCREEN, AREA };
 
 static int capture_screens(sd_bus_message *m, struct kwin_screenshot *screenshot, enum screen_kind kind) {
-    if (!check_caller(screenshot, m)) return 1;
+    if (!check_caller(screenshot, m, NULL)) return 1;
     const char *name = NULL;
     int32_t x = 0, y = 0;
     uint32_t width = 0, height = 0;
@@ -970,7 +1008,7 @@ static int method_area(sd_bus_message *m, void *userdata, sd_bus_error *error) {
 }
 
 static int capture_window(sd_bus_message *m, struct kwin_screenshot *screenshot, bool active) {
-    if (!check_caller(screenshot, m)) return 1;
+    if (!check_caller(screenshot, m, NULL)) return 1;
     const char *handle = NULL;
     if (!active && sd_bus_message_read(m, "s", &handle) < 0) {
         return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_INVALID_ARGS, "Expected a window handle");
@@ -1008,12 +1046,100 @@ static int method_active_window(sd_bus_message *m, void *userdata, sd_bus_error 
     return capture_window(m, userdata, true);
 }
 
+// The caller left the bus: nobody is waiting for the picture, so the request goes, pick and helper included.
+static int caller_left(sd_bus_track *track, void *userdata) {
+    (void)track;
+    struct shot_request *request = userdata;
+    if (!request) return 0;
+    struct kwin_screenshot *screenshot = request->owner;
+    request->replied = true; // there is no one to answer
+    if (screenshot->running == request) {
+        finish_run(screenshot);
+        return 0;
+    }
+    for (struct shot_request **link = &screenshot->queue; *link; link = &(*link)->next) {
+        if (*link == request) {
+            *link = request->next;
+            screenshot->waiting--;
+            request_free(request);
+            break;
+        }
+    }
+    return 0;
+}
+
+// The pick ended: a window, a screen, or neither (cancelled). The capture is planned now, from what was picked.
+static void pick_done(void *token, struct wlr_surface *window, const char *screen) {
+    struct kwin_screenshot *screenshot = token;
+    struct shot_request *request = screenshot->running;
+    if (!screenshot->picking || !request || !request->interactive) return;
+    screenshot->picking = false;
+    if (screenshot->host.locked(screenshot->host.data)) {
+        reply_error(request, ERROR_CANCELLED, "The session is locked");
+        finish_run(screenshot);
+        return;
+    }
+    if (window) {
+        struct kwin_screenshot_window info = {0};
+        if (!screenshot->host.window_for_surface(screenshot->host.data, window, &info) || !info.surface) {
+            reply_error(request, ERROR_INVALID_WINDOW, "The window is gone");
+            finish_run(screenshot);
+            return;
+        }
+        watch_surface(request, info.surface);
+        request->plan.source_count = 0;
+    } else if (screen) {
+        struct shot_screen screens[MAX_SCREENS];
+        const size_t count = current_screens(screenshot, screens);
+        const size_t index = shot_find_screen(screens, count, screen);
+        if (index == SIZE_MAX
+                || !shot_plan_screen(screens, count, index, request->options.native, &request->plan)) {
+            reply_error(request, ERROR_INVALID_SCREEN, "The screen is gone");
+            finish_run(screenshot);
+            return;
+        }
+        snprintf(request->screen, sizeof(request->screen), "%s", screens[index].name);
+        name_sources(request, screens);
+    } else {
+        reply_error(request, ERROR_CANCELLED, "The screenshot was cancelled");
+        finish_run(screenshot);
+        return;
+    }
+    if (!begin_capture(screenshot, request)) finish_run(screenshot);
+}
+
 static int method_interactive(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     (void)error;
-    if (!check_caller(userdata, m)) return 1;
-    // Picking a window or screen by click is not built yet (tracker issue 1017, piece H): the caller sees what it
-    // would see if the person pressed Escape.
-    return sd_bus_reply_method_errorf(m, ERROR_CANCELLED, "Interactive selection is not available yet");
+    struct kwin_screenshot *screenshot = userdata;
+    struct caller_identity caller;
+    if (!check_caller(screenshot, m, &caller)) return 1;
+    uint32_t kind = 0;
+    if (sd_bus_message_read(m, "u", &kind) < 0) {
+        return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_INVALID_ARGS, "Expected a kind");
+    }
+    struct shot_request *request = new_request(screenshot, m);
+    if (!request) return -ENOMEM;
+    if (!read_options_and_pipe(m, request)) {
+        request->replied = true;
+        request_free(request);
+        return 1;
+    }
+    if (kind != SHOT_PICK_WINDOW && kind != SHOT_PICK_SCREEN) {
+        return fail_request(request, SD_BUS_ERROR_INVALID_ARGS, "The kind is 0 (window) or 1 (screen)");
+    }
+    if (!screenshot->host.pick_begin) {
+        return fail_request(request, ERROR_CANCELLED, "Interactive selection is not available");
+    }
+    request->interactive = true;
+    request->pick_kind = (enum shot_pick_kind)kind;
+    snprintf(request->caller_exe, sizeof(request->caller_exe), "%s", caller.exe);
+    // On a bus (not a direct peer connection in the tests) the caller is followed, so its leaving ends the pick.
+    if (sd_bus_message_get_sender(m)
+            && (sd_bus_track_new(screenshot->bus, &request->caller, caller_left, request) < 0
+                || sd_bus_track_add_sender(request->caller, m) < 0)) {
+        return fail_request(request, ERROR_CANCELLED, "The caller cannot be followed");
+    }
+    return enqueue(screenshot, request);
 }
 
 static int property_version(sd_bus *bus, const char *path, const char *interface, const char *property,
@@ -1064,7 +1190,7 @@ bool kwin_screenshot_filter_global(const struct kwin_screenshot *screenshot, con
     return true;
 }
 
-struct kwin_screenshot *kwin_screenshot_create(const struct kwin_screenshot_host *host) {
+static struct kwin_screenshot *create(const struct kwin_screenshot_host *host, sd_bus *bus) {
     if (!host || !host->display || !host->renderer || !host->helper || host->helper[0] != '/'
             || !host->locked || !host->screens || !host->active_screen || !host->active_window
             || !host->window_for_surface) {
@@ -1090,7 +1216,13 @@ struct kwin_screenshot *kwin_screenshot_create(const struct kwin_screenshot_host
         return NULL;
     }
 
-    int r = sd_bus_open_user(&screenshot->bus);
+    int r = 0;
+    if (bus) {
+        screenshot->bus = sd_bus_ref(bus);
+    } else {
+        r = sd_bus_open_user(&screenshot->bus);
+        screenshot->own_bus = r >= 0;
+    }
     if (r < 0 || sd_event_new(&screenshot->event) < 0 || sd_bus_attach_event(screenshot->bus, screenshot->event, 0) < 0
             || sd_bus_add_object_vtable(screenshot->bus, &screenshot->slot, PATH, INTERFACE, screenshot_vtable,
                 screenshot) < 0) {
@@ -1098,7 +1230,7 @@ struct kwin_screenshot *kwin_screenshot_create(const struct kwin_screenshot_host
         kwin_screenshot_destroy(screenshot);
         return NULL;
     }
-    r = sd_bus_request_name(screenshot->bus, SERVICE, 0);
+    r = bus ? 0 : sd_bus_request_name(screenshot->bus, SERVICE, 0);
     if (r < 0) {
         wlr_log(WLR_INFO, "Not serving " SERVICE " (%s); another process may own it", strerror(-r));
         kwin_screenshot_destroy(screenshot);
@@ -1113,6 +1245,14 @@ struct kwin_screenshot *kwin_screenshot_create(const struct kwin_screenshot_host
     bus_ready(-1, 0, screenshot);
     wlr_log(WLR_INFO, "Serving " SERVICE " for programs that system desktop files allow");
     return screenshot;
+}
+
+struct kwin_screenshot *kwin_screenshot_create(const struct kwin_screenshot_host *host) {
+    return create(host, NULL);
+}
+
+struct kwin_screenshot *kwin_screenshot_create_on_bus(const struct kwin_screenshot_host *host, void *sd_bus_handle) {
+    return sd_bus_handle ? create(host, sd_bus_handle) : NULL;
 }
 
 void kwin_screenshot_destroy(struct kwin_screenshot *screenshot) {
@@ -1132,7 +1272,11 @@ void kwin_screenshot_destroy(struct kwin_screenshot *screenshot) {
     sd_bus_slot_unref(screenshot->slot);
     if (screenshot->bus) {
         sd_bus_detach_event(screenshot->bus);
-        sd_bus_flush_close_unref(screenshot->bus);
+        if (screenshot->own_bus) {
+            sd_bus_flush_close_unref(screenshot->bus);
+        } else {
+            sd_bus_unref(screenshot->bus);
+        }
     }
     sd_event_unref(screenshot->event);
     // The capture globals belong to the display and go with it.
@@ -1143,6 +1287,12 @@ void kwin_screenshot_destroy(struct kwin_screenshot *screenshot) {
 
 struct kwin_screenshot *kwin_screenshot_create(const struct kwin_screenshot_host *host) {
     (void)host;
+    return NULL;
+}
+
+struct kwin_screenshot *kwin_screenshot_create_on_bus(const struct kwin_screenshot_host *host, void *sd_bus_handle) {
+    (void)host;
+    (void)sd_bus_handle;
     return NULL;
 }
 

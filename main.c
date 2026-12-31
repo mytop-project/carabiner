@@ -388,6 +388,14 @@ struct server {
     struct prompt_layout prompt_layout;
     struct wlr_box prompt_box;
     struct wl_event_source *prompt_timer;
+    // The interactive screenshot pick (screenshot_pick.h, tracker #1040 item 01) and what it puts on screen. Like the
+    // prompt it takes the seat's own pointer, touch and keys while up; no client sees them.
+    struct shot_pick shot_pick;
+    kwin_screenshot_pick_done_fn shot_pick_done;
+    void *shot_pick_token;
+    struct wlr_scene_rect *shot_pick_highlight;
+    struct wlr_scene_buffer *shot_pick_banner;
+    struct wl_event_source *shot_pick_timer;
     char caller_rules_path[4096]; // where "Allow always" answers are kept between sessions; empty when unknown
     struct kwin_facade *kwin_facade;
     struct kwin_input_devices *input_devices;
@@ -1163,6 +1171,13 @@ static void window_menu_hide(struct server *server);
 static void finish_window_pick(struct server *server, bool pick);
 static void prompt_press(struct server *server, double lx, double ly);
 static int prompt_timer_tick(void *data);
+static bool shot_pick_up(const struct server *server);
+static void shot_pick_abort(struct server *server);
+static void shot_pick_pointer(struct server *server);
+static void shot_pick_press(struct server *server, uint32_t button, bool pressed);
+static void shot_pick_touch(struct server *server, double lx, double ly);
+static bool shot_pick_handle_key(struct server *server, struct wlr_keyboard *keyboard,
+    const struct wlr_keyboard_key_event *event);
 
 static void clear_pointer_constraint(struct server *server) {
     struct wlr_pointer_constraint_v1 *constraint = server->pointer_constraint;
@@ -2563,7 +2578,9 @@ static void prompt_refresh(struct server *server) {
     }
     const bool first = !prompt_up(server);
     if (first) {
-        // Nothing a client started may carry on underneath: grabs, the switcher and touches end, focus leaves.
+        // Nothing a client started may carry on underneath: grabs, the switcher and touches end, focus leaves. A
+        // screenshot pick is cancelled: the prompt needs the screen and the seat.
+        shot_pick_abort(server);
         cancel_switcher(server);
         cancel_touches(server);
         finish_window_grab(server);
@@ -3114,7 +3131,8 @@ static void set_locked(struct server *server, bool locked) {
         }
     }
     if (locked) {
-        // No prompt while locked: what is up and waiting is refused.
+        // No prompt while locked: what is up and waiting is refused. A screenshot pick is cancelled.
+        shot_pick_abort(server);
         prompt_refresh(server);
         revoke_activation_tokens(server);
         if (server->settings_client) {
@@ -8004,6 +8022,7 @@ static void keyboard_key_deliver(struct wl_listener *listener, void *data) {
         kglobalaccel_host_cancel_modifier_only(server->kglobalaccel);
     }
     if (prompt_key(server, keyboard, event)) return;
+    if (shot_pick_handle_key(server, keyboard, event)) return;
     if (window_menu_handle_key(server, keyboard, event)) return;
     if (tile_editor_handle_key(server, keyboard, event)) return;
     if (overview_key_event(device, keyboard, event)) return;
@@ -9098,6 +9117,10 @@ static void touch_down(struct wl_listener *listener, void *data) {
         prompt_press(server, lx, ly);
         return;
     }
+    if (shot_pick_up(server)) {
+        shot_pick_touch(server, lx, ly);
+        return;
+    }
     if (touch_swipe_begin(device, event->touch_id, lx, ly)) return;
     if (touch_edge_begin(device, event->touch_id, lx, ly)) {
         touch_swipe_cancel(&server->touch_swipe);
@@ -10103,6 +10126,10 @@ static void pointer_motion(struct server *server, uint32_t time) {
         wlr_seat_pointer_notify_clear_focus(server->seat);
         return;
     }
+    if (shot_pick_up(server)) {
+        shot_pick_pointer(server);
+        return;
+    }
     if (window_menu_pointer_moved(server)) {
         return;
     }
@@ -10627,6 +10654,10 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         }
         return;
     }
+    if (shot_pick_up(server)) {
+        shot_pick_press(server, event->button, event->state == WL_POINTER_BUTTON_STATE_PRESSED);
+        return;
+    }
     // The overview takes every button while open, and the releases of buttons pressed in it.
     const uint32_t overview_bit = event->button >= BTN_LEFT && event->button < BTN_LEFT + 32
         ? 1u << (event->button - BTN_LEFT) : 0;
@@ -10769,7 +10800,9 @@ static void cursor_axis(struct wl_listener *listener, void *data) {
     note_input_activity(server);
     struct wlr_pointer_axis_event *event = data;
     kglobalaccel_host_cancel_modifier_only(server->kglobalaccel);
-    if (prompt_up(server) || overview_current_mode(server->overview) != OVERVIEW_CLOSED) return;
+    if (prompt_up(server) || shot_pick_up(server) || overview_current_mode(server->overview) != OVERVIEW_CLOSED) {
+        return;
+    }
     // Workspace switches clear pointer focus even if the cursor stays still.
     if (!server->seat->pointer_state.focused_surface &&
             server->seat->pointer_state.button_count == 0 &&
@@ -13162,6 +13195,248 @@ static bool screenshot_window_for_surface(void *data, struct wlr_surface *surfac
     return false;
 }
 
+// The interactive screenshot pick (tracker #1040, item 01). screenshot_pick.c decides; this draws the highlight and the
+// banner and feeds it the seat's own input.
+
+static bool shot_pick_up(const struct server *server) {
+    return shot_pick_active(&server->shot_pick);
+}
+
+static enum shot_pick_button shot_pick_button_for(uint32_t button) {
+    switch (button) {
+    case BTN_LEFT: return SHOT_PICK_BUTTON_LEFT;
+    case BTN_RIGHT: return SHOT_PICK_BUTTON_RIGHT;
+    case BTN_MIDDLE: return SHOT_PICK_BUTTON_MIDDLE;
+    default: return SHOT_PICK_BUTTON_OTHER;
+    }
+}
+
+static bool shot_pick_window_contains(const struct window *window, double x, double y, struct wlr_box *box) {
+    if (!window->surface || !window->surface->mapped || !window_visible(window)) return false;
+    *box = window_layout_box(window);
+    return wlr_box_contains_point(box, x, y);
+}
+
+// What is under (x, y): for a window pick, the topmost visible ordinary window, fullscreen first, then keep-above,
+// then the rest in stacking order. Panels, the desktop and the system's own layers are never pickable.
+static struct shot_pick_point shot_pick_point_at(struct server *server, double x, double y) {
+    struct shot_pick_point point = {.x = x, .y = y};
+    if (server->shot_pick.kind != SHOT_PICK_WINDOW) return point;
+    for (int pass = 0; pass < 3 && !point.window; pass++) {
+        struct window *window;
+        wl_list_for_each(window, &server->mapped_windows, mapped_link) {
+            const bool in_pass = pass == 0 ? window->fullscreen
+                : pass == 1 ? !window->fullscreen && window->keep_above
+                : !window->fullscreen && !window->keep_above;
+            struct wlr_box box;
+            if (in_pass && shot_pick_window_contains(window, x, y, &box)) {
+                point.window = window->surface;
+                point.window_box = (struct shot_rect){box.x, box.y, box.width, box.height};
+                break;
+            }
+        }
+    }
+    return point;
+}
+
+static void shot_pick_draw(struct server *server) {
+    const struct shot_pick_target *hover = &server->shot_pick.hover;
+    if (!server->shot_pick_highlight) return;
+    wlr_scene_node_set_enabled(&server->shot_pick_highlight->node, hover->any);
+    if (hover->any) {
+        wlr_scene_rect_set_size(server->shot_pick_highlight, hover->box.width, hover->box.height);
+        wlr_scene_node_set_position(&server->shot_pick_highlight->node, hover->box.x, hover->box.y);
+    }
+}
+
+// Takes the pick off screen. With `report`, the screenshot service hears the outcome (a window, a screen, or a cancel);
+// with `restore`, keyboard focus goes back to a window.
+static void shot_pick_close(struct server *server, bool report, bool restore) {
+    if (server->shot_pick.state == SHOT_PICK_IDLE) return;
+    kwin_screenshot_pick_done_fn done = server->shot_pick_done;
+    void *token = server->shot_pick_token;
+    server->shot_pick_done = NULL;
+    server->shot_pick_token = NULL;
+    struct wlr_surface *window = NULL;
+    const char *screen = NULL;
+    char name[SHOT_PICK_NAME_MAX] = "";
+    if (server->shot_pick.state == SHOT_PICK_PICKED) {
+        window = server->shot_pick.result.window;
+        const char *picked = shot_pick_screen_name(&server->shot_pick, &server->shot_pick.result);
+        if (picked) {
+            snprintf(name, sizeof(name), "%s", picked);
+            screen = name;
+        }
+    }
+    shot_pick_cancel(&server->shot_pick);
+    server->shot_pick.state = SHOT_PICK_IDLE;
+    if (server->shot_pick_highlight) {
+        wlr_scene_node_destroy(&server->shot_pick_highlight->node);
+        server->shot_pick_highlight = NULL;
+    }
+    if (server->shot_pick_banner) {
+        wlr_scene_node_destroy(&server->shot_pick_banner->node);
+        server->shot_pick_banner = NULL;
+    }
+    if (server->shot_pick_timer) wl_event_source_timer_update(server->shot_pick_timer, 0);
+    if (restore) {
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "default");
+        restore_focus(server);
+    }
+    if (report && done) done(token, window, screen);
+}
+
+// Cancels a pick that is up (lock, prompt) and tells the service.
+static void shot_pick_abort(struct server *server) {
+    if (!shot_pick_up(server)) return;
+    shot_pick_cancel(&server->shot_pick);
+    shot_pick_close(server, true, !server->locked);
+}
+
+// After an event: a pick that ended reports; one still up redraws.
+static void shot_pick_settle(struct server *server) {
+    if (shot_pick_up(server)) {
+        shot_pick_draw(server);
+        return;
+    }
+    if (server->shot_pick.state == SHOT_PICK_PICKED) {
+        wlr_log(WLR_INFO, "Screenshot pick: %s chosen", server->shot_pick.result.window ? "a window" : "a screen");
+    } else {
+        wlr_log(WLR_INFO, "Screenshot pick: cancelled");
+    }
+    shot_pick_close(server, true, true);
+}
+
+static int shot_pick_timer_tick(void *data) {
+    struct server *server = data;
+    if (!shot_pick_up(server)) return 0;
+    shot_pick_tick(&server->shot_pick, prompt_clock_ms());
+    if (shot_pick_up(server)) {
+        wl_event_source_timer_update(server->shot_pick_timer, 1000);
+        return 0;
+    }
+    shot_pick_settle(server);
+    return 0;
+}
+
+static void shot_pick_pointer(struct server *server) {
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    const struct shot_pick_point point = shot_pick_point_at(server, server->cursor->x, server->cursor->y);
+    if (shot_pick_hover(&server->shot_pick, &point)) shot_pick_draw(server);
+}
+
+static void shot_pick_press(struct server *server, uint32_t button, bool pressed) {
+    const struct shot_pick_point point = shot_pick_point_at(server, server->cursor->x, server->cursor->y);
+    shot_pick_button(&server->shot_pick, shot_pick_button_for(button), pressed, &point);
+    shot_pick_settle(server);
+}
+
+static void shot_pick_touch(struct server *server, double lx, double ly) {
+    // A tap picks what is under the finger.
+    const struct shot_pick_point point = shot_pick_point_at(server, lx, ly);
+    shot_pick_button(&server->shot_pick, SHOT_PICK_BUTTON_LEFT, true, &point);
+    shot_pick_button(&server->shot_pick, SHOT_PICK_BUTTON_LEFT, false, &point);
+    shot_pick_settle(server);
+}
+
+static bool shot_pick_handle_key(struct server *server, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    if (!shot_pick_up(server)) return false;
+    if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED) return true;
+    const xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->xkb_state, event->keycode + 8);
+    enum shot_pick_key key = SHOT_PICK_KEY_OTHER;
+    if (sym == XKB_KEY_Escape) key = SHOT_PICK_KEY_CANCEL;
+    else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) key = SHOT_PICK_KEY_ACCEPT;
+    const struct shot_pick_point point = shot_pick_point_at(server, server->cursor->x, server->cursor->y);
+    shot_pick_key(&server->shot_pick, key, &point);
+    shot_pick_settle(server);
+    return true;
+}
+
+static bool screenshot_pick_begin(void *data, enum shot_pick_kind kind, const char *caller_exe,
+        kwin_screenshot_pick_done_fn done, void *token) {
+    struct server *server = data;
+    // Never under the trusted prompt, or while a question is about to put it up.
+    if (server->locked || prompt_up(server) || (server->prompt && trusted_prompt_current(server->prompt))
+            || shot_pick_up(server) || !done) {
+        return false;
+    }
+    struct shot_screen screens[SHOT_MAX_SOURCES];
+    const size_t count = screenshot_screens(server, screens, SHOT_MAX_SOURCES);
+    uint32_t held = 0;
+    for (size_t i = 0; i < server->seat->pointer_state.button_count; i++) {
+        held |= 1u << shot_pick_button_for(server->seat->pointer_state.buttons[i]);
+    }
+    if (!shot_pick_begin(&server->shot_pick, kind, screens, count, held, prompt_clock_ms())) {
+        server->shot_pick.state = SHOT_PICK_IDLE;
+        return false;
+    }
+    // As for the prompt: nothing a client started carries on underneath, and focus leaves the clients.
+    overview_close(server->overview);
+    window_menu_hide(server);
+    cancel_switcher(server);
+    cancel_touches(server);
+    finish_window_grab(server);
+    wlr_seat_pointer_end_grab(server->seat);
+    wlr_seat_keyboard_end_grab(server->seat);
+    wlr_seat_pointer_notify_clear_focus(server->seat);
+    wlr_seat_keyboard_notify_clear_focus(server->seat);
+
+    const float color[4] = {0.24f * 0.3f, 0.56f * 0.3f, 0.95f * 0.3f, 0.3f}; // premultiplied
+    server->shot_pick_highlight = wlr_scene_rect_create(server->layers[TRUSTED_PROMPT], 1, 1, color);
+    if (server->shot_pick_highlight) wlr_scene_node_set_enabled(&server->shot_pick_highlight->node, false);
+
+    // The banner, on the screen with the pointer, names the asking program by its executable.
+    struct wlr_output *output = wlr_output_layout_output_at(server->layout, server->cursor->x, server->cursor->y);
+    if (!output) output = launcher_output(server);
+    struct wlr_box box = {0};
+    if (output && output->enabled) wlr_output_layout_get_box(server->layout, output, &box);
+    const int width = box.width - 32 > 720 ? 720 : box.width - 32;
+    if (width > 120) {
+        char text[512];
+        shot_pick_banner(kind, caller_exe, text, sizeof(text));
+        const double scale = output->scale > 3 ? 3 : output->scale < 1 ? 1 : output->scale;
+        struct wlr_buffer *pixels = switcher_text_buffer(text, width, 40, scale, true, true, false);
+        if (pixels) {
+            server->shot_pick_banner = wlr_scene_buffer_create(server->layers[TRUSTED_PROMPT], pixels);
+            wlr_buffer_drop(pixels);
+        }
+        if (server->shot_pick_banner) {
+            server->shot_pick_banner->point_accepts_input = prompt_pass_pointer;
+            wlr_scene_buffer_set_dest_size(server->shot_pick_banner, width, 40);
+            wlr_scene_node_set_position(&server->shot_pick_banner->node, box.x + (box.width - width) / 2,
+                box.y + 24);
+        }
+    }
+    if (!server->shot_pick_highlight || !server->shot_pick_banner) {
+        // Without the banner the person would not know who asks: refuse rather than pick unannounced.
+        wlr_log(WLR_ERROR, "Screenshot pick: nothing to show it on, refusing");
+        shot_pick_cancel(&server->shot_pick);
+        shot_pick_close(server, false, true);
+        return false;
+    }
+    if (!server->shot_pick_timer) {
+        server->shot_pick_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->display),
+            shot_pick_timer_tick, server);
+    }
+    if (server->shot_pick_timer) wl_event_source_timer_update(server->shot_pick_timer, 1000);
+    server->shot_pick_done = done;
+    server->shot_pick_token = token;
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_theme, "crosshair");
+    const struct shot_pick_point point = shot_pick_point_at(server, server->cursor->x, server->cursor->y);
+    shot_pick_hover(&server->shot_pick, &point);
+    shot_pick_draw(server);
+    wlr_log(WLR_INFO, "Screenshot pick: a %s for %s", kind == SHOT_PICK_SCREEN ? "screen" : "window",
+        caller_exe && caller_exe[0] ? caller_exe : "an unknown program");
+    return true;
+}
+
+static void screenshot_pick_cancel(void *data) {
+    struct server *server = data;
+    shot_pick_cancel(&server->shot_pick);
+    shot_pick_close(server, false, !server->locked);
+}
+
 // org.mytop.Carabiner.Displays: only the settings program this compositor started may change displays.
 static bool facade_displays_authorized(void *data, int pid) {
     const struct server *server = data;
@@ -14028,6 +14303,8 @@ int main(int argc, char *argv[]) {
                 .active_screen = screenshot_active_screen,
                 .active_window = screenshot_active_window,
                 .window_for_surface = screenshot_window_for_surface,
+                .pick_begin = screenshot_pick_begin,
+                .pick_cancel = screenshot_pick_cancel,
             };
             server.kwin_screenshot = kwin_screenshot_create(&screenshot_host);
         }
@@ -14469,6 +14746,10 @@ cleanup:
     if (server.battery_timer) {
         wl_event_source_remove(server.battery_timer);
     }
+    // A pick still up goes quietly; the service then answers its caller Cancelled.
+    shot_pick_close(&server, false, false);
+    if (server.shot_pick_timer) wl_event_source_remove(server.shot_pick_timer);
+    server.shot_pick_timer = NULL;
     kwin_screenshot_destroy(server.kwin_screenshot);
     server.kwin_screenshot = NULL;
     kwin_effects_dbus_set_provider(NULL);

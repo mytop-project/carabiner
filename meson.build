@@ -370,7 +370,7 @@ executable(
    'global_shortcuts.c', 'kglobalaccel_host.c', 'kwin_facade.c', 'form_factor.c', 'auto_rotate.c', 'input_transform.c', 'kconfig_file.c', 'nightlight.c', 'battery_guard.c', 'output_setups.c', 'screensaver_host.c', 'virtual_keyboard.c',
    'lock_logind.c',
    'kwin_input_devices.c',
-   'screenshot_policy.c', 'kwin_screenshot.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c',
+   'screenshot_policy.c', 'screenshot_pick.c', 'kwin_screenshot.c', 'kwin_effects_dbus.c', 'kwin_compositor_dbus.c', 'kwin_session_dbus.c',
    'input_method_launch.c',
    'input_method_v1.c', 'input_panel.c', input_method_server_header, input_method_code,
    'kwin_virtual_keyboard_dbus.c',
@@ -937,6 +937,25 @@ screenshot_policy_test = executable(
   include_directories: include_directories('.'),
 )
 test('screenshot-policy', screenshot_policy_test, timeout: 30)
+# Item 01 of tracker #1040: the interactive pick, and CaptureInteractive through the real service on a private bus.
+screenshot_pick_test = executable(
+  'test-screenshot-pick',
+  ['tests/test_screenshot_pick.c', 'screenshot_pick.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('screenshot-pick', screenshot_pick_test, timeout: 30)
+if systemd.found()
+  kwin_screenshot_interactive_test = executable(
+    'test-kwin-screenshot-interactive',
+    ['tests/test_kwin_screenshot_interactive.c', 'kwin_screenshot.c', 'caller_identity.c', 'screenshot_policy.c',
+     capture_header, capture_code, capture_copy_header, foreign_toplevel_code],
+    dependencies: [wayland_server, wlroots, systemd, pixman, libm],
+    c_args: test_c_args + ['-DMYTOP_HAVE_LOGIND'],
+    include_directories: include_directories('.'),
+  )
+  test('kwin-screenshot-interactive', kwin_screenshot_interactive_test, timeout: 60)
+endif
 if systemd.found()
   kwin_dbus_objects_test = executable(
     'test-kwin-dbus-objects',
