@@ -13365,7 +13365,7 @@ static bool screenshot_pick_begin(void *data, enum shot_pick_kind kind, const ch
     const size_t count = screenshot_screens(server, screens, SHOT_MAX_SOURCES);
     uint32_t held = 0;
     for (size_t i = 0; i < server->seat->pointer_state.button_count; i++) {
-        held |= 1u << shot_pick_button_for(server->seat->pointer_state.buttons[i]);
+        held |= 1u << shot_pick_button_for(server->seat->pointer_state.buttons[i].button);
     }
     if (!shot_pick_begin(&server->shot_pick, kind, screens, count, held, prompt_clock_ms())) {
         server->shot_pick.state = SHOT_PICK_IDLE;
