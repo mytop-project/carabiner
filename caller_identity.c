@@ -2,6 +2,7 @@
 
 #include "caller_identity.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -70,6 +71,12 @@ void caller_identity_describe(const struct caller_identity *caller, char *buf, s
         caller->exe[0] ? caller->exe : "(unknown)", caller->cgroup[0] ? caller->cgroup : "(unknown)");
 }
 
+static int last_error;
+
+int caller_identity_last_error(void) {
+    return last_error;
+}
+
 #ifdef MYTOP_HAVE_LOGIND
 bool caller_identity_from_message(sd_bus_message *m, struct caller_identity *out) {
     memset(out, 0, sizeof(*out));
@@ -79,15 +86,36 @@ bool caller_identity_from_message(sd_bus_message *m, struct caller_identity *out
         const int fd = sd_bus_get_fd(sd_bus_message_get_bus(m));
         struct ucred peer;
         socklen_t size = sizeof(peer);
-        if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0) return false;
+        if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0) {
+            last_error = -errno;
+            return false;
+        }
         return caller_identity_from_pid(peer.pid, (uint32_t)peer.uid, out);
     }
     sd_bus_creds *creds = NULL;
-    if (sd_bus_query_sender_creds(m, SD_BUS_CREDS_PID | SD_BUS_CREDS_UID, &creds) < 0) return false;
+    int r = sd_bus_query_sender_creds(m, SD_BUS_CREDS_PID | SD_BUS_CREDS_UID, &creds);
+    if (r < 0) {
+        // Ask the broker directly by the sender's unique name, as a bus client always may.
+        r = sd_bus_get_name_creds(sd_bus_message_get_bus(m), sd_bus_message_get_sender(m),
+            SD_BUS_CREDS_PID | SD_BUS_CREDS_UID, &creds);
+    }
+    if (r < 0) {
+        last_error = r;
+        return false;
+    }
     pid_t pid = 0;
     uid_t uid = 0;
-    const bool known = sd_bus_creds_get_pid(creds, &pid) >= 0 && sd_bus_creds_get_uid(creds, &uid) >= 0;
+    int pid_r = sd_bus_creds_get_pid(creds, &pid);
+    int uid_r = pid_r >= 0 ? sd_bus_creds_get_uid(creds, &uid) : 0;
     sd_bus_creds_unref(creds);
-    return known && caller_identity_from_pid(pid, (uint32_t)uid, out);
+    if (pid_r < 0 || uid_r < 0) {
+        last_error = pid_r < 0 ? pid_r : uid_r;
+        return false;
+    }
+    if (!caller_identity_from_pid(pid, (uint32_t)uid, out)) {
+        last_error = -ESRCH;
+        return false;
+    }
+    return true;
 }
 #endif

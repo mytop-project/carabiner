@@ -33,6 +33,9 @@ bool caller_identity_is_trustworthy(const struct caller_identity *caller, uint32
 // Writes "uid=1000 pid=42 exe=/usr/bin/x cgroup=/user.slice/..." for logs. Paths are cut to fit, never to overflow.
 void caller_identity_describe(const struct caller_identity *caller, char *buf, size_t size);
 
+// The negative errno of the last failed caller_identity_from_message(), for logs.
+int caller_identity_last_error(void);
+
 #ifdef MYTOP_HAVE_LOGIND
 #include <systemd/sd-bus.h>
 // The identity of the sender of a bus message. False when the bus cannot say who it is.

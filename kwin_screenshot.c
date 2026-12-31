@@ -854,7 +854,9 @@ static bool check_caller(struct kwin_screenshot *screenshot, sd_bus_message *m, 
     struct caller_identity local;
     struct caller_identity *caller = out ? out : &local;
     if (!caller_identity_from_message(m, caller)) {
-        log_refusal(screenshot, NULL, "the bus could not say who asked");
+        char why[96];
+        snprintf(why, sizeof(why), "the bus could not say who asked (%s)", strerror(-caller_identity_last_error()));
+        log_refusal(screenshot, NULL, why);
         sd_bus_reply_method_errorf(m, ERROR_NO_AUTHORIZED, "The caller could not be identified");
         return false;
     }

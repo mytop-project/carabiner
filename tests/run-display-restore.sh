@@ -77,11 +77,19 @@ run_session() {
     pid=
 }
 
+fail() {
+    echo "$1" >&2
+    echo '--- kscreen-doctor' >&2
+    cat "$root/write.out" >&2 2>/dev/null || true
+    echo '--- compositor' >&2
+    grep -i 'display\|output\|dpms\|kscreen\|scale\|layout' "$root/write.log" | tail -n 80 >&2 || true
+    exit 1
+}
 run_session write
 echo '--- saved display setups'
 cat "$setups"
-grep -q 'HEADLESS-1 enabled=1 pos=1280,0' "$setups" || { echo 'The blanked display was saved as off or moved' >&2; exit 1; }
-grep -q 'HEADLESS-2 enabled=1 pos=0,0 .*scale=1.25000' "$setups" || { echo 'The changed display was not saved' >&2; exit 1; }
+grep -q 'HEADLESS-1 enabled=1 pos=1280,0' "$setups" || fail 'The blanked display was saved as off or moved'
+grep -q 'HEADLESS-2 enabled=1 pos=0,0 .*scale=1.25000' "$setups" || fail 'The changed display was not saved' 
 run_session read
 python3 - "$root/read.out" <<'PY'
 import json, sys
