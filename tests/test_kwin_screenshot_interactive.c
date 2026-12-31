@@ -139,7 +139,9 @@ static int on_reply(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     struct call *call = userdata;
     call->done = true;
     if (sd_bus_message_is_method_error(m, NULL)) {
-        snprintf(call->error, sizeof(call->error), "%s", sd_bus_message_get_error(m)->name);
+        const sd_bus_error *failure = sd_bus_message_get_error(m);
+        snprintf(call->error, sizeof(call->error), "%s", failure->name);
+        fprintf(stderr, "reply: %s: %s\n", failure->name, failure->message ? failure->message : "");
         return 0;
     }
     call->ok = true;
@@ -323,6 +325,7 @@ static void write_helper(char *path, size_t size) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    atexit(stop_bus); // a failed REQUIRE must not leave the bus daemon holding the test's output open
     REQUIRE(mkdtemp(dir));
     setenv("SHOT_TEST_DIR", dir, 1);
     char address[1024];
