@@ -1,8 +1,9 @@
 # Dragging (tracker #1017): Mech's pointer and touch drags, on volume sliders above all, do not move them. A stock
-# Qt Quick slider, full screen in the desktop under test, is dragged with three real input devices: the VM's
-# absolute pointer (QEMU's tablet, as a VNC mouse, one move), a relative USB-style mouse and a touchscreen, the last two
-# kernel devices made through uinput (openqa/guest/oqa-input), so the desktop gets them from libinput. The app
-# logs what it received; the check passes when the value followed the drag after the press.
+# Qt Quick slider, full screen in the desktop under test, is dragged with four real input devices: the VM's
+# absolute pointer (QEMU's tablet, as a VNC mouse, one move), and a relative mouse, a clickpad touchpad and a
+# touchscreen made through uinput (openqa/guest/oqa-input), so the desktop gets them from libinput. Then all four
+# again at a 150 % display scale. The app logs what it received; the check passes when the value followed the drag
+# after the press.
 use Mojo::Base 'basetest', -signatures;
 use testapi;
 use rainbowutils;
@@ -13,8 +14,60 @@ sub slider_result ($unit) {
     return script_output("oqa-input slider-result $unit; true", proceed_on_failure => 1);
 }
 
+# One drag with one device on a fresh slider app; records a row. Returns false when the session ended.
+sub drag ($qml, $gesture, $label) {
+    my $name = "slider-$gesture-" . ($label =~ s/\W+/-/gr);
+    my $unit = "oqa-$name";
+    user_run($name, "$qml /usr/local/share/oqa/oqa-slider.qml");
+    sleep 6;
+    my $ready = slider_result($unit);
+    my ($w, $h, $dpr, $tx, $tw, $y) = $ready =~ /ready=(\d+)x(\d+) dpr=([\d.]+) track=([\d.]+)\+([\d.]+) y=(\d+)/;
+    unless (defined $y) {
+        record_row("drag a slider: $gesture$label", 'not run', 'the slider app did not come up');
+        record_info("slider $gesture$label", $ready);
+        script_run "systemctl --user -M tester@ stop $unit";
+        return session_alive();
+    }
+    # The app reports logical coordinates; the VNC pointer and the touchscreen axes are in pixels.
+    my ($x0, $x1, $py) = map { int($_ * $dpr) } ($tx + 0.1 * $tw, $tx + 0.8 * $tw, $y);
+    my ($pw, $ph) = (int($w * $dpr + 0.5), int($h * $dpr + 0.5));
+    if ($gesture eq 'tablet') {
+        # os-autoinst's own drag: press, one move to the end, release.
+        desktop_console();
+        mouse_drag(startx => $x0, starty => $py, endx => $x1, endy => $py, button => 'left');
+    } elsif ($gesture eq 'mouse' || $gesture eq 'touchpad') {
+        desktop_console();
+        mouse_set($x0, $py);
+        sleep 0.5;
+        root_console();
+        my $dx = $gesture eq 'mouse' ? $x1 - $x0 : 700;
+        script_run("oqa-input $gesture-drag $dx 25", timeout => 60);
+    } else {
+        root_console();
+        script_run("oqa-input touch-drag $x0 $py $x1 $py 20 $pw $ph", timeout => 60);
+    }
+    sleep 2;
+    desktop_console();
+    save_screenshot;
+    my $out = slider_result($unit);
+    my ($press, $release, $moves) = $out =~ /press=([\d.]+|None) release=([\d.]+|None) moves=(\d+)/;
+    my $ok = defined $moves && $press ne 'None' && $release ne 'None' && $moves > 0 && $release - $press >= 30;
+    # Keep the row short: the serial console does not echo long command lines back reliably.
+    my ($summary) = $out =~ /(presses=.*)$/m;
+    $summary //= 'no result';
+    $summary =~ s/deactivated_while_used=/deactivated=/;
+    record_row("drag a slider: $gesture$label", $ok ? 'pass' : 'fail', "dpr $dpr, px $x0 to $x1; $summary");
+    record_info("slider $gesture$label", $out);
+    root_console();
+    script_run "systemctl --user -M tester@ stop $unit";
+    sleep 2;
+    return 1 if session_alive();
+    record_row('session survives the drag checks', 'fail', "the session ended after the $gesture$label drag");
+    return 0;
+}
+
 sub run ($self) {
-    my @gestures = qw(tablet mouse touch);
+    my @gestures = qw(tablet mouse touchpad touch);
     unless (session_alive()) {
         record_row("drag a slider: $_", 'not run', 'the desktop session is not running') for @gestures;
         return;
@@ -29,52 +82,20 @@ sub run ($self) {
         return;
     }
     for my $gesture (@gestures) {
-        my $unit = "oqa-slider-$gesture";
-        user_run("slider-$gesture", "$qml /usr/local/share/oqa/oqa-slider.qml");
-        sleep 6;
-        my $ready = slider_result($unit);
-        my ($w, $h, $tx, $tw, $y) = $ready =~ /ready=(\d+)x(\d+) dpr=\S+ track=([\d.]+)\+([\d.]+) y=(\d+)/;
-        unless (defined $y) {
-            record_row("drag a slider: $gesture", 'not run', "the slider app did not come up: $ready");
-            script_run "systemctl --user -M tester@ stop $unit";
-            next;
-        }
-        my $x0 = int($tx + 0.1 * $tw);
-        my $x1 = int($tx + 0.8 * $tw);
-        if ($gesture eq 'tablet') {
-            # os-autoinst's own drag: press, one move to the end, release.
-            desktop_console();
-            mouse_drag(startx => $x0, starty => $y, endx => $x1, endy => $y, button => 'left');
-        } elsif ($gesture eq 'mouse') {
-            desktop_console();
-            mouse_set($x0, $y);
-            sleep 0.5;
-            root_console();
-            script_run('oqa-input mouse-drag ' . ($x1 - $x0) . ' 20', timeout => 60);
-        } else {
-            root_console();
-            script_run("oqa-input touch-drag $x0 $y $x1 $y 20 $w $h", timeout => 60);
-        }
-        sleep 2;
-        desktop_console();
-        save_screenshot;
-        my $out = slider_result($unit);
-        my ($press, $release, $moves) = $out =~ /press=([\d.]+|None) release=([\d.]+|None) moves=(\d+)/;
-        my $ok = defined $moves && $press ne 'None' && $release ne 'None' && $moves > 0 && $release - $press >= 30;
-        # Keep the row short: the serial console does not echo long command lines back reliably.
-        my ($summary) = $out =~ /(presses=.*)$/m;
-        $summary //= 'no result';
-        $summary =~ s/deactivated_while_used=/deactivated=/;
-        record_row("drag a slider: $gesture", $ok ? 'pass' : 'fail', "x $x0 to $x1, y $y; $summary");
-        record_info("slider $gesture", $out);
-        root_console();
-        script_run "systemctl --user -M tester@ stop $unit";
-        sleep 2;
-        unless (session_alive()) {
-            record_row('session survives the drag checks', 'fail', "the session ended after the $gesture drag");
-            return;
-        }
+        return unless drag($qml, $gesture, '');
     }
+    # Mech's laptop runs a fractional scale; repeat at 150 %.
+    my $set = script_output('oqa-input set-scale 1.5; true', proceed_on_failure => 1, timeout => 90);
+    record_info('scale 1.5', $set);
+    if ($set =~ /^none/m) {
+        record_row("drag a slider: $_ at 150%", 'not run', 'could not set the display scale') for @gestures;
+        return;
+    }
+    sleep 5;
+    for my $gesture (@gestures) {
+        return unless drag($qml, $gesture, ' at 150%');
+    }
+    script_run('oqa-input set-scale 1', timeout => 90);
 }
 
 1;

@@ -8,6 +8,10 @@ device, waits for the desktop to add it, plays one gesture and removes the devic
   oqa-input touch-drag X0 Y0 X1 Y1 STEPS W H   one finger down at X0,Y0, STEPS moves to X1,Y1, up
   oqa-input touch-tap X Y W H                  one finger down and up
   oqa-input mouse-drag DX STEPS                relative mouse: left button down, STEPS moves of DX/STEPS, up
+  oqa-input touchpad-drag DX STEPS             clickpad: finger down, pad pressed, finger moves DX pad units
+                                               in STEPS, released, finger up (a laptop touchpad drag)
+  oqa-input set-scale SCALE                    set the first enabled display's scale with kscreen-doctor, as
+                                               the test user
   oqa-input slider-result UNIT                 what oqa-slider.qml (run as user unit UNIT) logged
   oqa-input notify SUMMARY TIMEOUT_MS          show a notification as the test user; prints its id
   oqa-input close-notification ID              close it the way an app does (CloseNotification)
@@ -27,11 +31,11 @@ import time
 
 EV_SYN, EV_KEY, EV_REL, EV_ABS = 0x00, 0x01, 0x02, 0x03
 SYN_REPORT = 0
-BTN_LEFT, BTN_RIGHT, BTN_TOUCH = 0x110, 0x111, 0x14a
+BTN_LEFT, BTN_RIGHT, BTN_TOUCH, BTN_TOOL_FINGER = 0x110, 0x111, 0x14a, 0x145
 REL_X, REL_Y = 0x00, 0x01
 ABS_X, ABS_Y = 0x00, 0x01
 ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2f, 0x35, 0x36, 0x39
-INPUT_PROP_DIRECT = 0x01
+INPUT_PROP_POINTER, INPUT_PROP_DIRECT, INPUT_PROP_BUTTONPAD = 0x00, 0x01, 0x02
 BUS_VIRTUAL = 0x06
 
 UI_DEV_CREATE = 0x5501
@@ -41,11 +45,12 @@ UI_SET_KEYBIT = 0x40045565
 UI_SET_RELBIT = 0x40045566
 UI_SET_ABSBIT = 0x40045567
 UI_SET_PROPBIT = 0x4004556e
+UI_ABS_SETUP = 0x401c5504  # _IOW('U', 4, struct uinput_abs_setup)
 ABS_CNT = 64
 
 
 class Device:
-    def __init__(self, name, keys=(), rels=(), absolutes=None, props=()):
+    def __init__(self, name, keys=(), rels=(), absolutes=None, props=(), resolution=0):
         self.fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
         absolutes = absolutes or {}
         for ev, codes, bit in ((EV_KEY, keys, UI_SET_KEYBIT), (EV_REL, rels, UI_SET_RELBIT),
@@ -64,6 +69,11 @@ class Device:
         setup += struct.pack('%di' % ABS_CNT, *absmax) + struct.pack('%di' % ABS_CNT, *absmin)
         setup += struct.pack('%di' % (2 * ABS_CNT), *([0] * (2 * ABS_CNT)))
         os.write(self.fd, setup)
+        if resolution:
+            # Touchpads need a physical size, which the legacy setup above cannot give.
+            for code, (low, high) in absolutes.items():
+                fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack('HHiiiiii', code, 0, 0, low, high, 0, 0,
+                                                                resolution if code in (ABS_X, ABS_Y, ABS_MT_POSITION_X, ABS_MT_POSITION_Y) else 0))
         fcntl.ioctl(self.fd, UI_DEV_CREATE)
         # udev tags it and the desktop's libinput adds it.
         time.sleep(2.0)
@@ -145,6 +155,63 @@ def mouse_drag(dx, steps):
     dev.emit(EV_KEY, BTN_LEFT, 0)
     dev.sync(0.05)
     dev.close()
+
+
+def touchpad_drag(dx, steps):
+    width, height = 1200, 800  # 100 x 66 mm at 12 units per mm
+    dev = Device('oqa touchpad', keys=(BTN_LEFT, BTN_TOUCH, BTN_TOOL_FINGER),
+                 props=(INPUT_PROP_POINTER, INPUT_PROP_BUTTONPAD), resolution=12, absolutes={
+                     ABS_X: (0, width), ABS_Y: (0, height), ABS_MT_SLOT: (0, 4), ABS_MT_TRACKING_ID: (0, 65535),
+                     ABS_MT_POSITION_X: (0, width), ABS_MT_POSITION_Y: (0, height)})
+    x, y = 200, 400
+    dev.emit(EV_ABS, ABS_MT_SLOT, 0)
+    dev.emit(EV_ABS, ABS_MT_TRACKING_ID, 11)
+    touch_at(dev, x, y)
+    dev.emit(EV_KEY, BTN_TOUCH, 1)
+    dev.emit(EV_KEY, BTN_TOOL_FINGER, 1)
+    dev.sync(0.1)
+    dev.emit(EV_KEY, BTN_LEFT, 1)
+    dev.sync(0.2)
+    for i in range(1, steps + 1):
+        touch_at(dev, round(x + dx * i / steps), y)
+        dev.sync(0.012)
+    time.sleep(0.2)
+    dev.emit(EV_KEY, BTN_LEFT, 0)
+    dev.sync(0.1)
+    dev.emit(EV_ABS, ABS_MT_TRACKING_ID, -1)
+    dev.emit(EV_KEY, BTN_TOUCH, 0)
+    dev.emit(EV_KEY, BTN_TOOL_FINGER, 0)
+    dev.sync(0.05)
+    dev.close()
+
+
+def as_tester(cmd):
+    import pwd
+    uid = pwd.getpwnam('tester').pw_uid
+    env = subprocess.run(['systemctl', '--user', '-M', 'tester@', 'show-environment'], capture_output=True,
+                         text=True).stdout
+    display = re.search(r'^WAYLAND_DISPLAY=(.*)$', env, re.M)
+    full = ['runuser', '-u', 'tester', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/%d' % uid,
+            'WAYLAND_DISPLAY=' + (display.group(1) if display else 'wayland-0'),
+            'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus' % uid] + cmd
+    return subprocess.run(full, capture_output=True, text=True, timeout=60)
+
+
+def set_scale(scale):
+    import json
+    listing = as_tester(['kscreen-doctor', '-j'])
+    try:
+        outputs = [o for o in json.loads(listing.stdout)['outputs'] if o.get('enabled')]
+    except (ValueError, KeyError):
+        print('none ' + (listing.stdout + listing.stderr).strip()[:200])
+        return
+    if not outputs:
+        print('none no enabled output')
+        return
+    name = outputs[0]['name']
+    result = as_tester(['kscreen-doctor', 'output.%s.scale.%s' % (name, scale)])
+    time.sleep(3)
+    print('%s %s rc=%d %s' % (name, scale, result.returncode, (result.stdout + result.stderr).strip()[:200]))
 
 
 def slider_result(unit):
@@ -233,6 +300,10 @@ def main(argv):
         touch_tap(*map(int, args))
     elif cmd == 'mouse-drag':
         mouse_drag(int(args[0]), int(args[1]))
+    elif cmd == 'touchpad-drag':
+        touchpad_drag(int(args[0]), int(args[1]))
+    elif cmd == 'set-scale':
+        set_scale(args[0])
     elif cmd == 'slider-result':
         slider_result(args[0])
     elif cmd == 'notify':
