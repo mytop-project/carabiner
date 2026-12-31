@@ -92,12 +92,15 @@ bool caller_identity_from_message(sd_bus_message *m, struct caller_identity *out
         }
         return caller_identity_from_pid(peer.pid, (uint32_t)peer.uid, out);
     }
+    // A D-Bus broker reports the process and its effective user (GetConnectionCredentials' ProcessID and
+    // UnixUserID). Asking for the real user as well made sd-bus answer "no data" on a broker, so every caller was
+    // refused there (found by test-kwin-screenshot-interactive on a private dbus-daemon, tracker #1040).
     sd_bus_creds *creds = NULL;
-    int r = sd_bus_query_sender_creds(m, SD_BUS_CREDS_PID | SD_BUS_CREDS_UID, &creds);
+    int r = sd_bus_query_sender_creds(m, SD_BUS_CREDS_PID | SD_BUS_CREDS_EUID, &creds);
     if (r < 0) {
         // Ask the broker directly by the sender's unique name, as a bus client always may.
         r = sd_bus_get_name_creds(sd_bus_message_get_bus(m), sd_bus_message_get_sender(m),
-            SD_BUS_CREDS_PID | SD_BUS_CREDS_UID, &creds);
+            SD_BUS_CREDS_PID | SD_BUS_CREDS_EUID, &creds);
     }
     if (r < 0) {
         last_error = r;
@@ -106,7 +109,7 @@ bool caller_identity_from_message(sd_bus_message *m, struct caller_identity *out
     pid_t pid = 0;
     uid_t uid = 0;
     int pid_r = sd_bus_creds_get_pid(creds, &pid);
-    int uid_r = pid_r >= 0 ? sd_bus_creds_get_uid(creds, &uid) : 0;
+    int uid_r = pid_r >= 0 ? sd_bus_creds_get_euid(creds, &uid) : 0;
     sd_bus_creds_unref(creds);
     if (pid_r < 0 || uid_r < 0) {
         last_error = pid_r < 0 ? pid_r : uid_r;
