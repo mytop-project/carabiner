@@ -31,7 +31,7 @@ grep -q "$repo" /tmp/update.log || fail "apk update did not read repositories.d"
 # A declared edge build must carry the complete mobile package set. Do not
 # silently skip a test because one of its input packages was omitted.
 if [ "${ONII_APK_RELEASE:-}" = edge ]; then
-    for package in onii-atl onii-lilac onii-rainbow-agent onii-rainbow-devices onii-lilac-shell; do
+    for package in onii-atl onii-lilac onii-rainbow-agent rainbow-ui onii-rainbow-devices onii-lilac-shell; do
         ls "$out/$arch"/"$package"-[0-9]*.apk >/dev/null 2>&1 || fail "missing edge package: $package"
     done
 fi
@@ -83,7 +83,7 @@ if ls "$out/$arch"/onii-lilac-[0-9]*.apk >/dev/null 2>&1; then
     for r in main community; do echo "https://dl-cdn.alpinelinux.org/alpine/edge/$r" >> /etc/apk/repositories; done
     apk update >/dev/null
     apk add --no-cache onii-lilac 2>&1 | tail -15
-    apk info -e onii-lilac onii-atl kdeconnect onii-rainbow-agent onii-rainbow-devices >/dev/null || fail "Lilac stage 1 did not install"
+    apk info -e onii-lilac onii-atl kdeconnect onii-rainbow-agent onii-rainbow-devices rainbow-ui >/dev/null || fail "Lilac stage 1 did not install"
     apk add --no-cache dbus >/dev/null
     export HOME=/tmp/lilac-home; mkdir -p "$HOME"
     dbus-daemon --session --fork --print-address=3 3>/tmp/bus

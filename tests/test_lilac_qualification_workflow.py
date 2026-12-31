@@ -47,7 +47,7 @@ class LilacQualificationWorkflow(unittest.TestCase):
         self.assertTrue(all(entry["atl"] == "true" for entry in edge))
         steps = {step.get("name"): step for step in self.jobs["apk"]["steps"]}
         self.assertEqual(steps["Fetch the verified Lilac apks"]["if"], "matrix.atl")
-        self.assertIn("for p in AGENT DEVICES SHELL;", steps["Fetch the verified Lilac apks"]["run"])
+        self.assertIn("for p in AGENT UI DEVICES SHELL;", steps["Fetch the verified Lilac apks"]["run"])
         self.assertNotIn("if", steps["Install from it in a clean Alpine container"])
 
     def test_develop_cannot_publish_or_use_release_signing_key(self):

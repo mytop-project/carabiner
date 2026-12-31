@@ -1107,7 +1107,7 @@ jobs:
           arch=${{ matrix.arch }}
           up=${arch^^}
           mkdir -p "atl-in/$arch"
-          for p in AGENT DEVICES SHELL; do
+          for p in AGENT UI DEVICES SHELL; do
             repo=LILAC_${p}_APK_REPO; wf=LILAC_${p}_APK_WORKFLOW; name=LILAC_${p}_APK_NAME
             src=LILAC_${p}_APK_SOURCE; run=LILAC_${p}_APK_RUN
             art=LILAC_${p}_APK_ARTIFACT_$up; sum=LILAC_${p}_APK_ARCHIVE_SHA256_$up
