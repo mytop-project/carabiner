@@ -15,7 +15,25 @@ sub slider_result ($unit) {
 }
 
 # One drag with one device on a fresh slider app; records a row. Returns false when the session ended.
+sub pids () {
+    root_console();
+    my $out = script_output('oqa-input pids; true', proceed_on_failure => 1);
+    $out =~ s/^\s+|\s+$//g;
+    return $out;
+}
+
+# Records whether the compositor and the shell are the same processes as before an action, with the logs if not.
+sub kept ($what, $before) {
+    sleep 8;
+    my $after = pids();
+    my $same = $after eq $before;
+    record_row("$what keeps the session", $same ? 'pass' : 'fail', "processes $before -> $after");
+    script_run("oqa-input dump '$what'") unless $same;
+    return $same;
+}
+
 sub drag ($qml, $gesture, $label, $scale) {
+    my $before = pids();
     my $name = "slider-$gesture-" . ($label =~ s/\W+/-/gr);
     my $unit = "oqa-$name";
     user_run($name, "$qml /usr/local/share/oqa/oqa-slider.qml");
@@ -60,10 +78,8 @@ sub drag ($qml, $gesture, $label, $scale) {
     record_info("slider $gesture$label", $out);
     root_console();
     script_run "systemctl --user -M tester@ stop $unit";
-    sleep 2;
-    return 1 if session_alive();
-    record_row('session survives the drag checks', 'fail', "the session ended after the $gesture$label drag");
-    return 0;
+    kept("the $gesture$label drag", $before);
+    return session_alive();
 }
 
 sub run ($self) {
@@ -84,6 +100,10 @@ sub run ($self) {
     for my $gesture (@gestures) {
         return unless drag($qml, $gesture, '', 1);
     }
+    # A touchscreen coming and going changes tablet-mode availability (KWin 6.8.4 rule); try it untouched.
+    my $plugged = pids();
+    script_run('oqa-input touch-hotplug 1024 768', timeout => 60);
+    return unless kept('plugging a touchscreen in and out', $plugged) || session_alive();
     # Mech's laptop runs a fractional scale; repeat at 150 %.
     my $set = script_output('oqa-input set-scale 1.5; true', proceed_on_failure => 1, timeout => 90);
     record_info('scale 1.5', $set);

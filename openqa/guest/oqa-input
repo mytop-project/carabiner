@@ -10,6 +10,10 @@ device, waits for the desktop to add it, plays one gesture and removes the devic
   oqa-input mouse-drag DX STEPS                relative mouse: left button down, STEPS moves of DX/STEPS, up
   oqa-input set-scale SCALE                    set the first enabled display's scale with kscreen-doctor, as
                                                the test user
+  oqa-input touch-hotplug W H                  plug a touchscreen in, wait, unplug it, touching nothing
+  oqa-input pids                               the session's compositor and shell process ids
+  oqa-input dump LABEL                         append the session log tails and the user's journal tail to
+                                               /var/tmp/oqa/session-dump.txt under LABEL
   oqa-input slider-result UNIT                 what oqa-slider.qml (run as user unit UNIT) logged
   oqa-input notify SUMMARY TIMEOUT_MS          show a notification as the test user; prints its id
   oqa-input close-notification ID              close it the way an app does (CloseNotification)
@@ -127,6 +131,12 @@ def touch_drag(x0, y0, x1, y1, steps, width, height):
         dev.sync()
     time.sleep(0.15)
     touch_up(dev)
+    dev.close()
+
+
+def touch_hotplug(width, height):
+    dev = touchscreen(width, height)
+    time.sleep(3)
     dev.close()
 
 
@@ -305,6 +315,17 @@ def main(argv):
         mouse_drag(int(args[0]), int(args[1]))
     elif cmd == 'set-scale':
         set_scale(args[0])
+    elif cmd == 'touch-hotplug':
+        touch_hotplug(int(args[0]), int(args[1]))
+    elif cmd == 'pids':
+        print(session_pids())
+    elif cmd == 'dump':
+        journal = subprocess.run(['sh', '-c', 'journalctl -b -o short-monotonic --no-pager _UID=$(id -u tester)'
+                                  ' | tail -n 80'], capture_output=True, text=True).stdout
+        os.makedirs('/var/tmp/oqa', exist_ok=True)
+        with open('/var/tmp/oqa/session-dump.txt', 'a') as f:
+            f.write('===== %s (processes now: %s)\n%s\n== user journal\n%s\n' % (
+                ' '.join(args), session_pids(), session_log_tail(), journal))
     elif cmd == 'slider-result':
         slider_result(args[0])
     elif cmd == 'notify':
