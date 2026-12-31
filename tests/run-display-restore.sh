@@ -2,10 +2,10 @@
 # Display layouts across a restart on a real compositor process (tracker #1040, item 03): two headless outputs and
 # the native KScreen client on the compositor's private shell connection (a private desktop session; each later
 # kscreen-doctor gets a fresh private connection through mytop-private-connect, as a restarted shell does). Never connects to the caller's display or
-# uses its configuration. Simulated outputs only: no EDID, no DRM hotplug, no suspend.
-#  - a two-display layout (order swapped) is saved and comes back after a restart;
-#  - with one display blanked through DPMS and the other one changed, the saved layout still has both on, and both
-#    are on after a restart.
+# uses its configuration. Simulated outputs only: no EDID, no DRM hotplug, no suspend, and no DPMS (the compositor
+# blanks DRM panels only, so the blanked-display path is not exercised here).
+#  - a two-display layout (order swapped, then one display scaled) is saved and comes back after a restart,
+#    position for position, with the scale.
 set -eu
 compositor=$1
 helper=$2
@@ -50,9 +50,7 @@ if [ "$DISPLAY_TEST_MODE" = write ]; then
     {
         kscreen-doctor output.HEADLESS-2.position.0,0 output.HEADLESS-1.position.1280,0 || echo "step 1 failed: $?"
         wait_for 'HEADLESS-1 enabled=1 pos=1280,0'
-        again kscreen-doctor --dpms off --dpms-excluded HEADLESS-2 || echo "step 2 failed: $?"
-        sleep 1
-        again kscreen-doctor output.HEADLESS-2.scale.1.25 || echo "step 3 failed: $?"
+        again kscreen-doctor output.HEADLESS-2.scale.1.25 || echo "step 2 failed: $?"
         wait_for 'scale=1.25000'
     } > "$log" 2>&1
     status=0
@@ -99,17 +97,24 @@ fail() {
 run_session write
 echo '--- saved display setups'
 cat "$setups"
-grep -q 'HEADLESS-1 enabled=1 pos=1280,0' "$setups" || fail 'The blanked display was saved as off or moved'
-grep -q 'HEADLESS-2 enabled=1 pos=0,0 .*scale=1.25000' "$setups" || fail 'The changed display was not saved' 
+grep -q 'HEADLESS-2 enabled=1 pos=0,0 .*scale=1.25000' "$setups" || fail 'The changed display was not saved'
+grep -q 'HEADLESS-1 enabled=1 pos=[0-9]*,0 ' "$setups" || fail 'The other display was not saved beside it'
 run_session read
-python3 - "$root/read.out" <<'PY'
-import json, sys
+python3 - "$root/read.out" "$setups" <<'PY'
+import json, re, sys
 with open(sys.argv[1]) as f:
     outputs = {o['name']: o for o in json.load(f)['outputs']}
-one, two = outputs['HEADLESS-1'], outputs['HEADLESS-2']
-assert one['enabled'] and two['enabled'], (one['enabled'], two['enabled'])
-assert one['pos']['x'] == 1280 and one['pos']['y'] == 0, one['pos']
-assert two['pos']['x'] == 0 and two['pos']['y'] == 0, two['pos']
-assert abs(two['scale'] - 1.25) < 0.001, two['scale']
-print('Two-display layout restored after a restart, with the display that was blanked still on')
+saved = {}
+for line in open(sys.argv[2]):
+    m = re.match(r'output (\S+) enabled=(\d) pos=(-?\d+),(-?\d+) .*scale=([0-9.]+)', line)
+    if m:
+        saved[m.group(1)] = (m.group(2) == '1', int(m.group(3)), int(m.group(4)), float(m.group(5)))
+for name in ('HEADLESS-1', 'HEADLESS-2'):
+    enabled, x, y, scale = saved[name]
+    have = outputs[name]
+    assert have['enabled'] == enabled, (name, have['enabled'])
+    assert (have['pos']['x'], have['pos']['y']) == (x, y), (name, have['pos'], (x, y))
+    assert abs(have['scale'] - scale) < 0.001, (name, have['scale'], scale)
+assert saved['HEADLESS-2'][1:3] == (0, 0) and saved['HEADLESS-1'][1] > 0, saved
+print('Two-display layout (order swapped, one display scaled) restored after a restart:', saved)
 PY

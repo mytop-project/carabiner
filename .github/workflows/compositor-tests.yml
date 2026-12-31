@@ -75,7 +75,7 @@ jobs:
       - name: Window rule lifecycle on the real compositor (tracker #1040, item 02)
         if: ${{ !cancelled() }}
         run: tests/run-window-rules.sh "$PWD/build/mytop-compositor"
-      - name: Display layouts across a restart, with a blanked display (tracker #1040, item 03)
+      - name: Display layouts across a restart (tracker #1040, item 03)
         if: ${{ !cancelled() }}
         run: tests/run-display-restore.sh "$PWD/build/mytop-compositor" "$PWD/build/mytop-private-connect"
       - name: A restarted shell gets its private connection back (tracker #1031, #1040)
