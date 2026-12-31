@@ -153,6 +153,7 @@
 #include "mytop-form-factor-v1-server-protocol.h"
 #include "mytop-global-shortcuts-v1-server-protocol.h"
 #include "output_order.h"
+#include "private_reconnect.h"
 #include "session_process.h"
 #include "mytop-portal-capture-indicator-v1-server-protocol.h"
 #include "window_capture.h"
@@ -596,6 +597,10 @@ struct server {
     struct wlr_session_lock_manager_v1 *lock_manager;
     struct wl_client *lock_client;
     struct wl_client *panel_client;
+    // The desktop session's channel for a fresh private connection after a shell restart (private_reconnect.h).
+    int private_channel;
+    struct wl_event_source *private_channel_source;
+    struct private_reconnect private_reconnect;
     struct wl_global *shell_lock_global;
     struct wl_list shell_lock_resources;
     struct workspace_server *workspaces;
@@ -3377,6 +3382,63 @@ static void new_lock(struct wl_listener *listener, void *data) {
 static bool attach_lock_client(struct server *server, int fd);
 static bool attach_panel_client(struct server *server, int fd);
 
+static void private_channel_close(struct server *server) {
+    if (server->private_channel_source) {
+        wl_event_source_remove(server->private_channel_source);
+        server->private_channel_source = NULL;
+    }
+    if (server->private_channel >= 0) {
+        close(server->private_channel);
+        server->private_channel = -1;
+    }
+}
+
+// A request from the desktop session for a fresh private connection (tracker #1031, #1040).
+static int private_channel_readable(int fd, uint32_t mask, void *data) {
+    struct server *server = data;
+    const int r = private_reconnect_read_request(fd);
+    if (r == -EAGAIN) return 0;
+    if (r == -EPROTO) {
+        private_reconnect_reply(fd, -1, "not a request");
+        return 0;
+    }
+    if (r <= 0) {
+        // Closed by the desktop session, or broken: no more requests come.
+        (void)mask;
+        private_channel_close(server);
+        return 0;
+    }
+    char why[160];
+    if (!private_reconnect_allow(&server->private_reconnect, activity_clock_ms(), server->desktop_session_pid != 0,
+            server->panel_client != NULL, why, sizeof(why))) {
+        wlr_log(WLR_INFO, "Refused the desktop session a new private Wayland connection: %s", why);
+        private_reconnect_reply(fd, -1, why);
+        return 0;
+    }
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0) {
+        snprintf(why, sizeof(why), "could not open a connection: %s", strerror(errno));
+        wlr_log(WLR_ERROR, "Refused the desktop session a new private Wayland connection: %s", why);
+        private_reconnect_reply(fd, -1, why);
+        return 0;
+    }
+    if (!attach_panel_client(server, pair[0])) {
+        close(pair[1]);
+        wlr_log(WLR_ERROR, "Could not register a new private Wayland client for the desktop session");
+        private_reconnect_reply(fd, -1, "the compositor could not register the client");
+        return 0;
+    }
+    const int sent = private_reconnect_reply(fd, pair[1], NULL);
+    close(pair[1]);
+    if (sent < 0) {
+        wlr_log(WLR_ERROR, "Could not pass the new private connection to the desktop session: %s", strerror(-sent));
+        wl_client_destroy(server->panel_client);
+        return 0;
+    }
+    wlr_log(WLR_INFO, "Gave the desktop session a new private Wayland connection");
+    return 0;
+}
+
 enum child_kind { APP_CHILD, LAUNCHER_CHILD, LOCKER_CHILD, PANEL_CHILD, NOTIFICATIONS_CHILD, POLKIT_AGENT_CHILD, ACTIVATION_ENVIRONMENT_CHILD, OPEN_HOME_CHILD, DESKTOP_SESSION_CHILD, SESSION_MENU_CHILD,
     VOLUME_UP_CHILD, VOLUME_DOWN_CHILD, MUTE_CHILD, MIC_MUTE_CHILD };
 
@@ -3479,10 +3541,30 @@ static void start_child(struct server *server, const char *path, enum child_kind
         command[2] = kind == MIC_MUTE_CHILD ? "@DEFAULT_AUDIO_SOURCE@" : "@DEFAULT_AUDIO_SINK@";
         command[3] = "toggle";
     }
-    int error = spawn_session_client(&child->pid, command, server->display_socket, x11_display,
-        connection[0], connection[1], false);
+    // The private desktop session also gets a channel for a fresh private connection after a shell restart.
+    int channel[2] = {-1, -1};
+    if (kind == DESKTOP_SESSION_CHILD && private_panel && server->private_channel < 0
+            && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channel) < 0) {
+        wlr_log(WLR_ERROR, "Could not open the private reconnection channel: %s; a restarted shell will use the "
+            "public socket", strerror(errno));
+        channel[0] = channel[1] = -1;
+    }
+    int error = spawn_session_client_with_channel(&child->pid, command, server->display_socket, x11_display,
+        connection[0], connection[1], channel[0], channel[1], false);
     if (connection[1] >= 0) {
         close(connection[1]);
+    }
+    if (channel[1] >= 0) {
+        close(channel[1]);
+    }
+    if (channel[0] >= 0) {
+        server->private_channel_source = error ? NULL : wl_event_loop_add_fd(wl_display_get_event_loop(server->display),
+            channel[0], WL_EVENT_READABLE, private_channel_readable, server);
+        if (server->private_channel_source) {
+            server->private_channel = channel[0];
+        } else {
+            close(channel[0]);
+        }
     }
     if (error) {
         if (locker) {
@@ -3918,6 +4000,7 @@ static int reap_children(int signal, void *data) {
         } else if (server->desktop_session_pid == child->pid) {
             server->desktop_session_pid = 0;
             desktop_session_ended = true;
+            private_channel_close(server);
             if (server->private_desktop_session && server->panel_client) {
                 wl_client_destroy(server->panel_client);
             }
@@ -14114,7 +14197,8 @@ static void headless_host_disconnected(void *data) {
 }
 
 int main(int argc, char *argv[]) {
-    struct server server = {.compartment_socket = -1, .custom_snap_tile = -1, .headless_host_fd = -1};
+    struct server server = {.compartment_socket = -1, .custom_snap_tile = -1, .headless_host_fd = -1,
+        .private_channel = -1};
     tiling_config_defaults(&server.tiling);
     window_options_defaults(&server.window_options);
     {
@@ -14967,6 +15051,7 @@ cleanup:
     shot_pick_close(&server, false, false);
     if (server.shot_pick_timer) wl_event_source_remove(server.shot_pick_timer);
     server.shot_pick_timer = NULL;
+    private_channel_close(&server);
     kwin_screenshot_destroy(server.kwin_screenshot);
     server.kwin_screenshot = NULL;
     kwin_effects_dbus_set_provider(NULL);

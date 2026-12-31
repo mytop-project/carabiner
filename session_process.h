@@ -10,4 +10,10 @@
 int spawn_session_client(pid_t *pid, char *const command[], const char *display,
     const char *x11_display, int compositor_fd, int client_fd, bool new_process_group);
 
+/* As spawn_session_client, and the child also gets channel_client_fd on PRIVATE_RECONNECT_CHILD_FD, named by
+ * MYTOP_PRIVATE_RECONNECT_FD (private_reconnect.h). channel_compositor_fd is closed in the child. */
+int spawn_session_client_with_channel(pid_t *pid, char *const command[], const char *display,
+    const char *x11_display, int compositor_fd, int client_fd, int channel_compositor_fd, int channel_client_fd,
+    bool new_process_group);
+
 #endif

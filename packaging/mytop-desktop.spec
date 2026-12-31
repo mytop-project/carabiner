@@ -277,6 +277,7 @@ test -x %{buildroot}%{_bindir}/mytop-session
 test -x %{buildroot}%{_bindir}/mytop-compositor
 test -x %{buildroot}%{_bindir}/mytop-host-attach
 test -x %{buildroot}%{_libexecdir}/mytop-screenshot
+test -x %{buildroot}%{_libexecdir}/mytop-private-connect
 test -x %{buildroot}%{_libexecdir}/rainbow-launch-icon
 test -x %{buildroot}%{_libexecdir}/rainbow-decoration
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell
@@ -340,6 +341,7 @@ fi
 %{_bindir}/mytop-compositor
 %{_bindir}/mytop-host-attach
 %{_libexecdir}/mytop-screenshot
+%{_libexecdir}/mytop-private-connect
 %{_libexecdir}/rainbow-launch-icon
 
 %files -n rainbow-session-common

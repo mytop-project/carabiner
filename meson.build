@@ -360,7 +360,7 @@ window_policy_sources = files('tiling.c', 'window_options.c', 'screen_edges.c', 
 
 executable(
   'mytop-compositor',
-  ['main.c', 'headless_host.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'overview.c', 'overview_layout.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'workspace_server.c',
+  ['main.c', 'headless_host.c', 'caller_identity.c', 'caller_rules.c', 'trusted_prompt.c', 'window_switcher.c', 'window_thumbnails.c', 'overview.c', 'overview_layout.c', 'direct_logind.c', 'sleep_logind.c', 'session_process.c', 'private_reconnect.c', 'workspace_server.c',
    'virtual_desktops.c', 'kwin_virtual_desktops.c',
    'window_capture.c', 'output_config.c', 'input_config.c', 'dpms.c', dpms_header, dpms_code, 'output_order.c', 'output_management.c', 'plasma_shell.c',
    plasma_shell_header, plasma_shell_code,
@@ -416,6 +416,15 @@ foreach spec : [
     command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
   )
 endforeach
+# Asks the compositor for a fresh private connection for a restarted shell (tracker #1031, #1040).
+private_connect = executable(
+  'mytop-private-connect',
+  ['tools/mytop-private-connect.c', 'private_reconnect.c'],
+  include_directories: include_directories('.'),
+  install: true,
+  install_dir: get_option('libexecdir'),
+)
+
 cairo_dep = dependency('cairo')
 executable(
   'mytop-screenshot',
@@ -945,6 +954,15 @@ screenshot_pick_test = executable(
   include_directories: include_directories('.'),
 )
 test('screenshot-pick', screenshot_pick_test, timeout: 30)
+# The shell's private connection after a restart (tracker #1031, #1040).
+private_reconnect_test = executable(
+  'test-private-reconnect',
+  ['tests/test_private_reconnect.c', 'private_reconnect.c', 'session_process.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('private-reconnect', private_reconnect_test, args: [private_connect.full_path()], depends: private_connect,
+  timeout: 30)
 if systemd.found()
   kwin_screenshot_interactive_test = executable(
     'test-kwin-screenshot-interactive',

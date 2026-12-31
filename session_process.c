@@ -1,16 +1,27 @@
 #include "session_process.h"
 
+#include "private_reconnect.h"
+
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 extern char **environ;
 
 int spawn_session_client(pid_t *pid, char *const command[], const char *display,
         const char *x11_display, int compositor_fd, int client_fd, bool new_process_group) {
+    return spawn_session_client_with_channel(pid, command, display, x11_display, compositor_fd, client_fd, -1, -1,
+        new_process_group);
+}
+
+int spawn_session_client_with_channel(pid_t *pid, char *const command[], const char *display,
+        const char *x11_display, int compositor_fd, int client_fd, int channel_compositor_fd, int channel_client_fd,
+        bool new_process_group) {
     char display_variable[128];
     if (display) {
         int n = snprintf(display_variable, sizeof(display_variable), "WAYLAND_DISPLAY=%s", display);
@@ -32,7 +43,7 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
     while (environ[count]) {
         count++;
     }
-    char **environment = calloc(count + 4, sizeof(*environment));
+    char **environment = calloc(count + 5, sizeof(*environment));
     if (!environment) {
         return ENOMEM;
     }
@@ -42,7 +53,8 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
         const char *entry = environ[i];
         if (strncmp(entry, "WAYLAND_DISPLAY=", 16) && strncmp(entry, "WAYLAND_SOCKET=", 15)
                 && strncmp(entry, "DISPLAY=", 8) && strncmp(entry, "XAUTHORITY=", 11)
-                && strncmp(entry, "SWAYSOCK=", 9)) {
+                && strncmp(entry, "SWAYSOCK=", 9)
+                && strncmp(entry, PRIVATE_RECONNECT_ENV "=", sizeof(PRIVATE_RECONNECT_ENV))) {
             environment[used++] = environ[i];
         }
     }
@@ -53,9 +65,25 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
         environment[used++] = x11_display_variable;
     }
 
+    // The channel goes to PRIVATE_RECONNECT_CHILD_FD. A copy above the low numbers keeps the Wayland descriptor's
+    // own move from overwriting it.
+    int channel_copy = -1;
+    char channel_variable[48];
+    if (channel_client_fd >= 0) {
+        channel_copy = fcntl(channel_client_fd, F_DUPFD_CLOEXEC, 10);
+        if (channel_copy < 0) {
+            const int error = errno;
+            free(environment);
+            return error;
+        }
+        snprintf(channel_variable, sizeof(channel_variable), "%s=%d", PRIVATE_RECONNECT_ENV,
+            PRIVATE_RECONNECT_CHILD_FD);
+        environment[used++] = channel_variable;
+    }
     posix_spawn_file_actions_t files;
     int result = posix_spawn_file_actions_init(&files);
     if (result) {
+        if (channel_copy >= 0) close(channel_copy);
         free(environment);
         return result;
     }
@@ -71,6 +99,10 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
         if (!result) {
             result = posix_spawn_file_actions_addclose(&files, client_fd);
         }
+    }
+    if (!result && channel_copy >= 0) {
+        if (channel_compositor_fd >= 0) result = posix_spawn_file_actions_addclose(&files, channel_compositor_fd);
+        if (!result) result = posix_spawn_file_actions_adddup2(&files, channel_copy, PRIVATE_RECONNECT_CHILD_FD);
     }
     if (!result) {
         posix_spawnattr_t attr;
@@ -95,6 +127,7 @@ int spawn_session_client(pid_t *pid, char *const command[], const char *display,
         }
     }
     posix_spawn_file_actions_destroy(&files);
+    if (channel_copy >= 0) close(channel_copy);
     free(environment);
     return result;
 }
