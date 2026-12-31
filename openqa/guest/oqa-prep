@@ -28,6 +28,9 @@ dnf_install @kde-desktop-environment || fail 'dnf install @kde-desktop-environme
 mark "KDE installed $(date -u +%FT%TZ)"
 dnf_install onii-lavender-desktop plasma-login-manager wayland-utils || fail 'dnf install onii-lavender-desktop'
 mark "Lavender installed $(date -u +%FT%TZ)"
+# The drag checks run a stock Qt Quick slider with Qt's own qml runtime (openqa/guest/oqa-slider.qml). Optional:
+# without it those checks are recorded as not run.
+dnf -y install /usr/lib64/qt6/bin/qml || dnf -y install qt6-qtdeclarative-devel || mark "no qml runtime: drag checks will not run"
 # The first-run wizard would sit in front of the first KDE login.
 dnf -y remove plasma-setup >/dev/null 2>&1 || true
 unit=$(rpm -ql plasma-login-manager | grep -E '/systemd/system/[^/]+\.service$' | head -1)
@@ -49,6 +52,7 @@ chown tester:tester /home/tester/.config/*
   echo "display manager unit: $(basename "$unit")"
   rpm -q onii-lavender-desktop lavender-session onii-carabiner lavender-workspace onii-lavender-settings \
     plasma-workspace kwin plasma-login-manager qt6-qtbase kernel
+  echo "qml runtime: $(rpm -qf /usr/lib64/qt6/bin/qml 2>/dev/null || echo none)"
 } > /etc/oqa-image.txt 2>&1
 while IFS= read -r line; do mark "IMAGE $line"; done < /etc/oqa-image.txt
 dnf -q repoquery --installed --qf '%{name} %{version}-%{release}\n' | sort > /etc/oqa-packages.txt
