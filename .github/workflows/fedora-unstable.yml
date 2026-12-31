@@ -623,6 +623,50 @@ jobs:
             "$PYTHIA_SOURCE" "$PYTHIA_RELEASE_TAG" "$PYTHIA_RPM_SHA256" >> repository/source-revisions.txt
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
+      - name: Include the verified Benzaiten RPMs
+        if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Benzaiten (Rainbow Browser, tracker #1029): the browser, its core library and each engine are
+          # separate packages with their own versions. Only the pinned release is included, so the repo
+          # carries exactly one build of each engine.
+          set -euo pipefail
+          . compositor/packaging/lavender-lockstep.env
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          api=https://api.github.com/repos/mytop-project/benzaiten
+          get() { curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$@"; }
+          get "$api/releases/tags/$BENZAITEN_RELEASE_TAG" > "$tmp/release.json"
+          # The release must be a published unstable build of the pinned commit.
+          jq -e --arg sha "$BENZAITEN_SOURCE" '.prerelease == true and (.body | contains($sha))' "$tmp/release.json"
+          engines=0
+          for pin in $BENZAITEN_RPMS; do
+            name=${pin%%=*}
+            sum=${pin#*=}
+            [[ $name =~ ^onii-benzaiten[a-z-]*-[0-9][^/]*\.x86_64\.rpm$ && $sum =~ ^[0-9a-f]{64}$ ]]
+            id=$(jq -er --arg name "$name" --arg digest "sha256:$sum" \
+              '[.assets[] | select(.name == $name and .digest == $digest) | .id] | if length == 1 then .[0] else error("no single asset") end' \
+              "$tmp/release.json")
+            get -H 'Accept: application/octet-stream' -o "$tmp/$name" "$api/releases/assets/$id"
+            printf '%s  %s\n' "$sum" "$tmp/$name" | sha256sum -c
+            pkg=$(rpm -qp --qf '%{NAME}' "$tmp/$name")
+            test "$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$tmp/$name")" = "$name"
+            case $pkg in onii-benzaiten-engine-*) engines=$((engines + 1)) ;; esac
+            cp "$tmp/$name" repository/
+            printf 'benzaiten-rpm %s %s\n' "$name" "$sum" >> repository/source-revisions.txt
+          done
+          ls repository/onii-benzaiten-[0-9]*.rpm repository/onii-benzaiten-libs-[0-9]*.rpm >/dev/null
+          test "$engines" -ge 1
+          test "$(ls repository/onii-benzaiten-engine-blink-[0-9]*.rpm | wc -l)" = 1
+          printf 'benzaiten %s\nbenzaiten-release %s\n' "$BENZAITEN_SOURCE" "$BENZAITEN_RELEASE_TAG" >> repository/source-revisions.txt
+          (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
+          createrepo_c --update repository
+          # The browser and its recommended engine resolve against this repo and Fedora (test transaction only).
+          dnf -y --repofrompath="benzaiten-check,file://$PWD/repository" --setopt=benzaiten-check.gpgcheck=0 \
+            --setopt=tsflags=test install onii-benzaiten | tee "$tmp/resolve.log"
+          grep -q 'onii-benzaiten-engine-blink' "$tmp/resolve.log"
       - name: Stage pinned Fedora 45 release for in-place RPM upgrade
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true' && github.event_name == 'workflow_dispatch' && inputs.verify_pre_rename_upgrade
         shell: bash
@@ -1356,6 +1400,12 @@ jobs:
         run: |
           python3 packaging/debian/headless/test-preserve-packages.py
           python3 packaging/debian/headless/preserve-packages.py site packages-debian "$SOURCE_SHA" "$DEBIAN_RESULT"
+      - name: Keep the site under the GitHub Pages size limit
+        run: |
+          size=$(du -sb site | cut -f1)
+          du -sh site site/unstable/*/x86_64 site/apk 2>/dev/null || true
+          # GitHub Pages sites are limited to 1 GB.
+          test "$size" -lt 1000000000
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
         with:
           name: github-pages-${{ github.run_attempt }}
