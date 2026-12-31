@@ -9,8 +9,6 @@ use testapi;
 use rainbowutils;
 use Time::HiRes 'sleep';
 
-my $count = 0;
-
 sub pids () {
     root_console();
     my $comp = compositor_name();
@@ -22,16 +20,15 @@ sub pids () {
 
 # Show a notification as the user; returns its id ('' when the server gave none).
 sub notify ($summary, $timeout = 0) {
-    $count++;
-    my $unit = "notify-$count";
-    user_run($unit, "gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications"
-          . " --method org.freedesktop.Notifications.Notify oqa 0 dialog-information '$summary' 'openQA dismissal check'"
-          . " \"['default', 'Open']\" '{}' $timeout");
+    root_console();
+    my $out = script_output("oqa-input notify '$summary' $timeout; true", proceed_on_failure => 1);
     sleep 4;
-    my $id = script_output("journalctl -b -o cat --no-pager _SYSTEMD_USER_UNIT=oqa-$unit.service | sed -n 's/^(uint32 \\([0-9]*\\),)\$/\\1/p' | tail -1; true",
-        proceed_on_failure => 1);
-    $id =~ s/\s+//g;
-    return $id;
+    return $out =~ /^(\d+)$/m ? $1 : '';
+}
+
+sub close_notification ($id) {
+    root_console();
+    script_run("oqa-input close-notification $id") if $id;
 }
 
 sub place () {
@@ -60,18 +57,20 @@ sub run ($self) {
         desktop_console();
         mouse_set(5, 5);
         my $id = notify("OQA $way", $way eq 'timed out' ? 3000 : 0);
+        unless ($id) {
+            record_row("dismiss a notification: $way", 'not run', 'the notification server gave no id');
+            next;
+        }
         my $detail = "notification $id";
         if ($way eq 'closed over D-Bus') {
-            user_run("close-$count", "gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications"
-                  . " --method org.freedesktop.Notifications.CloseNotification $id");
+            close_notification($id);
         } elsif ($way eq 'timed out') {
             sleep 6;
         } else {
             my ($x, $y, $w, $h) = place();
             unless (defined $h && $w > 0) {
                 record_row("dismiss a notification: $way", 'not run', 'no popup position (no protocol trace in this session)');
-                user_run("close-$count", "gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications"
-                      . " --method org.freedesktop.Notifications.CloseNotification $id") if $id;
+                close_notification($id);
                 sleep 3;
                 next;
             }

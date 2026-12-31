@@ -9,6 +9,8 @@ device, waits for the desktop to add it, plays one gesture and removes the devic
   oqa-input touch-tap X Y W H                  one finger down and up
   oqa-input mouse-drag DX STEPS                relative mouse: left button down, STEPS moves of DX/STEPS, up
   oqa-input slider-result UNIT                 what oqa-slider.qml (run as user unit UNIT) logged
+  oqa-input notify SUMMARY TIMEOUT_MS          show a notification as the test user; prints its id
+  oqa-input close-notification ID              close it the way an app does (CloseNotification)
   oqa-input notification-place                 where the newest Plasma notification popup is, from the
                                                WAYLAND_DEBUG=server trace in the session log:
                                                "x y width height", or "none ..." with the reason
@@ -170,7 +172,24 @@ def slider_result(unit):
             deactivated += 1
     print('ready=%s presses=%d press=%s release=%s moves=%d deactivated_while_used=%d' % (
         size or '?', presses, press, release, moves, deactivated))
-    print('log: ' + ' | '.join(lines[-30:]))
+    print('log: ' + ' | '.join(lines[-30:] or out.splitlines()[-8:]))
+
+
+def user_gdbus(*call):
+    import pwd
+    uid = pwd.getpwnam('tester').pw_uid
+    env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/%d/bus' % uid)
+    cmd = ['runuser', '-u', 'tester', '--', 'gdbus', 'call', '--session', '--dest', 'org.freedesktop.Notifications',
+           '--object-path', '/org/freedesktop/Notifications', '--method'] + list(call)
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+    return result.stdout.strip() + result.stderr.strip()
+
+
+def notify(summary, timeout):
+    out = user_gdbus('org.freedesktop.Notifications.Notify', 'oqa', '0', 'dialog-information', summary,
+                     'openQA dismissal check', "['default', 'Open']", '{}', str(timeout))
+    m = re.search(r'\(uint32 (\d+),\)', out)
+    print(m.group(1) if m else 'none ' + out)
 
 
 def notification_place():
@@ -215,6 +234,10 @@ def main(argv):
         mouse_drag(int(args[0]), int(args[1]))
     elif cmd == 'slider-result':
         slider_result(args[0])
+    elif cmd == 'notify':
+        notify(args[0], int(args[1]))
+    elif cmd == 'close-notification':
+        print(user_gdbus('org.freedesktop.Notifications.CloseNotification', args[0]))
     elif cmd == 'notification-place':
         notification_place()
     else:
