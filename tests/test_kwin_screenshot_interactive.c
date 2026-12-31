@@ -21,6 +21,9 @@
 #include <wayland-server-core.h>
 #include <wlr/render/pixman.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/util/log.h>
+
+#include "caller_identity.h"
 
 #include "kwin_screenshot.h"
 
@@ -326,6 +329,10 @@ static void write_helper(char *path, size_t size) {
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     atexit(stop_bus); // a failed REQUIRE must not leave the bus daemon holding the test's output open
+    wlr_log_init(WLR_DEBUG, NULL); // the service says why it refuses a caller
+    struct caller_identity me;
+    REQUIRE(caller_identity_from_pid(getpid(), (uint32_t)getuid(), &me));
+    fprintf(stderr, "test identity: uid=%u euid=%u exe=%s\n", (unsigned)getuid(), (unsigned)geteuid(), me.exe);
     REQUIRE(mkdtemp(dir));
     setenv("SHOT_TEST_DIR", dir, 1);
     char address[1024];
