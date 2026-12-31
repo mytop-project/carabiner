@@ -127,4 +127,35 @@ struct window_rules_decision {
 void window_rules_evaluate(const struct window_rules *rules, const struct window_rule_subject *subject, bool initial,
     struct window_rules_decision *out);
 
+// Lifecycle (tracker #1040, item 02): what KWin writes back to kwinrulesrc as windows come and go.
+
+// True when an enabled rule matches on the title, so a title change calls for evaluating again (Rules::matchTitle).
+bool window_rules_match_titles(const struct window_rules *rules);
+// True when any rule has a setting with this policy.
+bool window_rules_have_policy(const struct window_rules *rules, enum window_rule_policy policy);
+
+// What a window is like now, for Remember settings (Rules::update).
+struct window_rule_state {
+    bool has_position;      // false: not stored (fullscreen, maximized, or unknown)
+    int x, y;
+    bool has_size;
+    int width, height;
+    int screen;             // KWin's screen number, or -1 when unknown
+    bool maximize_horizontal, maximize_vertical, minimize, fullscreen;
+    bool above, below, skip_taskbar, no_border;
+    const char *desktops;   // comma-separated desktop ids, or NULL when unknown
+};
+
+// Rules::update: every matching rule's Remember settings take the window's current values. Returns the new
+// kwinrulesrc text (free it), or NULL when nothing changed. Other lines are kept as they are.
+char *window_rules_remember(const char *text, const struct window_rules *rules,
+    const struct window_rule_subject *subject, const struct window_rule_state *state);
+
+// RuleBook::discardUsed after rules acted on a window: ApplyNow settings of matching rules become Unused (the key is
+// removed, as KConfig writes a default), and with `withdrawn` (the window closed) ForceTemporarily settings too. A
+// rule this leaves with no setting at all is removed, with its id, from [General]. Returns the new text (free it), or
+// NULL when nothing changed.
+char *window_rules_discard_used(const char *text, const struct window_rules *rules,
+    const struct window_rule_subject *subject, bool withdrawn);
+
 #endif

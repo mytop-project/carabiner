@@ -279,3 +279,242 @@ void window_rules_evaluate(const struct window_rules *rules, const struct window
         }
     }
 }
+
+// Lifecycle: Remember and discarding used settings (tracker #1040, item 02).
+
+struct rule_setting {
+    const char *key; // the value's key; its policy is key + "rule"
+    enum window_rule_policy policy;
+};
+
+static size_t rule_settings(const struct window_rule *rule, struct rule_setting *out) {
+    size_t n = 0;
+    out[n++] = (struct rule_setting){"position", rule->position.policy};
+    out[n++] = (struct rule_setting){"size", rule->size.policy};
+    out[n++] = (struct rule_setting){"minsize", rule->minsize.policy};
+    out[n++] = (struct rule_setting){"maxsize", rule->maxsize.policy};
+    out[n++] = (struct rule_setting){"screen", rule->screen.policy};
+    out[n++] = (struct rule_setting){"maximizehoriz", rule->maximize_horizontal.policy};
+    out[n++] = (struct rule_setting){"maximizevert", rule->maximize_vertical.policy};
+    out[n++] = (struct rule_setting){"minimize", rule->minimize.policy};
+    out[n++] = (struct rule_setting){"fullscreen", rule->fullscreen.policy};
+    out[n++] = (struct rule_setting){"above", rule->above.policy};
+    out[n++] = (struct rule_setting){"below", rule->below.policy};
+    out[n++] = (struct rule_setting){"skiptaskbar", rule->skip_taskbar.policy};
+    out[n++] = (struct rule_setting){"skippager", rule->skip_pager.policy};
+    out[n++] = (struct rule_setting){"skipswitcher", rule->skip_switcher.policy};
+    out[n++] = (struct rule_setting){"noborder", rule->no_border.policy};
+    out[n++] = (struct rule_setting){"acceptfocus", rule->accept_focus.policy};
+    out[n++] = (struct rule_setting){"closeable", rule->closeable.policy};
+    out[n++] = (struct rule_setting){"desktops", rule->desktops_policy};
+    return n;
+}
+
+// Replaces *text with `next` (which may be NULL when memory ran out) and notes a change.
+static bool take(char **text, char *next, bool *changed) {
+    if (!next) return false;
+    free(*text);
+    *text = next;
+    *changed = true;
+    return true;
+}
+
+static bool set_value(char **text, const char *group, const char *key, const char *value, bool *changed) {
+    char current[WINDOW_RULE_TEXT_MAX];
+    if (kconfig_text_value(*text, group, key, current, sizeof(current)) && !strcmp(current, value)) return true;
+    return take(text, kconfig_text_with_value(*text, group, key, value), changed);
+}
+
+static bool remember_bool(char **text, const struct window_rule *rule, const char *key, enum window_rule_policy policy,
+        bool value, bool *changed) {
+    if (policy != WINDOW_RULE_REMEMBER) return true;
+    return set_value(text, rule->id, key, value ? "true" : "false", changed);
+}
+
+char *window_rules_remember(const char *text, const struct window_rules *rules,
+        const struct window_rule_subject *subject, const struct window_rule_state *state) {
+    if (!rules || !subject || !state) return NULL;
+    char *out = strdup(text ? text : "");
+    if (!out) return NULL;
+    bool changed = false, ok = true;
+    for (size_t i = 0; i < rules->count && ok; i++) {
+        const struct window_rule *rule = &rules->rules[i];
+        if (!window_rule_matches(rule, subject)) continue;
+        char value[WINDOW_RULE_TEXT_MAX];
+        if (rule->position.policy == WINDOW_RULE_REMEMBER && state->has_position) {
+            snprintf(value, sizeof(value), "%d,%d", state->x, state->y);
+            ok = set_value(&out, rule->id, "position", value, &changed);
+        }
+        if (ok && rule->size.policy == WINDOW_RULE_REMEMBER && state->has_size && state->width > 0
+                && state->height > 0) {
+            snprintf(value, sizeof(value), "%d,%d", state->width, state->height);
+            ok = set_value(&out, rule->id, "size", value, &changed);
+        }
+        if (ok && rule->screen.policy == WINDOW_RULE_REMEMBER && state->screen >= 0) {
+            snprintf(value, sizeof(value), "%d", state->screen);
+            ok = set_value(&out, rule->id, "screen", value, &changed);
+        }
+        if (ok && rule->desktops_policy == WINDOW_RULE_REMEMBER && state->desktops) {
+            ok = set_value(&out, rule->id, "desktops", state->desktops, &changed);
+        }
+        ok = ok && remember_bool(&out, rule, "maximizehoriz", rule->maximize_horizontal.policy,
+            state->maximize_horizontal, &changed);
+        ok = ok && remember_bool(&out, rule, "maximizevert", rule->maximize_vertical.policy,
+            state->maximize_vertical, &changed);
+        ok = ok && remember_bool(&out, rule, "minimize", rule->minimize.policy, state->minimize, &changed);
+        ok = ok && remember_bool(&out, rule, "fullscreen", rule->fullscreen.policy, state->fullscreen, &changed);
+        ok = ok && remember_bool(&out, rule, "above", rule->above.policy, state->above, &changed);
+        ok = ok && remember_bool(&out, rule, "below", rule->below.policy, state->below, &changed);
+        ok = ok && remember_bool(&out, rule, "skiptaskbar", rule->skip_taskbar.policy, state->skip_taskbar, &changed);
+        ok = ok && remember_bool(&out, rule, "noborder", rule->no_border.policy, state->no_border, &changed);
+    }
+    if (!ok || !changed) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+// True when `line` (no newline) is a group header; `name` gets what is inside the first brackets.
+static bool group_header(const char *line, size_t length, char *name, size_t size) {
+    while (length && (*line == ' ' || *line == '\t')) {
+        line++;
+        length--;
+    }
+    if (length < 2 || line[0] != '[') return false;
+    const char *close = memchr(line, ']', length);
+    if (!close) return false;
+    const size_t n = (size_t)(close - line - 1);
+    if (n >= size) return false;
+    memcpy(name, line + 1, n);
+    name[n] = '\0';
+    // Nested groups ("[A][B]") are other groups.
+    return (size_t)(close - line) + 1 == length || close[1] != '[';
+}
+
+// True when `group` in `text` still holds any "...rule" key with a policy other than Unused, including settings this
+// module does not read (opacity, shortcut, ...), so such a rule is never dropped.
+static bool group_has_setting(const char *text, const char *group) {
+    bool inside = false;
+    for (const char *line = text; line && *line;) {
+        const char *end = strchr(line, '\n');
+        const size_t length = end ? (size_t)(end - line) : strlen(line);
+        char name[128];
+        if (group_header(line, length, name, sizeof(name))) {
+            inside = !strcmp(name, group);
+        } else if (inside) {
+            const char *equals = memchr(line, '=', length);
+            if (equals) {
+                size_t key_length = (size_t)(equals - line);
+                const char *bracket = memchr(line, '[', key_length);
+                if (bracket) key_length = (size_t)(bracket - line);
+                while (key_length && line[key_length - 1] == ' ') key_length--;
+                if (key_length > 4 && !strncmp(line + key_length - 4, "rule", 4)) {
+                    const long policy = strtol(equals + 1, NULL, 10);
+                    if (policy != WINDOW_RULE_UNUSED) return true;
+                }
+            }
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+// `text` without the lines of `group` (its header up to the next header).
+static char *without_group(const char *text, const char *group) {
+    const size_t total = strlen(text);
+    char *out = malloc(total + 1);
+    if (!out) return NULL;
+    size_t used = 0;
+    bool inside = false;
+    for (const char *line = text; *line;) {
+        const char *end = strchr(line, '\n');
+        const size_t length = end ? (size_t)(end - line) + 1 : strlen(line);
+        char name[128];
+        if (group_header(line, end ? length - 1 : length, name, sizeof(name))) inside = !strcmp(name, group);
+        if (!inside) {
+            memcpy(out + used, line, length);
+            used += length;
+        }
+        line += length;
+    }
+    out[used] = '\0';
+    return out;
+}
+
+// Removes rule `id` from the file and from [General] rules= (written in the current list form) and count=.
+static bool drop_rule(char **text, const struct window_rules *rules, const bool *dropped, bool *changed) {
+    char list[8192] = "";
+    size_t used = 0, count = 0;
+    for (size_t i = 0; i < rules->count; i++) {
+        if (dropped[i]) {
+            if (!take(text, without_group(*text, rules->rules[i].id), changed)) return false;
+            continue;
+        }
+        const int n = snprintf(list + used, sizeof(list) - used, "%s%s", count ? "," : "", rules->rules[i].id);
+        if (n < 0 || (size_t)n >= sizeof(list) - used) return false;
+        used += (size_t)n;
+        count++;
+    }
+    char number[32];
+    snprintf(number, sizeof(number), "%zu", count);
+    return set_value(text, "General", "rules", list, changed) && set_value(text, "General", "count", number, changed);
+}
+
+char *window_rules_discard_used(const char *text, const struct window_rules *rules,
+        const struct window_rule_subject *subject, bool withdrawn) {
+    if (!rules || !subject || rules->count == 0) return NULL;
+    char *out = strdup(text ? text : "");
+    bool *dropped = calloc(rules->count, sizeof(*dropped));
+    if (!out || !dropped) {
+        free(out);
+        free(dropped);
+        return NULL;
+    }
+    bool changed = false, ok = true, any_dropped = false;
+    for (size_t i = 0; i < rules->count && ok; i++) {
+        const struct window_rule *rule = &rules->rules[i];
+        if (!window_rule_matches(rule, subject)) continue;
+        struct rule_setting settings[32];
+        const size_t count = rule_settings(rule, settings);
+        bool rule_changed = false;
+        for (size_t s = 0; s < count && ok; s++) {
+            const bool used_up = settings[s].policy == WINDOW_RULE_APPLY_NOW
+                || (withdrawn && settings[s].policy == WINDOW_RULE_FORCE_TEMPORARILY);
+            if (!used_up) continue;
+            char key[64];
+            snprintf(key, sizeof(key), "%srule", settings[s].key);
+            ok = take(&out, kconfig_text_without_value(out, rule->id, key), &changed);
+            rule_changed = true;
+        }
+        if (ok && rule_changed && !group_has_setting(out, rule->id)) {
+            dropped[i] = true;
+            any_dropped = true;
+        }
+    }
+    if (ok && any_dropped) ok = drop_rule(&out, rules, dropped, &changed);
+    free(dropped);
+    if (!ok || !changed) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+bool window_rules_match_titles(const struct window_rules *rules) {
+    for (size_t i = 0; rules && i < rules->count; i++) {
+        if (rules->rules[i].enabled && rules->rules[i].title_match != WINDOW_MATCH_UNIMPORTANT) return true;
+    }
+    return false;
+}
+
+bool window_rules_have_policy(const struct window_rules *rules, enum window_rule_policy policy) {
+    for (size_t i = 0; rules && i < rules->count; i++) {
+        struct rule_setting settings[32];
+        const size_t count = rule_settings(&rules->rules[i], settings);
+        for (size_t s = 0; s < count; s++) {
+            if (settings[s].policy == policy) return true;
+        }
+    }
+    return false;
+}

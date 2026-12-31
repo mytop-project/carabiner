@@ -1173,6 +1173,8 @@ static void prompt_press(struct server *server, double lx, double ly);
 static int prompt_timer_tick(void *data);
 static bool shot_pick_up(const struct server *server);
 static void shot_pick_abort(struct server *server);
+static void apply_window_rules(struct window *window, bool initial);
+static void remember_window_rules(struct window *window, bool closing);
 static void shot_pick_pointer(struct server *server);
 static void shot_pick_press(struct server *server, uint32_t button, bool pressed);
 static void shot_pick_touch(struct server *server, double lx, double ly);
@@ -1277,6 +1279,13 @@ static void layout_changed(struct wl_listener *listener, void *data) {
     recover_floating_windows(server);
     sync_taskbar_windows(server);
     arrange_lock_surfaces(server);
+    // Screens came or went: forced positions and screens hold, so a window forced to a screen returns with it.
+    if (server->window_rules.count && !server->locked) {
+        struct window *window, *next;
+        wl_list_for_each_safe(window, next, &server->mapped_windows, mapped_link) {
+            apply_window_rules(window, false);
+        }
+    }
 }
 
 static bool lock_frames_presented(struct server *server) {
@@ -2712,12 +2721,19 @@ static void finish_window_grab(struct server *server) {
         window->resize_final_serial = wlr_xdg_toplevel_set_resizing(window->handle, false);
         window->resize_ending = true;
     }
+    const bool moved = window && !server->menu_grab;
     server->grabbed_window = NULL;
     server->resize_edges = WLR_EDGE_NONE;
     server->menu_grab = false;
 #if WLR_HAS_XWAYLAND
     server->xwayland_press_window = NULL;
 #endif
+    if (moved && window->surface->mapped && !server->locked) {
+        // A move or resize ended (Rules::update for Position and Size): Remember settings take the new place, and a
+        // forced position or screen holds, so the window goes back to it (tracker #1040, item 02).
+        remember_window_rules(window, false);
+        apply_window_rules(window, false);
+    }
 }
 
 static void minimize_window(struct window *window) {
@@ -4449,6 +4465,10 @@ static void window_title_changed(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, title_changed);
     sync_taskbar_identity(window);
     decoration_set_title(window->decoration, window->ops->get_identity(window).title);
+    // Rules::matchTitle: rules that match on the title are evaluated again when it changes.
+    if (window->surface && window->surface->mapped && window_rules_match_titles(&window->server->window_rules)) {
+        apply_window_rules(window, false);
+    }
 }
 
 static void window_app_id_changed(struct wl_listener *listener, void *data) {
@@ -4456,6 +4476,7 @@ static void window_app_id_changed(struct wl_listener *listener, void *data) {
     struct window *window = wl_container_of(listener, window, app_id_changed);
     sync_taskbar_identity(window);
     decoration_set_app_id(window->decoration, window->ops->get_identity(window).app_id);
+    if (window->surface && window->surface->mapped) apply_window_rules(window, false);
 }
 
 static void sync_taskbar_output(struct window *window) {
@@ -5500,6 +5521,76 @@ static window_desktop_set rule_desktops(struct server *server, const char *ids) 
     return desktops;
 }
 
+static struct window_rule_subject window_rule_subject_for(const struct window *window,
+        const struct window_identity *identity) {
+    return (struct window_rule_subject){
+        .resource_class = identity->app_id, .resource_name = identity->app_id, .title = identity->title,
+        .type_mask = window->handle && window->handle->parent ? WINDOW_TYPE_DIALOG_MASK : WINDOW_TYPE_NORMAL_MASK,
+    };
+}
+
+// KWin's screen number for a window: the enabled output holding its centre, counted in the order used by the screen
+// rule below. -1 when it is on none.
+static int window_rule_screen(struct server *server, const struct window *window) {
+    const struct wlr_box box = window_layout_box(window);
+    const double cx = box.x + box.width / 2.0, cy = box.y + box.height / 2.0;
+    int index = 0;
+    struct output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!output->handle->enabled) continue;
+        struct wlr_box bounds;
+        wlr_output_layout_get_box(server->layout, output->handle, &bounds);
+        if (wlr_box_contains_point(&bounds, cx, cy)) return index;
+        index++;
+    }
+    return -1;
+}
+
+// Writes kwinrulesrc's new text (taking it) and reads the rules again from it at once.
+static void store_window_rules_text(struct server *server, char *text) {
+    if (!text) return;
+    char path[PATH_MAX];
+    if (kconfig_config_path("kwinrulesrc", path, sizeof(path)) && kconfig_file_write(path, text)) {
+        struct window_rules rules;
+        if (window_rules_parse(text, &rules)) {
+            window_rules_free(&server->window_rules);
+            server->window_rules = rules;
+        }
+    } else {
+        wlr_log(WLR_ERROR, "Window rules: could not write kwinrulesrc");
+    }
+    free(text);
+}
+
+// Rules::update and RuleBook::discardUsed for a window that moved, resized or is closing (`closing`).
+static void remember_window_rules(struct window *window, bool closing) {
+    struct server *server = window->server;
+    if (server->window_rules.count == 0 || !window->surface || server->locked) return;
+    const struct window_identity identity = window->ops->get_identity(window);
+    const struct window_rule_subject subject = window_rule_subject_for(window, &identity);
+    const struct wlr_box box = window_layout_box(window);
+    const bool floating = !window->fullscreen && !window->maximized && !window->tile_mode;
+    const struct window_rule_state state = {
+        .has_position = floating, .x = box.x, .y = box.y,
+        .has_size = floating, .width = box.width, .height = box.height,
+        .screen = window_rule_screen(server, window),
+        .maximize_horizontal = window->maximized, .maximize_vertical = window->maximized,
+        .minimize = window->minimized, .fullscreen = window->fullscreen,
+        .above = window->keep_above, .below = window->keep_below,
+        .skip_taskbar = window->skip_taskbar, .no_border = window->no_border,
+    };
+    char *text = read_config_text("kwinrulesrc");
+    char *remembered = window_rules_remember(text, &server->window_rules, &subject, &state);
+    char *discarded = closing ? window_rules_discard_used(remembered ? remembered : text, &server->window_rules,
+        &subject, true) : NULL;
+    free(text);
+    if (discarded) {
+        free(remembered);
+        remembered = discarded;
+    }
+    store_window_rules_text(server, remembered);
+}
+
 static void apply_window_rules(struct window *window, bool initial) {
     struct server *server = window->server;
     if (server->window_rules.count == 0) window->desktops_forced = false;
@@ -5507,10 +5598,7 @@ static void apply_window_rules(struct window *window, bool initial) {
         return;
     }
     const struct window_identity identity = window->ops->get_identity(window);
-    const struct window_rule_subject subject = {
-        .resource_class = identity.app_id, .resource_name = identity.app_id, .title = identity.title,
-        .type_mask = window->handle && window->handle->parent ? WINDOW_TYPE_DIALOG_MASK : WINDOW_TYPE_NORMAL_MASK,
-    };
+    const struct window_rule_subject subject = window_rule_subject_for(window, &identity);
     struct window_rules_decision d;
     window_rules_evaluate(&server->window_rules, &subject, initial, &d);
     if (d.screen.set && d.screen.value >= 0 && !window->fullscreen && !window->maximized && !window->tile_mode) {
@@ -5572,6 +5660,12 @@ static void apply_window_rules(struct window *window, bool initial) {
         set_window_desktops(window, rule_desktops(server, d.desktops.ids), true);
     }
     window->desktops_forced = d.desktops.set && d.desktops.force;
+    // ApplyNow acts once (RuleBook::discardUsed): the settings this window used become Unused in the file.
+    if (window_rules_have_policy(&server->window_rules, WINDOW_RULE_APPLY_NOW)) {
+        char *text = read_config_text("kwinrulesrc");
+        store_window_rules_text(server, window_rules_discard_used(text, &server->window_rules, &subject, false));
+        free(text);
+    }
 }
 
 static void map_window(struct window *window, struct window *parent_window,
@@ -5699,6 +5793,9 @@ static void xdg_window_map(struct wl_listener *listener, void *data) {
 
 static void unmap_window(struct window *window) {
     struct server *server = window->server;
+    // Before anything below clears its state: Remember settings take the window as it was, and ForceTemporarily
+    // settings end with it (tracker #1040, item 02).
+    remember_window_rules(window, true);
     if (server->keyboard_window == window) server->keyboard_window = NULL;
     window->keyboard_restore = window->keyboard_applied = (struct wlr_box){0};
     if (window_visible(window) && !window_animation_exempt(window)) {
