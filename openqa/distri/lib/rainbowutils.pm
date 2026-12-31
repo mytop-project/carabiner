@@ -53,7 +53,7 @@ sub user_unit_active ($name) {
 sub session_alive () {
     root_console();
     my $comp = compositor_name();
-    return script_run("pgrep -u tester -x $comp >/dev/null && pgrep -u tester -x plasmashell >/dev/null") == 0;
+    return script_run("pgrep -u tester -x $comp >/dev/null && pgrep -u tester -x 'lavender-shell|plasmashell' >/dev/null") == 0;
 }
 
 # One line of the machine-readable result table, kept in the guest and uploaded by the last module.

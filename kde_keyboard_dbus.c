@@ -174,7 +174,7 @@ void kde_keyboard_dbus_layout_changed(struct kde_keyboard_dbus *dbus, uint32_t i
         const char *short_name, *display_name, *long_name;
         keyboard_layouts_names(dbus->layouts, index, &short_name, &display_name, &long_name);
         const char *name = *long_name ? long_name : short_name;
-        if (sd_bus_call_method_async(dbus->bus, NULL, "org.kde.plasmashell", "/org/kde/osdService",
+        if (sd_bus_call_method_async(dbus->bus, NULL, "com.oniimediaworks.lavender-shell", "/org/kde/osdService",
                 "org.kde.osdService", "kbdLayoutChanged", NULL, NULL, "s", name) < 0) {
             wlr_log(WLR_DEBUG, "Could not ask the shell to show the keyboard layout");
         }

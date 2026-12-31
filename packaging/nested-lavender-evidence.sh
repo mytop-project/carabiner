@@ -74,8 +74,8 @@ shot empty
 stage=session
 set -x
 mytop-session --native-lavender > session.log 2>&1 &
-wait_for 300 pgrep -u "$UID" -x plasmashell
-shell=$(pgrep -nu "$UID" -x plasmashell)
+wait_for 300 pgrep -u "$UID" -x 'lavender-shell|plasmashell'
+shell=$(pgrep -nu "$UID" -x 'lavender-shell|plasmashell')
 comp=$(pgrep -nu "$UID" '^mytop-composit')
 while IFS= read -r -d '' var; do
     case $var in WAYLAND_SOCKET=*|WAYLAND_DISPLAY=*) continue ;; esac
@@ -88,8 +88,8 @@ nested+=("WAYLAND_DISPLAY=$display")
 client=(env -i "${nested[@]}")
 bus=("${client[@]}" busctl --user --timeout=5 --auto-start=no call)
 panel() {
-    kill -0 "$comp" "$shell" && grep -q "^mytop-composit" "/proc/$comp/comm" && grep -qx plasmashell "/proc/$shell/comm" &&
-        "${bus[@]}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell evaluateScript s 'print(panels().length)' | tee -a panel.log | grep -Eq '^s "[1-9][0-9]*'
+    kill -0 "$comp" "$shell" && grep -q "^mytop-composit" "/proc/$comp/comm" && grep -Eqx 'lavender-shell|plasmashell' "/proc/$shell/comm" &&
+        "${bus[@]}" com.oniimediaworks.lavender-shell /PlasmaShell org.kde.PlasmaShell evaluateScript s 'print(panels().length)' | tee -a panel.log | grep -Eq '^s "[1-9][0-9]*'
 }
 sleep 30
 shot desktop
@@ -104,7 +104,7 @@ stage=tray
 (
     set +e
     echo "== panels and their widgets"
-    "${bus[@]}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell evaluateScript s \
+    "${bus[@]}" com.oniimediaworks.lavender-shell /PlasmaShell org.kde.PlasmaShell evaluateScript s \
         'panels().forEach(p => print(p.id + ": " + p.widgets().map(w => w.type).join(", ")))'
     echo "== tray plasmoids installed"
     for d in /usr/share/plasma/plasmoids /usr/lib/lavender/share/plasma/plasmoids; do
@@ -133,7 +133,7 @@ stage=tray
     kill "$powerd" 2>/dev/null
 ) 2>&1 | tee tray.txt
 row tray info "see tray.txt"
-if "${bus[@]}" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell evaluateScript s \
+if "${bus[@]}" com.oniimediaworks.lavender-shell /PlasmaShell org.kde.PlasmaShell evaluateScript s \
     'print(panels().map(p => p.widgets().map(w => w.type).join(",")).join(";"))' | grep -q 'com\.oniimediaworks\.lavender\.taskmanager'; then
     row shell pass "panel runs Lavender's own applets (com.oniimediaworks.lavender.*)"
 else

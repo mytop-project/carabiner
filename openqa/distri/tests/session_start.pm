@@ -20,7 +20,7 @@ sub run ($self) {
     assert_script_run "mkdir -p /etc/plasmalogin.conf.d && printf '[Autologin]\\nUser=tester\\nSession=$session.desktop\\n' > /etc/plasmalogin.conf.d/zz-openqa-autologin.conf";
     assert_script_run 'systemctl restart display-manager.service', timeout => 120;
     my $comp = compositor_name();
-    my $up = script_run("( for i in \$(seq 180); do pgrep -u tester -x $comp >/dev/null && pgrep -u tester -x plasmashell >/dev/null && exit 0; sleep 1; done; exit 1 )", timeout => 240);
+    my $up = script_run("( for i in \$(seq 180); do pgrep -u tester -x $comp >/dev/null && pgrep -u tester -x 'lavender-shell|plasmashell' >/dev/null && exit 0; sleep 1; done; exit 1 )", timeout => 240);
     if ($up != 0) {
         script_run 'ps -u tester -o pid,comm,args --no-headers | cut -c1-200';
         record_row('login', 'fail', "$comp or plasmashell not running 180 s after the display manager restart");

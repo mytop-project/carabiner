@@ -34,7 +34,7 @@ sub run ($self) {
     root_console();
     my $after = hint($sid);
     my $comp = compositor_name();
-    my $alive = script_run("pgrep -u tester -x $comp >/dev/null && pgrep -u tester -x plasmashell >/dev/null") == 0;
+    my $alive = script_run("pgrep -u tester -x $comp >/dev/null && pgrep -u tester -x 'lavender-shell|plasmashell' >/dev/null") == 0;
     record_row('unlock by password', ($after eq 'no' && $alive) ? 'pass' : 'fail', "LockedHint=$after, session " . ($alive ? 'running' : 'gone'));
 }
 

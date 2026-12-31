@@ -689,7 +689,8 @@ jobs:
                 dnf -y --repofrompath="mytop-local,file://$PWD/repository" --setopt=mytop-local.gpgcheck=0 --setopt=optional_metadata_types=filelists install "$target"
               fi
               rpm -q lavender-workspace lavender-shell lavender-libkworkspace lavender-libtaskmanager
-              test -x /usr/lib/lavender/bin/plasmashell
+              test -x /usr/lib/lavender/bin/lavender-shell
+              test "$(readlink /usr/lib/lavender/bin/plasmashell)" = lavender-shell
             fi
             if test "$target" = onii-lavender-desktop; then
               rpm -q onii-lavender-desktop lavender-session rainbow-session-common onii-carabiner rainbow-environment-tools rainbow-virtd rainbow-virtd-vm
@@ -764,7 +765,8 @@ jobs:
             printf 'Non-stock session entries: %s\n' "$others"
             test "$others" = mytop-native-lavender.desktop
             test -r /usr/share/wayland-sessions/mytop-native-lavender.desktop
-            grep -Fx 'TryExec=/usr/lib/lavender/bin/plasmashell' /usr/share/wayland-sessions/mytop-native-lavender.desktop
+            if test "$BUILD_A4" = true; then shell_name=plasmashell; else shell_name=lavender-shell; fi
+            grep -Fx "TryExec=/usr/lib/lavender/bin/$shell_name" /usr/share/wayland-sessions/mytop-native-lavender.desktop
             test -x /usr/share/mytop-session/mytop-lavender-shell
             test -x /usr/share/mytop-session/mytop-lavender-launcher
             test -r /usr/share/mytop-session/mytop-lavender-env

@@ -30,7 +30,7 @@ def check(prefix, root):
     assert helper.is_file() and helper.stat().st_mode & 0o111, "missing executable user-scope helper"
     assert str(prefix / "share/mytop-session/mytop-lavender-shell") in launcher.read_text()
     assert str(prefix / "bin/mytop-session") in desktop.read_text()
-    assert str(prefix / "lib/lavender/bin/plasmashell") in desktop.read_text()
+    assert str(prefix / "lib/lavender/bin/lavender-shell") in desktop.read_text()
     block = SPEC.read_text().split("%files -n lavender-session\n", 1)[1].split("\n%files", 1)[0]
     macros = {"%{_datadir}": str(prefix / "share"), "%{_prefix}": str(prefix),
               "%{lavender_prefix}": str(prefix / "lib/lavender")}

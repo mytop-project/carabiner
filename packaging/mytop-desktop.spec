@@ -269,7 +269,7 @@ preview_entry=%{buildroot}%{_datadir}/wayland-sessions/mytop-native-lavender.des
 grep -Fx 'Exec=%{_bindir}/mytop-session --native-lavender' "$preview_entry"
 grep -Fx 'Name=Lavender (Preview)' "$preview_entry"
 grep -Fx 'Icon=mytop-preview' "$preview_entry"
-grep -Fx 'TryExec=%{lavender_prefix}/bin/plasmashell' "$preview_entry"
+grep -Fx 'TryExec=%{lavender_prefix}/bin/lavender-shell' "$preview_entry"
 grep -Fx 'DesktopNames=Mytop-Lavender;Mytop;KDE;' "$preview_entry"
 test -x %{buildroot}%{_bindir}/mytop-session
 test -x %{buildroot}%{_bindir}/mytop-compositor

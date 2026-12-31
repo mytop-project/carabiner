@@ -38,7 +38,7 @@ sub log_out ($vt) {
         # and the compositor ends the session when the shell exits cleanly. plasmashell quits the same way on
         # SIGTERM ("Quit on SIGTERM to properly save state"), which avoids driving the dialog blind.
         root_console();
-        script_run 'pkill -TERM -u tester -x plasmashell';
+        script_run q{pkill -TERM -u tester -x 'lavender-shell|plasmashell'};
     }
     root_console();
     return script_run("( for i in \$(seq 60); do pgrep -u tester -x $comp >/dev/null || exit 0; sleep 1; done; exit 1 )", timeout => 90) == 0;
@@ -48,7 +48,7 @@ sub log_in () {
     root_console();
     assert_script_run 'systemctl restart display-manager.service', timeout => 120;
     my $comp = compositor_name();
-    my $up = script_run("( for i in \$(seq 180); do pgrep -u tester -x $comp >/dev/null && pgrep -u tester -x plasmashell >/dev/null && exit 0; sleep 1; done; exit 1 )", timeout => 240) == 0;
+    my $up = script_run("( for i in \$(seq 180); do pgrep -u tester -x $comp >/dev/null && pgrep -u tester -x 'lavender-shell|plasmashell' >/dev/null && exit 0; sleep 1; done; exit 1 )", timeout => 240) == 0;
     sleep 40 if $up;
     return $up;
 }

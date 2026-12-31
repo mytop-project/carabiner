@@ -230,7 +230,10 @@ case "${1:-}" in
             exit 1
         fi
         if [ "$desktop_mode" = --native-lavender ]; then
-            lavender_shell=$lavender_prefix/bin/plasmashell
+            # The shell's own name since tracker #1036; bin/plasmashell is its short-term alias,
+            # and the only name an older lavender-workspace installs.
+            lavender_shell=$lavender_prefix/bin/lavender-shell
+            [ -x "$lavender_shell" ] || lavender_shell=$lavender_prefix/bin/plasmashell
             desktop_session="@MYTOP_SESSION_DATADIR@/mytop-lavender-shell"
             if [ ! -x "$desktop_session" ]; then
                 printf 'Reinstall the Mytop session package to launch %s.\n' "$preview_name" >&2

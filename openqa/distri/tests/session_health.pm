@@ -13,7 +13,7 @@ sub run ($self) {
     root_console();
     my $comp = compositor_name();
     check('compositor running', "pgrep -u tester -x $comp", $comp);
-    check('shell running', 'pgrep -u tester -x plasmashell', 'plasmashell');
+    check('shell running', q{pgrep -u tester -x 'lavender-shell|plasmashell'}, 'lavender-shell');
     check('login bus up', 'busctl --user -M tester@ list --no-legend >/dev/null', 'busctl on the user bus');
     check('desktop portal active', 'systemctl --user -M tester@ is-active -q xdg-desktop-portal.service', 'xdg-desktop-portal.service');
     check('graphical-session.target active', 'systemctl --user -M tester@ is-active -q graphical-session.target', '');

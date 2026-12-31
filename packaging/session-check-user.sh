@@ -74,8 +74,8 @@ export WLR_RENDERER=pixman
 mytop-session --native-lavender >"$out/session.log" 2>&1 &
 session_pid=$!
 shell_pid=
-if wait_for 300 pgrep -u "$me" -f '/usr/lib/lavender/bin/plasmashell'; then
-  shell_pid=$(pgrep -u "$me" -n -f '/usr/lib/lavender/bin/plasmashell')
+if wait_for 300 pgrep -u "$me" -x 'lavender-shell|plasmashell'; then
+  shell_pid=$(pgrep -u "$me" -n -x 'lavender-shell|plasmashell')
 fi
 # The kernel keeps 15 characters of a process name: mytop-compositor reads as mytop-composito.
 compositor_pid=$(pgrep -u "$me" -n '^mytop-composit' || true)
