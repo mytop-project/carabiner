@@ -1810,7 +1810,11 @@ static void setups_reconcile(struct server *server) {
         "the connected displays change");
 }
 
-nst bool remember = server->setups_idle_remember;
+static void setups_idle_run(void *data) {
+    struct server *server = data;
+    server->setups_idle = NULL;
+    const bool reconcile = server->setups_idle_reconcile;
+    const bool remember = server->setups_idle_remember;
     server->setups_idle_reconcile = server->setups_idle_remember = false;
     if (reconcile) {
         setups_reconcile(server);
