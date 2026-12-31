@@ -97,7 +97,7 @@ Don't enable both identifiers at the same time.
 The metapackage installs the matching Lavender session and Workspace,
 Carabiner (`onii-carabiner`), and Rainbow's shared session files
 (`rainbow-session-common`). It includes the native Rainbow Environment
-Manager (`lavender-containers`) and `rainbow-virtd` with its libvirt
+Manager (`rainbow-environment-manager`) and `rainbow-virtd` with its libvirt
 QEMU support (`rainbow-virtd-vm`). The same desktop ID opens the Qt window
 in Lavender. Choose **Open legacy environment controls** for the dialog UI
 from `rainbow-environment-tools`. Other sessions retain their system entry.

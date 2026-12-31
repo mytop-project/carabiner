@@ -3,14 +3,14 @@
 set -euo pipefail
 mkdir -p proof
 cp repository/source-revisions.txt proof/
-rpm -q onii-lavender-desktop lavender-session lavender-containers rainbow-environment-tools rainbow-virtd rainbow-virtd-vm qt6-qtbase qt6-qtdeclarative | tee proof/installed.txt
-rpm -qR onii-lavender-desktop lavender-containers > proof/requires.txt
-rpm -V lavender-containers rainbow-environment-tools
+rpm -q onii-lavender-desktop lavender-session rainbow-environment-manager rainbow-environment-tools rainbow-virtd rainbow-virtd-vm qt6-qtbase qt6-qtdeclarative | tee proof/installed.txt
+rpm -qR onii-lavender-desktop rainbow-environment-manager > proof/requires.txt
+rpm -V rainbow-environment-manager rainbow-environment-tools
 
 entry=mytop-containers.desktop
 private=/usr/lib/lavender/share/applications/$entry
 system=/usr/share/applications/$entry
-test "$(rpm -qf --qf '%{NAME}' "$private")" = lavender-containers
+test "$(rpm -qf --qf '%{NAME}' "$private")" = rainbow-environment-manager
 test "$(rpm -qf --qf '%{NAME}' "$system")" = rainbow-environment-tools
 grep -Fx 'Exec=/usr/bin/rainbow-environment-manager' "$private"
 grep -Fx 'Exec=/usr/bin/mytop-containers --legacy' "$private"
@@ -19,7 +19,18 @@ test -x /usr/bin/mytop-containers
 test -x /usr/libexec/rainbow-environment-manager-legacy
 grep -Fx 'Exec=/usr/bin/mytop-containers --legacy' "$system"
 
-dnf -y install xorg-x11-server-Xvfb xorg-x11-xauth dbus-daemon xdotool python3-gobject python3-pillow dejavu-sans-fonts
+# Check the packaged session provider and graphical console before adding test dependencies.
+test -x /usr/bin/mytop-view-compartment
+test -x /usr/bin/qemu-system-x86_64 || test -x /usr/bin/qemu-kvm || test -x /usr/libexec/qemu-kvm
+/usr/bin/python3 -I - <<'PYTHON'
+import gi
+import libvirt
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkVnc", "2.0")
+from gi.repository import Gtk, GtkVnc
+PYTHON
+
+dnf -y install xorg-x11-server-Xvfb xorg-x11-xauth dbus-daemon xdotool python3-pillow dejavu-sans-fonts
 export HOME="$(mktemp -d)" XDG_RUNTIME_DIR="$(mktemp -d)"
 unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_DATA_DIRS
 
@@ -37,10 +48,12 @@ print(manager.get_id(), manager.get_executable())
 assert manager.get_id() == "mytop-containers.desktop"
 assert manager.get_executable() == "/usr/bin/rainbow-environment-manager"
 CHECK
-timeout 60 dbus-run-session -- xvfb-run -a python3 controls/lavender-containers/tests/installed-manager.py 2>&1 | tee proof/launcher.log
+# The pinned fixture still looks for the former Environments window title.
+sed 's/\^Environments\$/^Rainbow Environment Manager$/' controls/lavender-containers/tests/installed-manager.py > "$HOME/manager.py"
+timeout 60 dbus-run-session -- xvfb-run -a python3 "$HOME/manager.py" 2>&1 | tee proof/launcher.log
 cat > "$HOME/manager-stock.py" <<'PYTHON'
 from pathlib import Path
-pinned = Path("controls/lavender-containers/tests/installed-manager.py").read_text()
+pinned = Path.home().joinpath("manager.py").read_text()
 private = 'assert app.get_filename() == "/usr/lib/lavender/share/applications/mytop-containers.desktop"'
 target = 'assert app.get_executable() == "/usr/bin/rainbow-environment-manager"'
 binary = 'assert os.readlink(f"/proc/{pid}/exe") == app.get_executable()'

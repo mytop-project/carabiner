@@ -143,9 +143,14 @@ Requires:       dolphin
 Requires:       kscreen
 Requires:       plasma-nm
 Requires:       powerdevil
-Requires:       lavender-containers = 0.1.1-%{release}
+Requires:       rainbow-environment-manager = 0.2.0-%{release}
 Requires:       rainbow-virtd = 0.2-%{release}
 Requires:       rainbow-virtd-vm = 0.2-%{release}
+Requires:       qemu-kvm
+# The VM RPM only recommends the graphical console dependencies.
+Requires:       gtk3
+Requires:       gtk-vnc2
+Requires:       python3-gobject
 Requires:       onii-atl = %{lavender_atl_version_release}
 Requires:       onii-lavender-settings >= %{lavender_desktop_plasma}
 Requires:       onii-lavender-power >= %{lavender_desktop_plasma}

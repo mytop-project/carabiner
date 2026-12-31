@@ -36,7 +36,7 @@ finish() {
 }
 trap finish EXIT
 (( UID != 0 ))
-for package in onii-carabiner rainbow-session-common lavender-session onii-lavender-desktop lavender-containers; do
+for package in onii-carabiner rainbow-session-common lavender-session onii-lavender-desktop rainbow-environment-manager; do
     [[ $(rpm -q --qf '%{RELEASE}' "$package") == "$(cat release)" ]]
 done
 wait_for() {

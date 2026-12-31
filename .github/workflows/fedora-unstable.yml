@@ -189,13 +189,13 @@ jobs:
           set -euo pipefail
           . compositor/packaging/lavender-lockstep.env
           test "$(git -C controls rev-parse HEAD)" = "$LAVENDER_DESKTOP_MANAGER_REV"
-          spec=controls/packaging/lavender-containers/lavender-containers.spec
+          spec=controls/packaging/rainbow-environment-manager/rainbow-environment-manager.spec
           mapfile -t deps < <(sed -n 's/^BuildRequires:[[:space:]]*//p' "$spec")
           dnf -y install jq "${deps[@]}" "qt6-qtbase-devel-$LAVENDER_DESKTOP_QT_SERIES.*" "qt6-qtdeclarative-devel-$LAVENDER_DESKTOP_QT_SERIES.*"
           top="$RUNNER_TEMP/manager-rpmbuild"
           mkdir -p "$top/SOURCES" repository
-          git -C controls archive --prefix=lavender-containers-0.1.1/ \
-            -o "$top/SOURCES/lavender-containers-0.1.1.tar.gz" HEAD LICENSE lavender-containers
+          git -C controls archive --prefix=rainbow-environment-manager-0.2.0/ \
+            -o "$top/SOURCES/rainbow-environment-manager-0.2.0.tar.gz" HEAD LICENSE lavender-containers
           # Use the composite release and require the matching owner of the icon and legacy action.
           sed -e 's/^Release:.*/Release: %{build_release}.unstable%{?dist}/' \
               -e 's/^Requires: *rainbow-environment-tools$/Requires: rainbow-environment-tools = 0.1-%{release}/' \
@@ -203,7 +203,7 @@ jobs:
               "$spec" > "$top/manager.spec"
           release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
           rpmbuild -bb --define "_topdir $top" --define "build_release $release" "$top/manager.spec"
-          manager="$top/RPMS/x86_64/lavender-containers-0.1.1-$release.unstable.fc45.x86_64.rpm"
+          manager="$top/RPMS/x86_64/rainbow-environment-manager-0.2.0-$release.unstable.fc45.x86_64.rpm"
           rpm -qpR "$manager" > manager-requires
           grep -Fx "rainbow-environment-tools = 0.1-$release.unstable.fc45" manager-requires
           grep -F "(Qt_$LAVENDER_DESKTOP_QT_SERIES)" manager-requires
@@ -380,7 +380,7 @@ jobs:
             "$LAVENDER_DESKTOP_WORKSPACE_SOURCE" "$LAVENDER_DESKTOP_WORKSPACE_RUN" \
             "$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT" "$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" "$LAVENDER_DESKTOP_WORKSPACE_SOURCE_ARCHIVE_SHA256" \
             >> repository/source-revisions.txt
-          printf 'lavender-containers %s\n' "$LAVENDER_DESKTOP_MANAGER_REV" >> repository/source-revisions.txt
+          printf 'rainbow-environment-manager %s\n' "$LAVENDER_DESKTOP_MANAGER_REV" >> repository/source-revisions.txt
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
       - name: Include the verified Fedora 45 ATL RPM
@@ -698,10 +698,11 @@ jobs:
               rpm -q bluedevil dolphin kscreen plasma-nm powerdevil plasma-pa
               test -e /usr/share/applications/org.kde.dolphin.desktop
               release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.unstable.fc45"
-              rpm -q "lavender-containers-0.1.1-$release" "rainbow-environment-tools-0.1-$release" \
+              rpm -q "rainbow-environment-manager-0.2.0-$release" "rainbow-environment-tools-0.1-$release" \
                 "rainbow-virtd-0.2-$release" "rainbow-virtd-vm-0.2-$release"
-              rpm -q --requires "$target" | grep -Fx "lavender-containers = 0.1.1-$release"
-              rpm -V lavender-containers
+              rpm -q --requires "$target" | grep -Fx "rainbow-environment-manager = 0.2.0-$release"
+              rpm -q --requires "$target" | grep -Fx "rainbow-virtd-vm = 0.2-$release"
+              rpm -V rainbow-environment-manager
               rpm -q --requires "$target" | grep -Fx "onii-atl = $LAVENDER_ATL_VERSION_RELEASE"
               rpm -q "onii-atl-$LAVENDER_ATL_VERSION_RELEASE.x86_64"
               rpm -V onii-atl
@@ -727,7 +728,7 @@ jobs:
             rpm -Va $(cat stock-names) > verify-after || true
             diff verify-before verify-after
             packages="lavender-session onii-carabiner rainbow-session-common"
-            if test "$BUILD_A4" != true; then packages="$packages lavender-containers rainbow-environment-tools"; fi
+            if test "$BUILD_A4" != true; then packages="$packages rainbow-environment-manager rainbow-environment-tools"; fi
             rpm -ql $packages | sort -u > mytop-files
             if comm -12 stock-files mytop-files | while read -r f; do test -d "$f" || echo "$f"; done | grep .; then echo 'Lavender session files overlap stock Plasma.' >&2; exit 1; fi
             rpm -q --provides lavender-session onii-carabiner rainbow-session-common | sed 's/ .*//' | sort -u > mytop-provides
@@ -735,7 +736,7 @@ jobs:
             if test "$BUILD_A4" != true; then
               # RPM emits application() for desktop entries. Compare every named
               # provide, including application(<desktop-id>), against stock.
-              rpm -q --provides lavender-containers rainbow-environment-tools | sed 's/ .*//' | sort -u > manager-provides
+              rpm -q --provides rainbow-environment-manager rainbow-environment-tools | sed 's/ .*//' | sort -u > manager-provides
               if comm -12 stock-provides manager-provides | grep -Fvx 'application()'; then
                 echo 'Environment Manager provides a stock capability.' >&2
                 exit 1
@@ -920,7 +921,7 @@ jobs:
           printf "%s  %s\n" "$legacy_sha" /usr/libexec/rainbow-environment-manager-legacy > proof/legacy.txt
           dnf -y --repofrompath="candidate,file://$PWD/repository" --setopt=candidate.gpgcheck=0 --setopt=optional_metadata_types=filelists upgrade onii-lavender-desktop | tee proof/upgrade.log
           release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.unstable.fc45"
-          rpm -q "onii-lavender-desktop-0.1-$release" "lavender-containers-0.1.1-$release"
+          rpm -q "onii-lavender-desktop-0.1-$release" "rainbow-environment-manager-0.2.0-$release"
           sha256sum -c proof/legacy.txt
           dnf check
       - name: Verify the upgraded launcher
