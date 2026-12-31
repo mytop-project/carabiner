@@ -371,6 +371,18 @@ int main(void) {
 
     sd_bus *caller = connect_bus(address);
     buses[0] = caller;
+    {
+        // Can the service's connection ask the bus who the caller is? (diagnosis for the identity check)
+        const char *caller_name = NULL;
+        while (sd_bus_get_unique_name(caller, &caller_name) < 0) sd_bus_process(caller, NULL);
+        sd_bus_creds *creds = NULL;
+        const int r = sd_bus_get_name_creds(server_bus, caller_name, SD_BUS_CREDS_PID | SD_BUS_CREDS_UID, &creds);
+        pid_t creds_pid = 0;
+        if (r >= 0) sd_bus_creds_get_pid(creds, &creds_pid);
+        fprintf(stderr, "name creds for %s: %d (%s), pid %d, self %d\n", caller_name, r, r < 0 ? strerror(-r) : "ok",
+            (int)creds_pid, (int)getpid());
+        sd_bus_creds_unref(creds);
+    }
     char self[PATH_MAX];
     const ssize_t self_length = readlink("/proc/self/exe", self, sizeof(self) - 1);
     REQUIRE(self_length > 0);
