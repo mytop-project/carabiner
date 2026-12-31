@@ -179,7 +179,7 @@ def as_tester(cmd):
 
 def session_pids():
     out = subprocess.run(['sh', '-c', 'echo $(pgrep -u tester -x mytop-composito || pgrep -u tester -x kwin_wayland)'
-                          ' $(pgrep -u tester -x plasmashell)'], capture_output=True, text=True).stdout.split()
+                          ' $(pgrep -u tester -x "lavender-shell|plasmashell")'], capture_output=True, text=True).stdout.split()
     return ' '.join(out) or 'none'
 
 
@@ -201,7 +201,8 @@ def set_scale(scale):
     import json
     report = ['set-scale %s' % scale, 'session processes before: ' + session_pids()]
     listing = as_tester(['kscreen-doctor', '-j'])
-    report.append('kscreen-doctor -j: rc=%d stderr=%s' % (listing.returncode, listing.stderr.strip()[-400:]))
+    report.append('kscreen-doctor -j: rc=%d stdout=%s stderr=%s' % (listing.returncode, listing.stdout.strip()[:600],
+                                                                listing.stderr.strip()[-400:]))
     try:
         outputs = [o for o in json.loads(listing.stdout)['outputs'] if o.get('enabled')]
     except (ValueError, KeyError):

@@ -12,7 +12,7 @@ use Time::HiRes 'sleep';
 sub pids () {
     root_console();
     my $comp = compositor_name();
-    my $out = script_output("echo \$(pgrep -u tester -x $comp | head -1) \$(pgrep -u tester -x plasmashell | head -1); true",
+    my $out = script_output("echo \$(pgrep -u tester -x $comp | head -1) \$(pgrep -u tester -x 'lavender-shell|plasmashell' | head -1); true",
         proceed_on_failure => 1);
     my ($c, $s) = split ' ', $out;
     return ($c // '', $s // '');
