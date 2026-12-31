@@ -208,6 +208,24 @@ jobs:
           grep -Fx "rainbow-environment-tools = 0.1-$release.unstable.fc45" manager-requires
           grep -F "(Qt_$LAVENDER_DESKTOP_QT_SERIES)" manager-requires
           cp "$manager" repository/
+          # mytop-ui's Qt side (com.oniimediaworks.rainbow.ui, tracker #1034), which the manager requires as a range, built
+          # from its pinned release with the same Qt series.
+          [[ $LAVENDER_DESKTOP_RAINBOW_UI_REV =~ ^[0-9a-f]{40}$ ]]
+          git -c advice.detachedHead=false clone --quiet --branch "$LAVENDER_DESKTOP_RAINBOW_UI_TAG" --depth 1 \
+            https://github.com/mytop-project/mytop-ui "$RUNNER_TEMP/mytop-ui"
+          test "$(git -C "$RUNNER_TEMP/mytop-ui" rev-parse HEAD)" = "$LAVENDER_DESKTOP_RAINBOW_UI_REV"
+          ui_spec="$RUNNER_TEMP/mytop-ui/qt/packaging/rainbow-ui.spec"
+          ui_version="$(sed -n 's/^lib\.version=//p' "$RUNNER_TEMP/mytop-ui/gradle.properties")"
+          mapfile -t ui_deps < <(sed -n 's/^BuildRequires:[[:space:]]*//p' "$ui_spec")
+          dnf -y install "${ui_deps[@]}"
+          git -C "$RUNNER_TEMP/mytop-ui" archive --prefix="mytop-ui-$ui_version/" \
+            -o "$top/SOURCES/mytop-ui-$ui_version.tar.gz" HEAD LICENSE gradle.properties qt
+          sed -e 's/^Release:.*/Release: %{build_release}.unstable%{?dist}/' "$ui_spec" > "$top/rainbow-ui.spec"
+          rpmbuild -bb --define "_topdir $top" --define "build_release $release" "$top/rainbow-ui.spec"
+          ui_rpm="$top/RPMS/x86_64/rainbow-ui-$ui_version-$release.unstable.fc45.x86_64.rpm"
+          rpm -qpR "$ui_rpm" | grep -F "(Qt_$LAVENDER_DESKTOP_QT_SERIES)"
+          grep -F 'rainbow-ui' manager-requires
+          cp "$ui_rpm" repository/
       - name: Install A4 build dependencies
         if: needs.sources.outputs.a4 == 'true'
         env:
@@ -383,6 +401,7 @@ jobs:
             "$LAVENDER_DESKTOP_WORKSPACE_ARTIFACT" "$LAVENDER_DESKTOP_WORKSPACE_ARCHIVE_SHA256" "$LAVENDER_DESKTOP_WORKSPACE_SOURCE_ARCHIVE_SHA256" \
             >> repository/source-revisions.txt
           printf 'rainbow-environment-manager %s\n' "$LAVENDER_DESKTOP_MANAGER_REV" >> repository/source-revisions.txt
+          printf 'rainbow-ui %s %s\n' "$LAVENDER_DESKTOP_RAINBOW_UI_TAG" "$LAVENDER_DESKTOP_RAINBOW_UI_REV" >> repository/source-revisions.txt
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
       - name: Include the verified Fedora 45 ATL RPM
