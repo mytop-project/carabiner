@@ -10451,11 +10451,12 @@ static void pointer_motion(struct server *server, uint32_t time) {
     // first button press until all buttons are released. wlroots' default
     // grab does not enforce this: notify_enter on a different surface also
     // resets its held buttons. Do not let hit-testing or decorations turn a
-    // drag into a leave/tap. Explicit grabs (such as data-device DND) keep
-    // their own focus policy.
+    // drag into a leave/tap. An xdg_popup grab only limits which clients get
+    // the pointer, so the implicit grab still applies under it (a slider in
+    // a grabbed popup). Data-device DND keeps its own focus policy.
     struct wlr_seat_pointer_state *pointer = &server->seat->pointer_state;
-    if (pointer->button_count > 0 && pointer->focused_surface &&
-            !wlr_seat_pointer_has_grab(server->seat)) {
+    const bool explicit_grab = wlr_seat_pointer_has_grab(server->seat) && server->seat->drag;
+    if (pointer->button_count > 0 && pointer->focused_surface && !explicit_grab) {
         double origin_x, origin_y;
         if (surface_layout_origin(server, pointer->focused_surface, &origin_x, &origin_y)) {
             const double sx = server->cursor->x - origin_x;

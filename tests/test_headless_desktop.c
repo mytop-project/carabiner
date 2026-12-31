@@ -22,6 +22,7 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include "xdg-shell-client.h"
+#include "wlr-layer-shell-client.h"
 #include "wlr-screencopy-client.h"
 #include "wlr-virtual-pointer-client.h"
 #include "virtual-keyboard-client.h"
@@ -63,6 +64,7 @@ struct client {
     bool result_success;
     char result_name[64], result_reason[160];
     struct xdg_wm_base *shell;
+    struct zwlr_layer_shell_v1 *layer_shell;
     struct zwlr_screencopy_manager_v1 *copy;
     struct zwlr_virtual_pointer_manager_v1 *pointer;
     struct zwp_virtual_keyboard_manager_v1 *keyboard;
@@ -121,6 +123,7 @@ static void global(void *data, struct wl_registry *r, uint32_t name, const char 
         if(!c->output) c->output=output->object;
     }
     else BIND(shell, xdg_wm_base, 1);
+    else BIND(layer_shell, zwlr_layer_shell_v1, 1);
     else BIND(copy, zwlr_screencopy_manager_v1, 1);
     else BIND(pointer, zwlr_virtual_pointer_manager_v1, 1);
     else BIND(keyboard, zwp_virtual_keyboard_manager_v1, 1);
@@ -183,6 +186,7 @@ static bool pointer_held,right_held;
 static struct wl_surface *left_release_surface,*right_release_surface;
 static struct wl_surface *pointer_surface,*keyboard_surface;
 static double pointer_x,pointer_y;
+static uint32_t last_button_serial;
 static void keymap(void *data, struct wl_keyboard *k, uint32_t format,int32_t fd,uint32_t size) {
     (void)data;(void)k;(void)format;(void)size;close(fd);
 }
@@ -204,7 +208,7 @@ static void p_leave(void *d,struct wl_pointer *p,uint32_t s,struct wl_surface *s
 static void p_motion(void *d,struct wl_pointer *p,uint32_t t,wl_fixed_t x,wl_fixed_t y)
 {(void)d;(void)p;(void)t;pointer_x=wl_fixed_to_double(x);pointer_y=wl_fixed_to_double(y);if(pointer_held || right_held)held_motion++;}
 static void p_button(void *d,struct wl_pointer *p,uint32_t s,uint32_t t,uint32_t b,uint32_t state)
-{(void)d;(void)p;(void)s;(void)t;if(b==BTN_LEFT){
+{(void)d;(void)p;(void)t;last_button_serial=s;if(b==BTN_LEFT){
     pointer_held=state==WL_POINTER_BUTTON_STATE_PRESSED;
     if(pointer_held)clicks++;else {pointer_releases++;left_release_surface=pointer_surface;}
 }else if(b==BTN_RIGHT){
@@ -426,6 +430,150 @@ static void expect_held_drag(struct client *host,struct client *guest,
     puts("held pointer motion and both releases retained the originating surface; then ordinary hover switched");
 }
 
+// A grabbed xdg_popup (a slider, combo list or tray applet) must keep a held
+// drag on the popup surface, both while the pointer is over the popup and once
+// it leaves it, including over the parent toplevel of the same client.
+static bool popup_done_seen,layer_configured;
+static int32_t popup_cfg_x,popup_cfg_y;
+static uint32_t layer_cfg_width,layer_cfg_height;
+static void popup_configure(void *d,struct xdg_popup *p,int32_t x,int32_t y,int32_t w,int32_t h)
+{(void)d;(void)p;(void)w;(void)h;popup_cfg_x=x;popup_cfg_y=y;}
+static void popup_done(void *d,struct xdg_popup *p){(void)d;(void)p;popup_done_seen=true;}
+static void popup_repositioned(void *d,struct xdg_popup *p,uint32_t token){(void)d;(void)p;(void)token;}
+static const struct xdg_popup_listener popup_listener={
+    .configure=popup_configure,.popup_done=popup_done,.repositioned=popup_repositioned};
+static void layer_configure(void *d,struct zwlr_layer_surface_v1 *l,uint32_t serial,uint32_t w,uint32_t h) {
+    (void)d; layer_cfg_width=w; layer_cfg_height=h;
+    zwlr_layer_surface_v1_ack_configure(l,serial); layer_configured=true;
+}
+static void layer_closed(void *d,struct zwlr_layer_surface_v1 *l){(void)d;(void)l;}
+static const struct zwlr_layer_surface_v1_listener layer_listener={.configure=layer_configure,.closed=layer_closed};
+
+#define POPUP_X 100
+#define POPUP_Y 100
+#define POPUP_W 200
+#define POPUP_H 60
+struct popup_fixture {
+    struct wl_surface *surface;
+    struct xdg_surface *xdg;
+    struct xdg_popup *popup;
+    struct wl_buffer *content;
+    void *pixels;
+};
+
+// Moves the held pointer and requires the popup to keep receiving it, with
+// coordinates relative to the popup (negative or beyond its size when outside).
+static void held_popup_move(struct client *host,struct client *guest,struct zwlr_virtual_pointer_v1 *pointer,
+    uint32_t time,uint32_t x,uint32_t y,const struct popup_fixture *popup,const char *label) {
+    const unsigned before=held_motion;
+    const double expect_x=(double)x-POPUP_X,expect_y=(double)y-POPUP_Y;
+    zwlr_virtual_pointer_v1_motion_absolute(pointer,time,x,y,WIDTH,HEIGHT);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    if(pointer_surface!=popup->surface || !pointer_held || held_motion<=before ||
+            pointer_x<expect_x-2 || pointer_x>expect_x+2 || pointer_y<expect_y-2 || pointer_y>expect_y+2)
+        fprintf(stderr,"%s: held move to %u,%u: popup focus=%d held=%d motion=%u->%u local=%g,%g expected=%g,%g\n",
+            label,x,y,pointer_surface==popup->surface,pointer_held,before,held_motion,
+            pointer_x,pointer_y,expect_x,expect_y);
+    CHECK(pointer_surface==popup->surface && pointer_held && held_motion>before);
+    CHECK(pointer_x>=expect_x-2 && pointer_x<=expect_x+2 && pointer_y>=expect_y-2 && pointer_y<=expect_y+2);
+}
+
+// Parent is either the fullscreen toplevel's xdg_surface or a layer surface's
+// wl_surface (then layer is set and the popup is attached with get_popup).
+static void expect_popup_slider_drag(struct client *host,struct client *guest,
+    struct zwlr_virtual_pointer_v1 *pointer,struct wl_surface *parent,struct xdg_surface *parent_xdg,
+    struct zwlr_layer_surface_v1 *layer,uint32_t click_x,uint32_t click_y,uint32_t time,const char *label) {
+    // A real button press supplies the serial for xdg_popup.grab.
+    zwlr_virtual_pointer_v1_motion_absolute(pointer,time,click_x,click_y,WIDTH,HEIGHT);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    zwlr_virtual_pointer_v1_button(pointer,time+1,BTN_LEFT,WL_POINTER_BUTTON_STATE_PRESSED);
+    zwlr_virtual_pointer_v1_button(pointer,time+2,BTN_LEFT,WL_POINTER_BUTTON_STATE_RELEASED);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(pointer_surface==parent && !pointer_held && last_button_serial);
+
+    struct popup_fixture popup={0};
+    struct xdg_positioner *positioner=xdg_wm_base_create_positioner(guest->shell);
+    xdg_positioner_set_size(positioner,POPUP_W,POPUP_H);
+    xdg_positioner_set_anchor_rect(positioner,POPUP_X,POPUP_Y,1,1);
+    xdg_positioner_set_anchor(positioner,XDG_POSITIONER_ANCHOR_TOP_LEFT);
+    xdg_positioner_set_gravity(positioner,XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+    popup.surface=wl_compositor_create_surface(guest->compositor);
+    popup.xdg=xdg_wm_base_get_xdg_surface(guest->shell,popup.surface);
+    xdg_surface_add_listener(popup.xdg,&surface_listener,NULL);
+    popup.popup=xdg_surface_get_popup(popup.xdg,layer?NULL:parent_xdg,positioner);
+    xdg_popup_add_listener(popup.popup,&popup_listener,NULL);
+    if(layer) zwlr_layer_surface_v1_get_popup(layer,popup.popup);
+    xdg_popup_grab(popup.popup,guest->seat,last_button_serial);
+    xdg_positioner_destroy(positioner);
+    configured=false; popup_done_seen=false; popup_cfg_x=popup_cfg_y=-1;
+    wl_surface_commit(popup.surface);
+    while(!configured) roundtrip(guest);
+    popup.content=buffer(guest,WL_SHM_FORMAT_XRGB8888,POPUP_W,POPUP_H,POPUP_W*4,&popup.pixels);
+    for(size_t i=0;i<POPUP_W*POPUP_H;i++) ((uint32_t *)popup.pixels)[i]=0x00c0c0c0u;
+    wl_surface_attach(popup.surface,popup.content,0,0);
+    wl_surface_damage_buffer(popup.surface,0,0,POPUP_W,POPUP_H); wl_surface_commit(popup.surface);
+    roundtrip(guest); roundtrip(host); roundtrip(guest);
+    if(popup_done_seen || popup_cfg_x!=POPUP_X || popup_cfg_y!=POPUP_Y)
+        fprintf(stderr,"%s: popup setup: dismissed=%d configured position=%d,%d expected=%d,%d\n",
+            label,popup_done_seen,popup_cfg_x,popup_cfg_y,POPUP_X,POPUP_Y);
+    CHECK(!popup_done_seen && popup_cfg_x==POPUP_X && popup_cfg_y==POPUP_Y);
+
+    // Hover inside the popup, press on its slider, then drag.
+    const unsigned before_clicks=clicks,before_releases=pointer_releases;
+    zwlr_virtual_pointer_v1_motion_absolute(pointer,time+10,150,130,WIDTH,HEIGHT);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    if(pointer_surface!=popup.surface)
+        fprintf(stderr,"%s: hover over the grabbed popup did not reach it\n",label);
+    CHECK(pointer_surface==popup.surface && pointer_x>=48 && pointer_x<=52 && pointer_y>=28 && pointer_y<=32);
+    zwlr_virtual_pointer_v1_button(pointer,time+11,BTN_LEFT,WL_POINTER_BUTTON_STATE_PRESSED);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(clicks==before_clicks+1 && pointer_held && pointer_surface==popup.surface);
+    held_popup_move(host,guest,pointer,time+12,250,130,&popup,label);   // inside the popup
+    held_popup_move(host,guest,pointer,time+13,600,400,&popup,label);   // outside, over the parent
+    held_popup_move(host,guest,pointer,time+14,20,130,&popup,label);    // outside, left of the popup
+    held_popup_move(host,guest,pointer,time+15,250,130,&popup,label);   // back inside
+    zwlr_virtual_pointer_v1_button(pointer,time+16,BTN_LEFT,WL_POINTER_BUTTON_STATE_RELEASED);
+    zwlr_virtual_pointer_v1_frame(pointer);
+    roundtrip(host); roundtrip(guest);
+    CHECK(pointer_releases==before_releases+1 && !pointer_held && left_release_surface==popup.surface);
+    CHECK(!popup_done_seen);
+    fprintf(stderr,"%s: held slider drag stayed on the grabbed popup inside and outside its geometry\n",label);
+
+    xdg_popup_destroy(popup.popup); xdg_surface_destroy(popup.xdg); wl_surface_destroy(popup.surface);
+    wl_buffer_destroy(popup.content); munmap(popup.pixels,(size_t)POPUP_W*POPUP_H*4);
+    roundtrip(guest); roundtrip(host);
+}
+
+static void expect_popup_grab_drags(struct client *host,struct client *guest,
+    struct zwlr_virtual_pointer_v1 *pointer,struct wl_surface *toplevel,struct xdg_surface *toplevel_xdg) {
+    CHECK(guest->layer_shell);
+    expect_popup_slider_drag(host,guest,pointer,toplevel,toplevel_xdg,NULL,640,500,100,"xdg_popup");
+
+    struct wl_surface *surface=wl_compositor_create_surface(guest->compositor);
+    struct zwlr_layer_surface_v1 *layer=zwlr_layer_shell_v1_get_layer_surface(guest->layer_shell,
+        surface,NULL,ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,"carabiner-popup-drag");
+    zwlr_layer_surface_v1_add_listener(layer,&layer_listener,NULL);
+    zwlr_layer_surface_v1_set_anchor(layer,ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP|ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_size(layer,400,40);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(layer,ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+    layer_configured=false;
+    wl_surface_commit(surface);
+    while(!layer_configured) roundtrip(guest);
+    CHECK(layer_cfg_width==400 && layer_cfg_height==40);
+    void *pixels; struct wl_buffer *content=buffer(guest,WL_SHM_FORMAT_XRGB8888,400,40,400*4,&pixels);
+    for(size_t i=0;i<400*40;i++) ((uint32_t *)pixels)[i]=0x00404080u;
+    wl_surface_attach(surface,content,0,0); wl_surface_damage_buffer(surface,0,0,400,40); wl_surface_commit(surface);
+    roundtrip(guest); roundtrip(host); roundtrip(guest);
+    expect_popup_slider_drag(host,guest,pointer,surface,NULL,layer,200,20,200,"layer-shell popup");
+    zwlr_layer_surface_v1_destroy(layer); wl_surface_destroy(surface);
+    wl_buffer_destroy(content); munmap(pixels,400*40*4);
+    roundtrip(guest); roundtrip(host);
+}
+
 int main(int argc,char **argv) {
     CHECK((argc==2 || argc==3) && mkdtemp(runtime)); atexit(cleanup); alarm(45);
     CHECK(setenv("XDG_RUNTIME_DIR",runtime,1)==0 && setenv("HOME",runtime,1)==0 &&
@@ -522,6 +670,7 @@ int main(int argc,char **argv) {
     char received[sizeof(clipboard_text)]={0};
     CHECK(read(clipboard_pipe[0],received,sizeof(received))==(ssize_t)(sizeof(clipboard_text)-1));
     CHECK(!strcmp(received,clipboard_text)); close(clipboard_pipe[0]);
+    expect_popup_grab_drags(&host,&guest,pointer,surface,xdg);
     // Normal applications disconnect before the host withdraws its display.
     xdg_toplevel_destroy(top); xdg_surface_destroy(xdg); wl_surface_destroy(surface);
     wl_buffer_destroy(content); munmap(paint,(size_t)WIDTH*HEIGHT*4);
