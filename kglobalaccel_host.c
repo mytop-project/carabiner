@@ -67,6 +67,9 @@ int kglobalaccel_qt_combined(uint32_t keysym, uint32_t modifiers) {
 #if defined(MYTOP_HAVE_LOGIND)
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-event.h>
 #include <wlr/util/log.h>
@@ -85,6 +88,8 @@ int kglobalaccel_qt_combined(uint32_t keysym, uint32_t modifiers) {
 #define MAX_PRESSED 16
 
 // SetShortcutFlag values of the interface.
+#define FLAG_SET_PRESENT 0x2u
+#define FLAG_NO_AUTOLOADING 0x4u
 #define FLAG_IS_DEFAULT 0x8u
 
 struct action {
@@ -93,7 +98,8 @@ struct action {
     size_t key_count;
     int *defaults;
     size_t default_count;
-    bool inactive;
+    bool inactive;  // its program is not running (setInactive, or loaded from the store): its keys stay reserved
+    bool fresh;     // registered, but no keys set yet (GlobalShortcut::isFresh)
     // An action the compositor answers itself (as KWin does for its own components): run instead of a signal.
     kglobalaccel_internal_fn internal;
     void *internal_data;
@@ -126,6 +132,7 @@ struct kglobalaccel_host {
     struct bus_call_log call_log;
     sd_bus_slot *call_log_slot;
     struct pending_call *pending; // guarded calls waiting for the person's answer
+    bool loading;                 // reading the store: nothing is written back meanwhile
     // Modifier-only shortcuts, as kglobalacceld's GlobalShortcutsRegistry::keyEvent: the state and the
     // modifiers (Qt bits) of a press that so far had no other key, button or scroll.
     enum { MODIFIER_NORMAL, MODIFIER_PRESSING, MODIFIER_RELEASING } modifier_state;
@@ -143,6 +150,7 @@ struct pending_call {
 
 static int guard(struct kglobalaccel_host *host, sd_bus_message *m, enum kglobalaccel_guarded what,
     const char *detail);
+static void store_save(struct kglobalaccel_host *host);
 
 #define QT_MODIFIER_MASK ((int)0xfe000000u)
 #define QT_KEY_SHIFT 0x01000020
@@ -308,6 +316,7 @@ static struct action *ensure_action(struct kglobalaccel_host *host, struct compo
     component->actions = grown;
     action->unique = strdup(unique);
     action->friendly = strdup(friendly && *friendly ? friendly : unique);
+    action->fresh = true;
     if (!action->unique || !action->friendly) {
         free_action(action);
         return NULL;
@@ -475,7 +484,8 @@ static bool key_taken_by_other(const struct kglobalaccel_host *host, int key, co
     for (size_t c = 0; c < host->component_count; c++) {
         for (size_t a = 0; a < host->components[c]->action_count; a++) {
             const struct action *other = host->components[c]->actions[a];
-            if (other == self || other->inactive) continue;
+            // A program that is not running keeps its keys (GlobalShortcutsRegistry::getShortcutByKey).
+            if (other == self) continue;
             for (size_t k = 0; k < other->key_count; k++) {
                 if (other->keys[k] == key) return true;
             }
@@ -509,11 +519,34 @@ static size_t apply_keys(struct kglobalaccel_host *host, struct action *action, 
     for (size_t i = 0; i < count; i++) {
         bool duplicate = false;
         for (size_t j = 0; j < kept; j++) duplicate = duplicate || keys[j] == keys[i];
-        if (!keys[i] || duplicate || key_taken_by_other(host, keys[i], action)) continue;
+        if (!keys[i] || duplicate) continue;
+        if (key_taken_by_other(host, keys[i], action)) {
+            // The caller learns it from the keys in the reply (and the owner from yourShortcutGotChanged); the log
+            // says who holds the key.
+            const struct component *owner = NULL;
+            const struct action *holder = NULL;
+            for (size_t c = 0; c < host->component_count && !holder; c++) {
+                for (size_t a = 0; a < host->components[c]->action_count && !holder; a++) {
+                    const struct action *other = host->components[c]->actions[a];
+                    for (size_t k = 0; other != action && k < other->key_count; k++) {
+                        if (other->keys[k] == keys[i]) {
+                            owner = host->components[c];
+                            holder = other;
+                            break;
+                        }
+                    }
+                }
+            }
+            wlr_log(WLR_INFO, "Shortcut host: key 0x%x for %s is held by %s/%s%s", (unsigned)keys[i], action->unique,
+                owner ? owner->unique : "?", holder ? holder->unique : "?",
+                holder && holder->inactive ? " (not running)" : "");
+            continue;
+        }
         keys[kept++] = keys[i];
     }
     if (replace_list(&action->keys, &action->key_count, keys, kept)) {
         action->inactive = false;
+        action->fresh = false;
     } else {
         kept = 0;
     }
@@ -555,6 +588,7 @@ static int method_unregister_id(sd_bus_message *m, void *userdata, sd_bus_error 
                     (component->action_count - i - 1) * sizeof(*component->actions));
                 component->action_count--;
                 host->total_actions--;
+                store_save(host);
                 break;
             }
         }
@@ -579,6 +613,7 @@ static int method_unregister_pair(sd_bus_message *m, void *userdata, sd_bus_erro
                 component->action_count--;
                 host->total_actions--;
                 removed = true;
+                store_save(host);
                 break;
             }
         }
@@ -603,10 +638,21 @@ static int set_shortcut(sd_bus_message *m, void *userdata, bool legacy) {
     }
     struct component *component = ensure_component(host, id.part[0], id.part[2]);
     struct action *action = component ? ensure_action(host, component, id.part[1], id.part[3]) : NULL;
-    size_t kept = action ? apply_keys(host, action, keys, count, flags) : 0;
+    const int *answer = keys;
+    size_t kept = 0;
+    if (action && !(flags & FLAG_IS_DEFAULT) && !(flags & FLAG_NO_AUTOLOADING) && !action->fresh) {
+        // Autoloading (KGlobalAccelD::setShortcut): an action that already has keys keeps them, so a program starting
+        // again never puts its own defaults back over what the person chose. The reply carries the keys it has.
+        if (flags & FLAG_SET_PRESENT) action->inactive = false;
+        answer = action->keys;
+        kept = action->key_count;
+    } else if (action) {
+        kept = apply_keys(host, action, keys, count, flags);
+        store_save(host);
+    }
     sd_bus_message *reply = NULL;
     r = sd_bus_message_new_method_return(m, &reply);
-    if (r >= 0) r = legacy ? append_ints(reply, keys, kept) : append_sequences(reply, keys, kept);
+    if (r >= 0) r = legacy ? append_ints(reply, answer, kept) : append_sequences(reply, answer, kept);
     if (r >= 0) r = sd_bus_send(NULL, reply, NULL);
     sd_bus_message_unref(reply);
     free_action_id(&id);
@@ -635,7 +681,21 @@ static int apply_foreign(struct kglobalaccel_host *host, sd_bus_message *m, bool
     }
     struct component *component = find_component(host, id.part[0]);
     struct action *action = component ? find_action(component, id.part[1]) : NULL;
-    if (action) apply_keys(host, action, keys, count, 0);
+    if (action) {
+        const bool was_inactive = action->inactive;
+        const size_t kept = apply_keys(host, action, keys, count, 0);
+        action->inactive = was_inactive; // a rebinding does not start the program
+        store_save(host);
+        // KGlobalAccelD::setForeignShortcut: the owner hears which keys it ended up with, refused ones left out.
+        sd_bus_message *signal = NULL;
+        int r = sd_bus_message_new_signal(host->bus, &signal, KGA_PATH, KGA_INTERFACE,
+            legacy ? "yourShortcutGotChanged" : "yourShortcutsChanged");
+        if (r >= 0) r = append_action_id(signal, component, action);
+        if (r >= 0) r = legacy ? append_ints(signal, keys, kept) : append_sequences(signal, keys, kept);
+        if (r >= 0) r = sd_bus_send(NULL, signal, NULL);
+        sd_bus_message_unref(signal);
+        if (r < 0) wlr_log(WLR_DEBUG, "Could not tell %s that its shortcut changed", component->unique);
+    }
     free_action_id(&id);
     free(keys);
     return reply_ok(m);
@@ -780,7 +840,7 @@ static int reply_owner_of_key(sd_bus_message *m, const struct kglobalaccel_host 
         const struct component *component = host->components[c];
         for (size_t a = 0; !owned && a < component->action_count; a++) {
             const struct action *action = component->actions[a];
-            for (size_t k = 0; !action->inactive && k < action->key_count; k++) {
+            for (size_t k = 0; k < action->key_count; k++) {
                 if (action->keys[k] == key) {
                     owner = component;
                     owned = action;
@@ -823,7 +883,7 @@ static bool available_for(const struct kglobalaccel_host *host, int key, const c
         if (!strcmp(component->unique, component_name)) continue;
         for (size_t a = 0; a < component->action_count; a++) {
             const struct action *action = component->actions[a];
-            for (size_t k = 0; !action->inactive && k < action->key_count; k++) {
+            for (size_t k = 0; k < action->key_count; k++) {
                 if (action->keys[k] == key) return false;
             }
         }
@@ -1028,6 +1088,7 @@ struct kglobalaccel_host *kglobalaccel_host_create_on_bus(struct wl_event_loop *
         return NULL;
     }
     bus_call_log_init(&host->call_log, KGA_SERVICE, host->bus, &host->call_log_slot);
+    store_load(host);
     host->source = wl_event_loop_add_fd(loop, sd_event_get_fd(host->event), WL_EVENT_READABLE, bus_ready, host);
     if (!host->source) {
         kglobalaccel_host_destroy(host);
@@ -1240,6 +1301,163 @@ bool kglobalaccel_host_key(struct kglobalaccel_host *host, uint32_t time_msec, u
     return false;
 }
 
+// The store (tracker #1040, item 04): keys, defaults and names of every action that has had keys set, in Lavender's own
+// file, so a rebinding survives the login and a program that is not running keeps its keys. Line form:
+//   component<TAB>unique<TAB>friendly
+//   action<TAB>unique<TAB>friendly<TAB>keys<TAB>defaults      (Qt key codes, comma-separated; "-" none; "?" not set yet)
+
+static void store_text(FILE *file, const char *text) {
+    for (const char *c = text; *c; c++) fputc(*c == '\t' || *c == '\n' || *c == '\r' ? ' ' : *c, file);
+}
+
+static void store_keys(FILE *file, const int *keys, size_t count) {
+    if (!count) fputc('-', file);
+    for (size_t i = 0; i < count; i++) fprintf(file, "%s%d", i ? "," : "", keys[i]);
+}
+
+static void store_save(struct kglobalaccel_host *host) {
+    const char *path = host->callbacks.store_path;
+    if (!path || !path[0] || host->loading) return;
+    char directory[4096], temporary[4096];
+    snprintf(directory, sizeof(directory), "%s", path);
+    char *slash = strrchr(directory, '/');
+    if (slash && slash != directory) {
+        *slash = '\0';
+        mkdir(directory, 0700);
+    }
+    snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+    const int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    FILE *file = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!file) {
+        if (fd >= 0) close(fd);
+        wlr_log(WLR_ERROR, "Could not store the global shortcuts in %s", path);
+        return;
+    }
+    fputs("# Lavender global shortcuts. Written by the compositor.\n", file);
+    for (size_t c = 0; c < host->component_count; c++) {
+        const struct component *component = host->components[c];
+        bool header = false;
+        for (size_t a = 0; a < component->action_count; a++) {
+            const struct action *action = component->actions[a];
+            if (action->fresh && !action->default_count) continue;
+            if (!header) {
+                fputs("component\t", file);
+                store_text(file, component->unique);
+                fputc('\t', file);
+                store_text(file, component->friendly);
+                fputc('\n', file);
+                header = true;
+            }
+            fputs("action\t", file);
+            store_text(file, action->unique);
+            fputc('\t', file);
+            store_text(file, action->friendly);
+            fputc('\t', file);
+            if (action->fresh) {
+                fputc('?', file); // only defaults so far: the program has not set its keys
+            } else {
+                store_keys(file, action->keys, action->key_count);
+            }
+            fputc('\t', file);
+            store_keys(file, action->defaults, action->default_count);
+            fputc('\n', file);
+        }
+    }
+    const bool written = fflush(file) == 0 && fsync(fileno(file)) == 0;
+    if (fclose(file) != 0 || !written || rename(temporary, path) != 0) {
+        unlink(temporary);
+        wlr_log(WLR_ERROR, "Could not store the global shortcuts in %s", path);
+    }
+}
+
+// Reads "1,2,3" or "-" into a new list. False for anything else.
+static bool store_parse_keys(const char *text, int **keys, size_t *count) {
+    *keys = NULL;
+    *count = 0;
+    if (!strcmp(text, "-")) return true;
+    int *list = calloc(MAX_KEYS, sizeof(*list));
+    if (!list) return false;
+    const char *p = text;
+    while (*p && *count < MAX_KEYS) {
+        char *end = NULL;
+        errno = 0;
+        const long value = strtol(p, &end, 10);
+        if (errno || end == p || value == 0 || value < INT32_MIN || value > INT32_MAX) {
+            free(list);
+            return false;
+        }
+        list[(*count)++] = (int)value;
+        p = end;
+        if (*p == ',') {
+            p++;
+        } else if (*p) {
+            free(list);
+            return false;
+        }
+    }
+    *keys = list;
+    return true;
+}
+
+static void store_load(struct kglobalaccel_host *host) {
+    const char *path = host->callbacks.store_path;
+    if (!path || !path[0]) return;
+    FILE *file = fopen(path, "re");
+    if (!file) return;
+    host->loading = true;
+    char line[4096];
+    struct component *component = NULL;
+    size_t loaded = 0;
+    while (fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\n")] = '\0';
+        char *fields[6] = {0};
+        size_t n = 0;
+        char *save = NULL;
+        for (char *field = strtok_r(line, "\t", &save); field && n < 6; field = strtok_r(NULL, "\t", &save)) {
+            fields[n++] = field;
+        }
+        if (n == 3 && !strcmp(fields[0], "component")) {
+            component = ensure_component(host, fields[1], fields[2]);
+        } else if (n == 5 && !strcmp(fields[0], "action") && component) {
+            int *keys = NULL, *defaults = NULL;
+            size_t key_count = 0, default_count = 0;
+            const bool fresh = !strcmp(fields[3], "?");
+            if ((!fresh && !store_parse_keys(fields[3], &keys, &key_count))
+                    || !store_parse_keys(fields[4], &defaults, &default_count)) {
+                free(keys);
+                continue;
+            }
+            struct action *action = ensure_action(host, component, fields[1], fields[2]);
+            if (action) {
+                replace_list(&action->keys, &action->key_count, keys, key_count);
+                replace_list(&action->defaults, &action->default_count, defaults, default_count);
+                action->fresh = fresh;
+                action->inactive = true; // until its program says it is running
+                loaded++;
+            }
+            free(keys);
+            free(defaults);
+        }
+    }
+    fclose(file);
+    host->loading = false;
+    if (loaded) wlr_log(WLR_INFO, "Shortcut host: %zu shortcut(s) kept from earlier sessions", loaded);
+}
+
+void kglobalaccel_host_release_all(struct kglobalaccel_host *host, uint32_t time_msec) {
+    if (!host) return;
+    for (size_t i = 0; i < MAX_PRESSED; i++) {
+        struct pressed *entry = &host->pressed[i];
+        if (!entry->component) continue;
+        if (!entry->internal) {
+            emit(host, entry->path, "globalShortcutReleased", entry->component, entry->action, time_msec);
+        }
+        clear_pressed(entry);
+    }
+    host->modifier_state = MODIFIER_NORMAL;
+    host->current_modifiers = 0;
+}
+
 bool kglobalaccel_host_add_internal(struct kglobalaccel_host *host, const char *component_unique,
         const char *component_friendly, const char *action_unique, const char *action_friendly,
         const int *default_keys, size_t default_count, kglobalaccel_internal_fn fn, void *data) {
@@ -1249,6 +1467,7 @@ bool kglobalaccel_host_add_internal(struct kglobalaccel_host *host, const char *
     if (!action) return false;
     action->internal = fn;
     action->internal_data = data;
+    action->inactive = false; // the compositor is always running, also when its keys came from the store
     int *defaults = default_count ? malloc(default_count * sizeof(*defaults)) : NULL;
     int *keys = default_count ? malloc(default_count * sizeof(*keys)) : NULL;
     if (default_count && (!defaults || !keys)) {
@@ -1264,12 +1483,18 @@ bool kglobalaccel_host_add_internal(struct kglobalaccel_host *host, const char *
     action->defaults = defaults;
     action->default_count = default_count;
     // KGlobalAccel::setGlobalShortcut: the defaults are the keys unless something else already holds them.
-    if (!action->key_count && default_count) apply_keys(host, action, keys, default_count, 0);
+    if (action->fresh && default_count) apply_keys(host, action, keys, default_count, 0);
     free(keys);
+    store_save(host);
     return true;
 }
 
 #else // !MYTOP_HAVE_LOGIND
+
+void kglobalaccel_host_release_all(struct kglobalaccel_host *host, uint32_t time_msec) {
+    (void)host;
+    (void)time_msec;
+}
 
 void kglobalaccel_host_cancel_modifier_only(struct kglobalaccel_host *host) {
     (void)host;

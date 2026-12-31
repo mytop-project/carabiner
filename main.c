@@ -401,6 +401,7 @@ struct server {
     struct wlr_scene_buffer *shot_pick_banner;
     struct wl_event_source *shot_pick_timer;
     char caller_rules_path[4096]; // where "Allow always" answers are kept between sessions; empty when unknown
+    char global_shortcuts_path[4096]; // where global shortcut keys are kept between sessions (tracker #1040, item 04)
     struct kwin_facade *kwin_facade;
     struct kwin_input_devices *input_devices;
     // KWin's /Effects, /Compositor and /Session objects and its screenshot service (tracker #1017, piece H).
@@ -8469,6 +8470,10 @@ static void device_destroy(struct wl_listener *listener, void *data) {
     if (device->handle->type == WLR_INPUT_DEVICE_KEYBOARD) {
         wl_list_remove(&device->key.link);
         wl_list_remove(&device->modifiers.link);
+        // A shortcut key held on this keyboard is never going to be released by it (tracker #1040, item 04).
+        const uint32_t now = (uint32_t)activity_clock_ms();
+        global_shortcuts_release_all(device->server->global_shortcuts, now);
+        kglobalaccel_host_release_all(device->server->kglobalaccel, now);
     } else if (device->handle->type == WLR_INPUT_DEVICE_TOUCH) {
         detach_touch_device(device);
     } else {
@@ -14387,10 +14392,15 @@ int main(int argc, char *argv[]) {
         }
         // Optional: without a session bus or with the name taken the session
         // simply has no D-Bus shortcut service.
+        if (!kconfig_config_path("mytop/global-shortcuts", server.global_shortcuts_path,
+                sizeof(server.global_shortcuts_path))) {
+            server.global_shortcuts_path[0] = '\0';
+        }
         const struct kglobalaccel_host_callbacks accel_callbacks = {
             .data = &server,
             .locked = global_shortcuts_locked,
             .access = accel_access,
+            .store_path = server.global_shortcuts_path[0] ? server.global_shortcuts_path : NULL,
         };
         server.caller_rules = caller_rules_create();
         server.prompt = trusted_prompt_create(server.caller_rules);

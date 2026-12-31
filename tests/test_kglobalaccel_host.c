@@ -274,6 +274,150 @@ static void test_internal_actions(void) {
     wl_event_loop_destroy(own_loop);
 }
 
+// Tracker #1040, item 04: autoloading, keys kept while a program is not running, a foreign rebinding signalled to its
+// owner, the store across a host restart, duplicates and keys released when a keyboard goes away.
+#define CTRL_S (0x04000000 | 'S')
+#define CTRL_ALT_S (0x04000000 | 0x08000000 | 'S')
+#define FLAG_SET_PRESENT 2u
+
+struct changed {
+    int count, first, kept;
+};
+
+static int on_changed(sd_bus_message *m, void *data, sd_bus_error *error) {
+    (void)error;
+    struct changed *changed = data;
+    if (sd_bus_message_skip(m, "as") < 0) return 0;
+    changed->kept = (int)read_sequences(m, &changed->first);
+    changed->count++;
+    return 0;
+}
+
+static void call_simple(const char *member, const char *component, const char *action) {
+    sd_bus_message *m = new_call(member);
+    append_id(m, component, action);
+    sd_bus_message *reply = finish_call(m, NULL);
+    REQUIRE(reply);
+    sd_bus_message_unref(reply);
+}
+
+static int get_first_key(const char *component, const char *action) {
+    sd_bus_message *m = new_call("shortcutKeys");
+    append_id(m, component, action);
+    sd_bus_message *reply = finish_call(m, NULL);
+    REQUIRE(reply);
+    int first = 0;
+    read_sequences(reply, &first);
+    sd_bus_message_unref(reply);
+    return first;
+}
+
+static struct kglobalaccel_host *start_host(const char *store, sd_bus **server_out) {
+    int pair[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+    sd_id128_t id;
+    REQUIRE(sd_id128_randomize(&id) >= 0);
+    sd_bus *server_bus = NULL;
+    REQUIRE(sd_bus_new(&server_bus) >= 0);
+    REQUIRE(sd_bus_set_fd(server_bus, pair[0], pair[0]) >= 0);
+    REQUIRE(sd_bus_set_server(server_bus, 1, id) >= 0);
+    REQUIRE(sd_bus_new(&client) >= 0);
+    REQUIRE(sd_bus_set_fd(client, pair[1], pair[1]) >= 0);
+    REQUIRE(sd_bus_start(server_bus) >= 0);
+    REQUIRE(sd_bus_start(client) >= 0);
+    const struct kglobalaccel_host_callbacks callbacks = {.locked = is_locked, .access = access_cb, .store_path = store};
+    struct kglobalaccel_host *host = kglobalaccel_host_create_on_bus(loop, server_bus, &callbacks);
+    REQUIRE(host);
+    *server_out = server_bus;
+    return host;
+}
+
+static void stop_host(struct kglobalaccel_host *host, sd_bus *server_bus) {
+    kglobalaccel_host_destroy(host);
+    sd_bus_unref(server_bus);
+    sd_bus_flush_close_unref(client);
+    client = NULL;
+}
+
+static void test_lifecycle(void) {
+    sd_bus *saved_client = client;
+    char dir[] = "/tmp/kglobalaccel-store.XXXXXX";
+    REQUIRE(mkdtemp(dir));
+    char store[sizeof(dir) + 32];
+    snprintf(store, sizeof(store), "%s/mytop/global-shortcuts", dir);
+    access_answer = KGLOBALACCEL_ALLOW;
+
+    sd_bus *server_bus = NULL;
+    struct kglobalaccel_host *host = start_host(store, &server_bus);
+    struct changed changed = {0};
+    sd_bus_slot *changed_slot = NULL, *released_slot = NULL;
+    REQUIRE(sd_bus_match_signal(client, &changed_slot, NULL, PATH, IFACE, "yourShortcutsChanged", on_changed,
+        &changed) >= 0);
+    struct signals signals = {0};
+    REQUIRE(sd_bus_match_signal(client, &released_slot, NULL, "/component/test_editor",
+        "org.kde.kglobalaccel.Component", "globalShortcutReleased", on_signal, &signals) >= 0);
+
+    // The program's first start sets its default key.
+    do_register("test.editor", "save");
+    do_register("test.editor", "save"); // twice: still one action
+    int kept = 0;
+    CHECK(set_keys("test.editor", "save", CTRL_S, FLAG_SET_PRESENT, &kept) == 1 && kept == CTRL_S);
+    // The person rebinds it in System Settings; the program hears which key it got.
+    {
+        sd_bus_message *m = new_call("setForeignShortcutKeys");
+        append_id(m, "test.editor", "save");
+        REQUIRE(sd_bus_message_append(m, "a(ai)", 2, 4, CTRL_ALT_S, 0, 0, 0, 4, CTRL_ALT_S, 0, 0, 0) >= 0);
+        sd_bus_message *reply = finish_call(m, NULL);
+        REQUIRE(reply);
+        sd_bus_message_unref(reply);
+    }
+    pump();
+    CHECK(changed.count == 1 && changed.kept == 1 && changed.first == CTRL_ALT_S); // the duplicate is dropped
+    // The program restarts: it says it stopped, starts, asks for its default again and keeps the person's key.
+    call_simple("setInactive", "test.editor", "save");
+    // Not running, its key stays its own.
+    CHECK(set_keys("other.app", "take", CTRL_ALT_S, FLAG_SET_PRESENT, &kept) == 0);
+    CHECK(!kglobalaccel_host_key(host, 10, 39, 's', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+    do_register("test.editor", "save");
+    CHECK(set_keys("test.editor", "save", CTRL_S, FLAG_SET_PRESENT, &kept) == 1 && kept == CTRL_ALT_S);
+    CHECK(!kglobalaccel_host_key(host, 11, 39, 's', KGLOBALACCEL_MOD_CTRL, true));
+    CHECK(kglobalaccel_host_key(host, 12, 39, 's', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+    CHECK(kglobalaccel_host_key(host, 13, 39, 's', 0, false));
+    // Asked without autoloading (System Settings' own setter), the key does change.
+    CHECK(set_keys("test.editor", "save", CTRL_S, FLAG_SET_PRESENT | 4u, &kept) == 1 && kept == CTRL_S);
+    CHECK(set_keys("test.editor", "save", CTRL_ALT_S, FLAG_SET_PRESENT | 4u, &kept) == 1 && kept == CTRL_ALT_S);
+    stop_host(host, server_bus);
+    sd_bus_slot_unref(changed_slot);
+    sd_bus_slot_unref(released_slot);
+
+    // The next session: the store brings the key back before the program runs.
+    host = start_host(store, &server_bus);
+    REQUIRE(sd_bus_match_signal(client, &released_slot, NULL, "/component/test_editor",
+        "org.kde.kglobalaccel.Component", "globalShortcutReleased", on_signal, &signals) >= 0);
+    CHECK(get_first_key("test.editor", "save") == CTRL_ALT_S);
+    CHECK(!kglobalaccel_host_key(host, 20, 39, 's', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+    CHECK(set_keys("other.app", "take", CTRL_ALT_S, FLAG_SET_PRESENT, &kept) == 0);
+    do_register("test.editor", "save");
+    CHECK(set_keys("test.editor", "save", CTRL_S, FLAG_SET_PRESENT, &kept) == 1 && kept == CTRL_ALT_S);
+    // A keyboard goes away with the shortcut held: the program hears the release.
+    CHECK(kglobalaccel_host_key(host, 21, 39, 's', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
+    const int released = signals.released;
+    kglobalaccel_host_release_all(host, 22);
+    pump();
+    CHECK(signals.released == released + 1 && !strcmp(signals.action, "save"));
+    CHECK(!kglobalaccel_host_key(host, 23, 39, 's', 0, false)); // nothing left to release
+    stop_host(host, server_bus);
+    sd_bus_slot_unref(released_slot);
+
+    char path[sizeof(store) + 8];
+    unlink(store);
+    snprintf(path, sizeof(path), "%s/mytop", dir);
+    rmdir(path);
+    rmdir(dir);
+    access_answer = KGLOBALACCEL_DENY;
+    client = saved_client;
+}
+
 int main(void) {
     test_internal_actions();
     test_key_mapping();
@@ -379,7 +523,8 @@ int main(void) {
         sd_bus_message_unref(reply);
     }
     CHECK(!kglobalaccel_host_key(host, 1400, 37, 'k', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
-    CHECK(set_keys("test.app", "launch", CTRL_ALT_K, 0, &kept) == 1);
+    // The program starting again says so (SetPresent, as KGlobalAccel always does) and keeps its key.
+    CHECK(set_keys("test.app", "launch", CTRL_ALT_K, 2, &kept) == 1 && kept == CTRL_ALT_K);
     CHECK(kglobalaccel_host_key(host, 1500, 37, 'k', KGLOBALACCEL_MOD_CTRL | KGLOBALACCEL_MOD_ALT, true));
     CHECK(kglobalaccel_host_key(host, 1510, 37, 'k', 0, false));
 
@@ -525,6 +670,8 @@ int main(void) {
     kglobalaccel_host_destroy(host);
     sd_bus_flush_close_unref(server_bus);
     sd_bus_flush_close_unref(client);
+    client = NULL;
+    test_lifecycle();
     wl_event_loop_destroy(loop);
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);

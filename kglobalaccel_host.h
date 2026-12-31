@@ -13,9 +13,9 @@ struct caller_identity;
 // registered key is matched here and announced to its component as a D-Bus
 // signal instead of being delivered to a window.
 //
-// Limits, stated plainly: registrations are not persisted, key chords of more
-// than one key are not matched, and any process on the user's session bus can
-// register. The bus cannot tell clients apart; confining a plugin's bus access
+// Limits, stated plainly: key chords of more than one key are not matched, and
+// any process on the user's session bus can register. Keys the person set are
+// kept between sessions when a store path is given (tracker #1040, item 04). The bus cannot tell clients apart; confining a plugin's bus access
 // is the job of the D-Bus filter that does not exist yet.
 
 #define KGLOBALACCEL_MOD_SHIFT 1u
@@ -49,6 +49,9 @@ struct kglobalaccel_host_callbacks {
     // kglobalaccel_host_destroy. `detail` is plain words about the call (which shortcut), or "".
     enum kglobalaccel_access (*access)(void *data, const struct caller_identity *caller,
         enum kglobalaccel_guarded what, const char *detail, kglobalaccel_answer_fn answer, void *pending);
+    // Where keys, defaults and names are kept between sessions (tracker #1040, item 04). Optional; the string must
+    // outlive the host. Loaded at creation, written whenever they change.
+    const char *store_path;
 };
 
 struct kglobalaccel_host;
@@ -92,6 +95,10 @@ typedef void (*kglobalaccel_internal_fn)(void *data);
 bool kglobalaccel_host_add_internal(struct kglobalaccel_host *host, const char *component_unique,
     const char *component_friendly, const char *action_unique, const char *action_friendly,
     const int *default_keys, size_t default_count, kglobalaccel_internal_fn fn, void *data);
+
+// A keyboard went away (or the seat changed): every held shortcut key is released, and the components hear
+// globalShortcutReleased, so nothing stays pressed forever.
+void kglobalaccel_host_release_all(struct kglobalaccel_host *host, uint32_t time_msec);
 
 // Call after the compositor's own accelerators declined the key. Returns true
 // when the key belongs to a registered shortcut and must not reach any client.

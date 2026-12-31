@@ -19,7 +19,9 @@ struct global_shortcuts {
     struct wl_resource *resource;       // the one bound host, or NULL
     struct grab *active, *pending;
     size_t active_count, pending_count;
-    uint32_t held[MAX_HELD];            // keycodes whose press went to the host
+    struct {
+        uint32_t keycode, keysym;       // a key whose press went to the host
+    } held[MAX_HELD];
     size_t held_count;
     bool reported_active;
 };
@@ -163,7 +165,7 @@ bool global_shortcuts_filter_global(const struct global_shortcuts *shortcuts,
 
 static ssize_t held_index(const struct global_shortcuts *shortcuts, uint32_t keycode) {
     for (size_t i = 0; i < shortcuts->held_count; i++) {
-        if (shortcuts->held[i] == keycode) {
+        if (shortcuts->held[i].keycode == keycode) {
             return (ssize_t)i;
         }
     }
@@ -198,7 +200,8 @@ bool global_shortcuts_key(struct global_shortcuts *shortcuts, uint32_t time_msec
     modifiers &= MODIFIER_MASK;
     for (size_t i = 0; i < shortcuts->active_count; i++) {
         if (shortcuts->active[i].keysym == keysym && shortcuts->active[i].modifiers == modifiers) {
-            shortcuts->held[shortcuts->held_count++] = keycode;
+            shortcuts->held[shortcuts->held_count].keycode = keycode;
+            shortcuts->held[shortcuts->held_count++].keysym = keysym;
             mytop_global_shortcuts_v1_send_key(shortcuts->resource, time_msec, keycode, keysym, modifiers,
                 MYTOP_GLOBAL_SHORTCUTS_V1_KEY_STATE_PRESSED);
             return true;
@@ -220,4 +223,19 @@ void global_shortcuts_lock_changed(struct global_shortcuts *shortcuts) {
 
 bool global_shortcuts_has_host(const struct global_shortcuts *shortcuts) {
     return shortcuts && shortcuts->resource;
+}
+
+void global_shortcuts_release_all(struct global_shortcuts *shortcuts, uint32_t time_msec) {
+    if (!shortcuts) return;
+    // The host hears the release of every key it holds, so it never keeps a press without one, and the slots free up
+    // (tracker #1040, item 04).
+    for (size_t i = 0; shortcuts->resource && i < shortcuts->held_count; i++) {
+        mytop_global_shortcuts_v1_send_key(shortcuts->resource, time_msec, shortcuts->held[i].keycode,
+            shortcuts->held[i].keysym, 0, MYTOP_GLOBAL_SHORTCUTS_V1_KEY_STATE_RELEASED);
+    }
+    shortcuts->held_count = 0;
+}
+
+size_t global_shortcuts_held(const struct global_shortcuts *shortcuts) {
+    return shortcuts ? shortcuts->held_count : 0;
 }

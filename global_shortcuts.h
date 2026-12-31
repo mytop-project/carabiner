@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <wayland-server-core.h>
 
@@ -39,3 +40,9 @@ bool global_shortcuts_key(struct global_shortcuts *shortcuts, uint32_t time_msec
 void global_shortcuts_lock_changed(struct global_shortcuts *shortcuts);
 
 bool global_shortcuts_has_host(const struct global_shortcuts *shortcuts);
+
+// A keyboard went away (or the seat changed): the host hears the release of every key whose press it got, and the
+// held state is cleared, so a key pressed on an unplugged keyboard never stays held.
+void global_shortcuts_release_all(struct global_shortcuts *shortcuts, uint32_t time_msec);
+// How many keys the host holds now (for tests and diagnosis).
+size_t global_shortcuts_held(const struct global_shortcuts *shortcuts);

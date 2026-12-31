@@ -151,6 +151,34 @@ int main(void) {
     CHECK(global_shortcuts_key(shortcuts, 17, 38, KEYSYM_L, MOD_LOGO, true));
     CHECK(global_shortcuts_key(shortcuts, 18, 38, KEYSYM_L, MOD_LOGO, false));
 
+    // Tracker #1040, item 04: duplicate grabs hold one key once; a keyboard unplugged with grabbed keys down makes
+    // the host hear their releases, and the held slots free up, so more unplugs than slots never stop the grabs.
+    mytop_global_shortcuts_v1_clear_grabs(proxy);
+    grab(proxy, KEYSYM_L, MOD_LOGO);
+    grab(proxy, KEYSYM_L, MOD_LOGO);
+    commit(proxy);
+    CHECK(global_shortcuts_key(shortcuts, 30, 38, KEYSYM_L, MOD_LOGO, true));
+    CHECK(global_shortcuts_held(shortcuts) == 1);
+    CHECK(global_shortcuts_key(shortcuts, 31, 38, KEYSYM_L, MOD_LOGO, false));
+    CHECK(global_shortcuts_held(shortcuts) == 0);
+    harness_pump();
+    const int before_unplugs = state.events;
+    for (uint32_t round = 0; round < 100; round++) {
+        CHECK(global_shortcuts_key(shortcuts, 100 + round, 38, KEYSYM_L, MOD_LOGO, true));
+        global_shortcuts_release_all(shortcuts, 300 + round);
+        CHECK(global_shortcuts_held(shortcuts) == 0);
+        if (round % 20 == 0) harness_pump();
+    }
+    harness_pump();
+    CHECK(state.events == before_unplugs + 200);
+    CHECK(state.state == MYTOP_GLOBAL_SHORTCUTS_V1_KEY_STATE_RELEASED && state.keycode == 38
+        && state.keysym == KEYSYM_L);
+    // The key the unplugged keyboard never released belongs to clients when it comes; grabs still work.
+    CHECK(!global_shortcuts_key(shortcuts, 500, 38, KEYSYM_L, MOD_LOGO, false));
+    CHECK(global_shortcuts_key(shortcuts, 501, 38, KEYSYM_L, MOD_LOGO, true));
+    CHECK(global_shortcuts_key(shortcuts, 502, 38, KEYSYM_L, MOD_LOGO, false));
+    harness_pump();
+
     // A second host is refused while the first one is bound.
     struct mytop_global_shortcuts_v1 *second =
         harness_bind(shell_client, &mytop_global_shortcuts_v1_interface, 1);
