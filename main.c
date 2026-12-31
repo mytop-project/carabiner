@@ -1722,6 +1722,7 @@ static int setups_apply(struct server *server, const struct setups_snapshot *sna
         const struct setup_state *wanted, bool lid) {
     struct output_management_request requests[SETUPS_MAX_OUTPUTS];
     size_t count = 0;
+    bool any_changed = false;
     for (size_t i = 0; i < snapshot->count; i++) {
         // A blanked display is left alone; it is on as far as the layout goes and gets it when it wakes.
         if (snapshot->blanked[i]) continue;
@@ -1745,12 +1746,12 @@ static int setups_apply(struct server *server, const struct setups_snapshot *sna
                 request.mode_refresh = want->refresh;
                 changed = true;
             }
-            if (want->x != have->x || want->y != have->y) {
-                request.has_position = true;
-                request.x = want->x;
-                request.y = want->y;
-                changed = true;
-            }
+            // Every display that stays on gets its saved position, changed or not: a display wlroots placed
+            // automatically at startup would otherwise be moved again when its neighbour gets a fixed position.
+            request.has_position = true;
+            request.x = want->x;
+            request.y = want->y;
+            if (want->x != have->x || want->y != have->y) changed = true;
             if (fabs(want->scale - have->scale) > 0.0005) {
                 request.has_scale = true;
                 request.scale = want->scale;
@@ -1767,11 +1768,10 @@ static int setups_apply(struct server *server, const struct setups_snapshot *sna
             request.priority = (uint32_t)want->priority;
             changed = true;
         }
-        if (changed) {
-            requests[count++] = request;
-        }
+        requests[count++] = request;
+        any_changed |= changed;
     }
-    if (count == 0) return 0;
+    if (!any_changed) return 0;
     char reason[160] = "";
     server->setups_skip_remember = true;
     if (output_management_apply_requests(server->output_management, requests, count, reason, sizeof(reason))) {
