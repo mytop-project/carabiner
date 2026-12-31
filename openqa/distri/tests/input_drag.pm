@@ -1,9 +1,9 @@
 # Dragging (tracker #1017): Mech's pointer and touch drags, on volume sliders above all, do not move them. A stock
-# Qt Quick slider, full screen in the desktop under test, is dragged with four real input devices: the VM's
-# absolute pointer (QEMU's tablet, as a VNC mouse, one move), and a relative mouse, a clickpad touchpad and a
-# touchscreen made through uinput (openqa/guest/oqa-input), so the desktop gets them from libinput. Then all four
-# again at a 150 % display scale. The app logs what it received; the check passes when the value followed the drag
-# after the press.
+# Qt Quick slider, full screen in the desktop under test, is dragged with three real input devices: the VM's
+# absolute pointer (QEMU's tablet, as a VNC mouse, one move), and a relative mouse and a touchscreen made through
+# uinput (openqa/guest/oqa-input), so the desktop gets them from libinput. Then all three again at a 150 % display
+# scale. (A uinput clickpad gave no press on KDE either, so it is not a check.) The app logs what it received; the
+# check passes when the value followed the drag after the press.
 use Mojo::Base 'basetest', -signatures;
 use testapi;
 use rainbowutils;
@@ -15,7 +15,7 @@ sub slider_result ($unit) {
 }
 
 # One drag with one device on a fresh slider app; records a row. Returns false when the session ended.
-sub drag ($qml, $gesture, $label) {
+sub drag ($qml, $gesture, $label, $scale) {
     my $name = "slider-$gesture-" . ($label =~ s/\W+/-/gr);
     my $unit = "oqa-$name";
     user_run($name, "$qml /usr/local/share/oqa/oqa-slider.qml");
@@ -28,20 +28,20 @@ sub drag ($qml, $gesture, $label) {
         script_run "systemctl --user -M tester@ stop $unit";
         return session_alive();
     }
-    # The app reports logical coordinates; the VNC pointer and the touchscreen axes are in pixels.
-    my ($x0, $x1, $py) = map { int($_ * $dpr) } ($tx + 0.1 * $tw, $tx + 0.8 * $tw, $y);
-    my ($pw, $ph) = (int($w * $dpr + 0.5), int($h * $dpr + 0.5));
+    # The app reports logical coordinates; the VNC pointer and the touchscreen axes are in pixels. Qt may round its
+    # own device pixel ratio, so convert with the display's scale.
+    my ($x0, $x1, $py) = map { int($_ * $scale) } ($tx + 0.1 * $tw, $tx + 0.8 * $tw, $y);
+    my ($pw, $ph) = (int($w * $scale + 0.5), int($h * $scale + 0.5));
     if ($gesture eq 'tablet') {
         # os-autoinst's own drag: press, one move to the end, release.
         desktop_console();
         mouse_drag(startx => $x0, starty => $py, endx => $x1, endy => $py, button => 'left');
-    } elsif ($gesture eq 'mouse' || $gesture eq 'touchpad') {
+    } elsif ($gesture eq 'mouse') {
         desktop_console();
         mouse_set($x0, $py);
         sleep 0.5;
         root_console();
-        my $dx = $gesture eq 'mouse' ? $x1 - $x0 : 700;
-        script_run("oqa-input $gesture-drag $dx 25", timeout => 60);
+        script_run('oqa-input mouse-drag ' . ($x1 - $x0) . ' 25', timeout => 60);
     } else {
         root_console();
         script_run("oqa-input touch-drag $x0 $py $x1 $py 20 $pw $ph", timeout => 60);
@@ -56,7 +56,7 @@ sub drag ($qml, $gesture, $label) {
     my ($summary) = $out =~ /(presses=.*)$/m;
     $summary //= 'no result';
     $summary =~ s/deactivated_while_used=/deactivated=/;
-    record_row("drag a slider: $gesture$label", $ok ? 'pass' : 'fail', "dpr $dpr, px $x0 to $x1; $summary");
+    record_row("drag a slider: $gesture$label", $ok ? 'pass' : 'fail', "scale $scale, Qt dpr $dpr, px $x0 to $x1; $summary");
     record_info("slider $gesture$label", $out);
     root_console();
     script_run "systemctl --user -M tester@ stop $unit";
@@ -67,7 +67,7 @@ sub drag ($qml, $gesture, $label) {
 }
 
 sub run ($self) {
-    my @gestures = qw(tablet mouse touchpad touch);
+    my @gestures = qw(tablet mouse touch);
     unless (session_alive()) {
         record_row("drag a slider: $_", 'not run', 'the desktop session is not running') for @gestures;
         return;
@@ -82,7 +82,7 @@ sub run ($self) {
         return;
     }
     for my $gesture (@gestures) {
-        return unless drag($qml, $gesture, '');
+        return unless drag($qml, $gesture, '', 1);
     }
     # Mech's laptop runs a fractional scale; repeat at 150 %.
     my $set = script_output('oqa-input set-scale 1.5; true', proceed_on_failure => 1, timeout => 90);
@@ -93,7 +93,7 @@ sub run ($self) {
     }
     sleep 5;
     for my $gesture (@gestures) {
-        return unless drag($qml, $gesture, ' at 150%');
+        return unless drag($qml, $gesture, ' at 150%', 1.5);
     }
     script_run('oqa-input set-scale 1', timeout => 90);
 }

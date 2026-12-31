@@ -12,9 +12,9 @@ $testapi::password = get_var('PASSWORD', 'openqa');
 
 my @modules = qw(console_login session_start session_health inventory app_crash lock_unlock launch_feedback);
 push @modules, 'settings_walk' unless get_var('SKIP_SETTINGS_WALK');
-push @modules, 'session_restore' unless get_var('SKIP_SESSION_RESTORE');
-# Input and notification checks last: a failure can end the session (tracker #1017).
+# Input and notification checks (tracker #1017) before the session restore check, which logs out and back in.
 push @modules, qw(input_drag notification_dismiss) unless get_var('SKIP_INPUT_CHECKS');
+push @modules, 'session_restore' unless get_var('SKIP_SESSION_RESTORE');
 push @modules, 'collect_logs';
 autotest::loadtest("tests/$_.pm") for @modules;
 

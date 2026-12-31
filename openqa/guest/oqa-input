@@ -8,8 +8,6 @@ device, waits for the desktop to add it, plays one gesture and removes the devic
   oqa-input touch-drag X0 Y0 X1 Y1 STEPS W H   one finger down at X0,Y0, STEPS moves to X1,Y1, up
   oqa-input touch-tap X Y W H                  one finger down and up
   oqa-input mouse-drag DX STEPS                relative mouse: left button down, STEPS moves of DX/STEPS, up
-  oqa-input touchpad-drag DX STEPS             clickpad: finger down, pad pressed, finger moves DX pad units
-                                               in STEPS, released, finger up (a laptop touchpad drag)
   oqa-input set-scale SCALE                    set the first enabled display's scale with kscreen-doctor, as
                                                the test user
   oqa-input slider-result UNIT                 what oqa-slider.qml (run as user unit UNIT) logged
@@ -157,34 +155,6 @@ def mouse_drag(dx, steps):
     dev.close()
 
 
-def touchpad_drag(dx, steps):
-    width, height = 1200, 800  # 100 x 66 mm at 12 units per mm
-    dev = Device('oqa touchpad', keys=(BTN_LEFT, BTN_TOUCH, BTN_TOOL_FINGER),
-                 props=(INPUT_PROP_POINTER, INPUT_PROP_BUTTONPAD), resolution=12, absolutes={
-                     ABS_X: (0, width), ABS_Y: (0, height), ABS_MT_SLOT: (0, 4), ABS_MT_TRACKING_ID: (0, 65535),
-                     ABS_MT_POSITION_X: (0, width), ABS_MT_POSITION_Y: (0, height)})
-    x, y = 200, 400
-    dev.emit(EV_ABS, ABS_MT_SLOT, 0)
-    dev.emit(EV_ABS, ABS_MT_TRACKING_ID, 11)
-    touch_at(dev, x, y)
-    dev.emit(EV_KEY, BTN_TOUCH, 1)
-    dev.emit(EV_KEY, BTN_TOOL_FINGER, 1)
-    dev.sync(0.1)
-    dev.emit(EV_KEY, BTN_LEFT, 1)
-    dev.sync(0.2)
-    for i in range(1, steps + 1):
-        touch_at(dev, round(x + dx * i / steps), y)
-        dev.sync(0.012)
-    time.sleep(0.2)
-    dev.emit(EV_KEY, BTN_LEFT, 0)
-    dev.sync(0.1)
-    dev.emit(EV_ABS, ABS_MT_TRACKING_ID, -1)
-    dev.emit(EV_KEY, BTN_TOUCH, 0)
-    dev.emit(EV_KEY, BTN_TOOL_FINGER, 0)
-    dev.sync(0.05)
-    dev.close()
-
-
 def as_tester(cmd):
     import pwd
     uid = pwd.getpwnam('tester').pw_uid
@@ -300,8 +270,6 @@ def main(argv):
         touch_tap(*map(int, args))
     elif cmd == 'mouse-drag':
         mouse_drag(int(args[0]), int(args[1]))
-    elif cmd == 'touchpad-drag':
-        touchpad_drag(int(args[0]), int(args[1]))
     elif cmd == 'set-scale':
         set_scale(args[0])
     elif cmd == 'slider-result':
