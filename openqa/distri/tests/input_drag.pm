@@ -87,7 +87,10 @@ sub run ($self) {
     # Mech's laptop runs a fractional scale; repeat at 150 %.
     my $set = script_output('oqa-input set-scale 1.5; true', proceed_on_failure => 1, timeout => 90);
     record_info('scale 1.5', $set);
-    if ($set =~ /^none/m) {
+    my ($before, $after) = $set =~ /^processes (.*) -> (.*)$/m;
+    record_row('changing the display scale keeps the session', (defined $after && $before eq $after) ? 'pass' : 'fail',
+        'processes ' . ($before // '?') . ' -> ' . ($after // '?') . ($set =~ /^none/m ? '; kscreen-doctor listing failed' : ''));
+    if ($set =~ /^none/m || !session_alive()) {
         record_row("drag a slider: $_ at 150%", 'not run', 'could not set the display scale') for @gestures;
         return;
     }

@@ -167,21 +167,54 @@ def as_tester(cmd):
     return subprocess.run(full, capture_output=True, text=True, timeout=60)
 
 
+def session_pids():
+    out = subprocess.run(['sh', '-c', 'echo $(pgrep -u tester -x mytop-composito || pgrep -u tester -x kwin_wayland)'
+                          ' $(pgrep -u tester -x plasmashell)'], capture_output=True, text=True).stdout.split()
+    return ' '.join(out) or 'none'
+
+
+def session_log_tail():
+    logs = [os.path.join(d, f) for d, _, files in os.walk('/home/tester') for f in files
+            if f.startswith('lavender-session.log')]
+    if not logs:
+        return 'no Lavender session log'
+    log = max(logs, key=os.path.getmtime)
+    with open(log, errors='replace') as f:
+        lines = f.read().splitlines()
+    plain = [line for line in lines if not re.match(r'^\[[0-9:. ]+\] ', line)]
+    proto = [line for line in lines if re.match(r'^\[[0-9:. ]+\] ', line)]
+    return '\n'.join(['== %s: last 60 log lines' % log] + plain[-60:] + ['== last 120 protocol lines'] + proto[-120:])
+
+
 def set_scale(scale):
+    """Set the scale and write what happened to /var/tmp/oqa/scale-change.txt (tracker #1017)."""
     import json
+    report = ['set-scale %s' % scale, 'session processes before: ' + session_pids()]
     listing = as_tester(['kscreen-doctor', '-j'])
+    report.append('kscreen-doctor -j: rc=%d stderr=%s' % (listing.returncode, listing.stderr.strip()[-400:]))
     try:
         outputs = [o for o in json.loads(listing.stdout)['outputs'] if o.get('enabled')]
     except (ValueError, KeyError):
-        print('none ' + (listing.stdout + listing.stderr).strip()[:200])
-        return
-    if not outputs:
-        print('none no enabled output')
-        return
-    name = outputs[0]['name']
-    result = as_tester(['kscreen-doctor', 'output.%s.scale.%s' % (name, scale)])
+        outputs = None
+    line = None
+    if outputs:
+        name = outputs[0]['name']
+        result = as_tester(['kscreen-doctor', 'output.%s.scale.%s' % (name, scale)])
+        report.append('kscreen-doctor output.%s.scale.%s: rc=%d %s' % (name, scale, result.returncode,
+                                                                   (result.stdout + result.stderr).strip()[-400:]))
+        line = '%s %s rc=%d' % (name, scale, result.returncode)
     time.sleep(3)
-    print('%s %s rc=%d %s' % (name, scale, result.returncode, (result.stdout + result.stderr).strip()[:200]))
+    after = session_pids()
+    report.append('session processes after: ' + after)
+    if after != report[1].split(': ', 1)[1]:
+        report.append(session_log_tail())
+        report.append(subprocess.run(['sh', '-c', 'journalctl -b -o short-monotonic --no-pager _UID=$(id -u tester)'
+                                      ' | tail -n 60'], capture_output=True, text=True).stdout)
+    os.makedirs('/var/tmp/oqa', exist_ok=True)
+    with open('/var/tmp/oqa/scale-change.txt', 'a') as f:
+        f.write('\n'.join(report) + '\n\n')
+    print(line or 'none listing failed: rc=%d' % listing.returncode)
+    print('processes %s -> %s' % (report[1].split(': ', 1)[1], after))
 
 
 def slider_result(unit):
