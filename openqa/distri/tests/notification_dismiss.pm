@@ -31,10 +31,11 @@ sub close_notification ($id) {
     script_run("oqa-input close-notification $id") if $id;
 }
 
+# The popup's place and size, or the helper's reason in the fifth element when it has none.
 sub place () {
     root_console();
     my $out = script_output('oqa-input notification-place; true', proceed_on_failure => 1);
-    return $out =~ /^(-?\d+) (-?\d+) (\d+) (\d+)$/m ? ($1, $2, $3, $4) : ();
+    return $out =~ /^(-?\d+) (-?\d+) (\d+) (\d+)$/m ? ($1, $2, $3, $4) : (undef, undef, undef, undef, $out);
 }
 
 sub run ($self) {
@@ -67,9 +68,9 @@ sub run ($self) {
         } elsif ($way eq 'timed out') {
             sleep 6;
         } else {
-            my ($x, $y, $w, $h) = place();
+            my ($x, $y, $w, $h, $why) = place();
             unless (defined $h && $w > 0) {
-                record_row("dismiss a notification: $way", 'not run', 'no popup position (no protocol trace in this session)');
+                record_row("dismiss a notification: $way", 'not run', 'no popup position: ' . ($why // "size ${w}x$h"));
                 close_notification($id);
                 sleep 3;
                 next;

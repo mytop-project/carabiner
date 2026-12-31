@@ -1,6 +1,6 @@
 # Dragging (tracker #1017): Mech's pointer and touch drags, on volume sliders above all, do not move them. A stock
 # Qt Quick slider, full screen in the desktop under test, is dragged with three real input devices: the VM's
-# absolute pointer (QEMU's tablet, as a VNC mouse), a relative USB-style mouse and a touchscreen, the last two
+# absolute pointer (QEMU's tablet, as a VNC mouse, one move), a relative USB-style mouse and a touchscreen, the last two
 # kernel devices made through uinput (openqa/guest/oqa-input), so the desktop gets them from libinput. The app
 # logs what it received; the check passes when the value followed the drag after the press.
 use Mojo::Base 'basetest', -signatures;
@@ -42,18 +42,9 @@ sub run ($self) {
         my $x0 = int($tx + 0.1 * $tw);
         my $x1 = int($tx + 0.8 * $tw);
         if ($gesture eq 'tablet') {
+            # os-autoinst's own drag: press, one move to the end, release.
             desktop_console();
-            mouse_set($x0, $y);
-            sleep 0.5;
-            query_isotovideo('backend_mouse_button', {button => 'left', bstate => 1});
-            sleep 0.2;
-            for my $i (1 .. 20) {
-                mouse_set(int($x0 + ($x1 - $x0) * $i / 20), $y);
-                sleep 0.05;
-            }
-            sleep 0.2;
-            save_screenshot;
-            query_isotovideo('backend_mouse_button', {button => 'left', bstate => 0});
+            mouse_drag(startx => $x0, starty => $y, endx => $x1, endy => $y, button => 'left');
         } elsif ($gesture eq 'mouse') {
             desktop_console();
             mouse_set($x0, $y);
