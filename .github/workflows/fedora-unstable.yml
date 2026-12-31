@@ -143,7 +143,7 @@ jobs:
       - name: Install Fedora build dependencies
         run: |
           dnf -y install git gcc make meson ninja-build rpm-build createrepo_c curl tar gzip python3 \
-            'java-devel >= 21' systemd-rpm-macros unzip \
+            'java-devel >= 21' systemd-rpm-macros unzip dbus-daemon \
             'pkgconfig(libdrm)' 'pkgconfig(libsystemd)' 'pkgconfig(pixman-1)' 'pkgconfig(pangocairo)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
             'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xcb-icccm)' 'pkgconfig(xcb-ewmh)' 'pkgconfig(xkbcommon)'
       - name: Install Qt for the launch feedback icon helper (Fedora 45 gets the pinned Qt series with the manager)
