@@ -275,6 +275,7 @@ test -x %{buildroot}%{_libexecdir}/rainbow-decoration
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-shell
 %if 0%{?with_lavender_desktop}
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-user-scope
+test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-supervise
 %endif
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-launcher
 test -x %{buildroot}%{_datadir}/mytop-session/mytop-lavender-lock
@@ -356,6 +357,7 @@ fi
 # Historical A4 intentionally keeps its older session source.
 %if 0%{?with_lavender_desktop}
 %{_datadir}/mytop-session/mytop-lavender-user-scope
+%{_datadir}/mytop-session/mytop-lavender-supervise
 %endif
 %{_datadir}/mytop-session/mytop-lavender-launcher
 %{_datadir}/mytop-session/mytop-lavender-lock
