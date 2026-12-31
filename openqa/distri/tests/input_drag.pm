@@ -61,9 +61,11 @@ sub run ($self) {
         my $out = slider_result($unit);
         my ($press, $release, $moves) = $out =~ /press=([\d.]+|None) release=([\d.]+|None) moves=(\d+)/;
         my $ok = defined $moves && $press ne 'None' && $release ne 'None' && $moves > 0 && $release - $press >= 30;
-        my ($summary) = $out =~ /^(ready=.*)$/m;
-        record_row("drag a slider: $gesture", $ok ? 'pass' : 'fail',
-            "from x=$x0 to x=$x1 at y=$y; " . ($summary // $out));
+        # Keep the row short: the serial console does not echo long command lines back reliably.
+        my ($summary) = $out =~ /(presses=.*)$/m;
+        $summary //= 'no result';
+        $summary =~ s/deactivated_while_used=/deactivated=/;
+        record_row("drag a slider: $gesture", $ok ? 'pass' : 'fail', "x $x0 to $x1, y $y; $summary");
         record_info("slider $gesture", $out);
         root_console();
         script_run "systemctl --user -M tester@ stop $unit";
