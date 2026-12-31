@@ -100,7 +100,7 @@ cat "$setups"
 grep -q 'HEADLESS-2 enabled=1 pos=0,0 .*scale=1.25000' "$setups" || fail 'The changed display was not saved'
 grep -q 'HEADLESS-1 enabled=1 pos=[0-9]*,0 ' "$setups" || fail 'The other display was not saved beside it'
 run_session read
-python3 - "$root/read.out" "$setups" <<'PY'
+if ! python3 - "$root/read.out" "$setups" <<'PY'
 import json, re, sys
 with open(sys.argv[1]) as f:
     outputs = {o['name']: o for o in json.load(f)['outputs']}
@@ -118,3 +118,8 @@ for name in ('HEADLESS-1', 'HEADLESS-2'):
 assert saved['HEADLESS-2'][1:3] == (0, 0) and saved['HEADLESS-1'][1] > 0, saved
 print('Two-display layout (order swapped, one display scaled) restored after a restart:', saved)
 PY
+then
+    echo '--- compositor after the restart' >&2
+    grep -i 'display\|output\|kscreen\|scale\|layout' "$root/read.log" | tail -n 80 >&2 || true
+    exit 1
+fi
