@@ -126,6 +126,7 @@
 #include "input_transform.h"
 #include "input_method_launch.h"
 #include "input_method_v1.h"
+#include "input_method_preedit.h"
 #include "input_panel.h"
 #include "kwin_virtual_keyboard_dbus.h"
 #include "touch_edges.h"
@@ -501,6 +502,12 @@ struct server {
     char input_method_desktop[PATH_MAX];      // kwinrc [Wayland] InputMethod when it was last started
     struct text_input *input_method_target;   // the text field the keyboard types into
     uint32_t input_method_serial;
+    // fcitx5 and ibus (tracker #1017, piece G): the preedit cursor they asked for, the text to keep if the user
+    // leaves the preedit (KWin's m_pendingText), and which keymap the keyboard grab was last sent.
+    struct input_method_preedit input_method_preedit;
+    char *input_method_pending;
+    const struct wlr_keyboard *input_method_grab_keyboard;
+    const struct xkb_keymap *input_method_grab_keymap;
     bool last_input_touch;                    // KWin's "non-mouse input": touch or pen came last
     struct input_panel *input_panel;
     struct wlr_scene_tree *input_panel_tree;  // top of the overlay layer, below switcher, prompts and lock
@@ -907,6 +914,11 @@ static void apply_auto_rotation(struct server *server);
 static void update_form_factor_inputs(struct server *server);
 static void start_input_method(struct server *server);
 static void update_input_panel(struct server *server);
+static bool input_method_take_key(struct server *server, struct wlr_keyboard *keyboard,
+    const struct wlr_keyboard_key_event *event);
+static void input_method_grab_modifiers(struct server *server, struct wlr_keyboard *keyboard);
+static void input_method_press(struct server *server, struct wlr_surface *surface);
+static void input_method_forget_pending(struct server *server);
 static void run_screen_edge_action(struct server *server, enum screen_edge_action action);
 static char *read_config_text(const char *name);
 static struct wl_client *xwayland_client(struct server *server);
@@ -7453,6 +7465,8 @@ static void sync_input_method(struct server *server) {
             input_method_v1_deactivate(server->input_method);
             server->input_method_target = NULL;
         }
+        // KWin's textInputV3EnabledChanged: a kept preedit is dropped when the field goes.
+        input_method_forget_pending(server);
         if (target) {
             const struct wlr_text_input_v3 *input = target->input;
             if (input_method_v1_activate(server->input_method, input->current.content_type.hint,
@@ -8334,7 +8348,10 @@ static void keyboard_key_deliver(struct wl_listener *listener, void *data) {
             || a11y_key(device, keyboard, event) || global_shortcut_key(device, keyboard, event)) {
         return;
     }
-    wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
+    // fcitx5 or ibus holding the keyboard get the key instead of the window (tracker #1017, piece G).
+    if (!input_method_take_key(server, keyboard, event)) {
+        wlr_seat_keyboard_notify_key(device->server->seat, event->time_msec, event->keycode, event->state);
+    }
     xwayland_listen_set_client(server->xwayland_listen, xwayland_client(server));   // piece K, K25
     xwayland_listen_key(server->xwayland_listen, keyboard, event->time_msec, event->keycode,
         event->state == WL_KEYBOARD_KEY_STATE_PRESSED, xwayland_sharing_allowed(server));
@@ -8533,6 +8550,7 @@ static void keyboard_modifiers(struct wl_listener *listener, void *data) {
     }
     wlr_seat_set_keyboard(device->server->seat, keyboard);
     wlr_seat_keyboard_notify_modifiers(device->server->seat, &keyboard->modifiers);
+    input_method_grab_modifiers(device->server, keyboard);
     update_keystate(device->server);
     // Releasing the key that opened the switcher (Alt or Meta) picks the selected window.
     const uint32_t held = device->server->switcher_modifier ? device->server->switcher_modifier : WLR_MODIFIER_ALT;
@@ -9426,6 +9444,7 @@ static void touch_down(struct wl_listener *listener, void *data) {
     struct wlr_scene_node *node = NULL;
     double sx, sy;
     struct focus_target *target = surface_target(server, lx, ly, &surface, &node, &sx, &sy);
+    input_method_press(server, surface);   // tracker #1017, piece G
     int node_x, node_y;
     if (!surface || !node || !wlr_scene_node_coords(node, &node_x, &node_y)) {
         return;
@@ -10972,6 +10991,7 @@ static void cursor_button(struct wl_listener *listener, void *data) {
         return;
     }
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        input_method_press(server, server->seat->pointer_state.focused_surface);   // tracker #1017, piece G
         server->super_tap_device = NULL;
         cancel_switcher(server);
     }
@@ -12102,7 +12122,10 @@ static void start_input_method(struct server *server) {
     }
     server->input_method_client_destroy.notify = input_method_client_destroyed;
     wl_client_add_destroy_listener(server->input_method_client, &server->input_method_client_destroy);
-    const int result = spawn_session_client(&child->pid, command.argv, NULL, NULL, connection[0], connection[1], true);
+    // KWin starts it with its process environment, which has XWayland's DISPLAY: fcitx5 and ibus serve X11 apps
+    // through XIM (tracker #1017, piece G).
+    const int result = spawn_session_client(&child->pid, command.argv, NULL, server->x11_display, connection[0],
+        connection[1], true);
     close(connection[1]);
     if (result) {
         wl_client_destroy(server->input_method_client);
@@ -12144,23 +12167,134 @@ static struct wlr_text_input_v3 *input_method_target_input(struct server *server
     return server->input_method_target ? server->input_method_target->input : NULL;
 }
 
+// KWin's InputMethod::commitString for text-input-v3: clear the preedit, commit, done.
 static void input_method_commit_string(void *data, uint32_t serial, const char *text) {
     (void)serial;
     struct wlr_text_input_v3 *input = input_method_target_input(data);
     if (input && text) {
+        wlr_text_input_v3_send_preedit_string(input, NULL, 0, 0);
         wlr_text_input_v3_send_commit_string(input, text);
         wlr_text_input_v3_send_done(input);
     }
 }
 
+static void input_method_forget_pending(struct server *server) {
+    free(server->input_method_pending);
+    server->input_method_pending = NULL;
+    input_method_preedit_reset(&server->input_method_preedit);
+}
+
+// KWin's InputMethod::setPreeditString for text-input-v3: `commit` is kept to commit if the user leaves the
+// preedit, the cursor comes from preedit_cursor and preedit_styling (input_method_preedit.c).
 static void input_method_preedit_string(void *data, uint32_t serial, const char *text, const char *commit) {
     (void)serial;
-    (void)commit;
-    struct wlr_text_input_v3 *input = input_method_target_input(data);
-    if (input && text) {
-        const int32_t end = (int32_t)strlen(text);
-        wlr_text_input_v3_send_preedit_string(input, text, end, end);
-        wlr_text_input_v3_send_done(input);
+    struct server *server = data;
+    struct wlr_text_input_v3 *input = input_method_target_input(server);
+    if (!input || !text) {
+        input_method_preedit_reset(&server->input_method_preedit);
+        return;
+    }
+    free(server->input_method_pending);
+    server->input_method_pending = commit && *commit ? strdup(commit) : NULL;
+    int32_t begin = 0, end = 0;
+    input_method_preedit_take(&server->input_method_preedit, strlen(text), &begin, &end);
+    wlr_text_input_v3_send_preedit_string(input, text, begin, end);
+    wlr_text_input_v3_send_done(input);
+}
+
+static void input_method_preedit_cursor(void *data, int32_t index) {
+    struct server *server = data;
+    input_method_preedit_set_cursor(&server->input_method_preedit, index);
+}
+
+static void input_method_preedit_styling(void *data, uint32_t index, uint32_t length, uint32_t style) {
+    struct server *server = data;
+    input_method_preedit_style(&server->input_method_preedit, index, length, style);
+}
+
+// KWin's InputMethod::commitPendingText: what the input method said to keep goes into the field, then the
+// context is reset.
+static void input_method_commit_pending(struct server *server) {
+    if (!server->input_method_pending || !input_method_v1_active(server->input_method)) return;
+    char *text = server->input_method_pending;
+    server->input_method_pending = NULL;
+    input_method_commit_string(server, 0, text);
+    free(text);
+    input_method_v1_reset(server->input_method);
+}
+
+// Sends the keymap of `keyboard` to the grab if it has not had it (first key, another keyboard, a layout
+// switch), with the repeat info and modifiers, as KWin's InputMethod::installKeyboardGrab does.
+static void input_method_grab_sync_keymap(struct server *server, struct wlr_keyboard *keyboard) {
+    if (!keyboard || !keyboard->keymap || keyboard->keymap_fd < 0) return;
+    if (server->input_method_grab_keyboard == keyboard && server->input_method_grab_keymap == keyboard->keymap) return;
+    server->input_method_grab_keyboard = keyboard;
+    server->input_method_grab_keymap = keyboard->keymap;
+    input_method_v1_grab_keymap(server->input_method, keyboard->keymap_fd, (uint32_t)keyboard->keymap_size);
+    input_method_v1_grab_repeat_info(server->input_method, keyboard->repeat_info.rate, keyboard->repeat_info.delay);
+    input_method_v1_grab_modifiers(server->input_method, wl_display_next_serial(server->display),
+        keyboard->modifiers.depressed, keyboard->modifiers.latched, keyboard->modifiers.locked,
+        keyboard->modifiers.group);
+}
+
+static void input_method_keyboard_grabbed(void *data) {
+    struct server *server = data;
+    server->input_method_grab_keyboard = NULL;
+    server->input_method_grab_keymap = NULL;
+    input_method_grab_sync_keymap(server, wlr_seat_get_keyboard(server->seat));
+}
+
+// KWin's InputEventFilter::passToInputMethod: while the input method holds the keyboard, the key goes to it
+// instead of the window; otherwise a kept preedit is committed first. Never while locked (there is no context
+// then either).
+static bool input_method_take_key(struct server *server, struct wlr_keyboard *keyboard,
+        const struct wlr_keyboard_key_event *event) {
+    if (server->locked || !server->input_method) return false;
+    if (input_method_v1_grabbing(server->input_method)) {
+        input_method_grab_sync_keymap(server, keyboard);
+        input_method_v1_grab_key(server->input_method, wl_display_next_serial(server->display), event->time_msec,
+            event->keycode, event->state);
+        return true;
+    }
+    input_method_commit_pending(server);
+    return false;
+}
+
+// KWin's InputMethod::forwardModifiers: the grab follows the keyboard's modifiers.
+static void input_method_grab_modifiers(struct server *server, struct wlr_keyboard *keyboard) {
+    if (server->locked || !input_method_v1_grabbing(server->input_method)) return;
+    input_method_grab_sync_keymap(server, keyboard);
+    input_method_v1_grab_modifiers(server->input_method, wl_display_next_serial(server->display),
+        keyboard->modifiers.depressed, keyboard->modifiers.latched, keyboard->modifiers.locked,
+        keyboard->modifiers.group);
+}
+
+// KWin's InputMethod::key: a key the input method did not use goes to the focused window.
+static void input_method_key(void *data, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
+    (void)serial;
+    struct server *server = data;
+    if (server->locked || !server->input_method_target) return;
+    wlr_seat_keyboard_notify_key(server->seat, time, key, state);
+}
+
+// KWin's InputMethod::modifiers: the focused window gets the modifiers the input method sets.
+static void input_method_modifiers(void *data, uint32_t serial, uint32_t depressed, uint32_t latched,
+        uint32_t locked, uint32_t group) {
+    (void)serial;
+    struct server *server = data;
+    if (server->locked || !server->input_method_target) return;
+    struct wlr_keyboard_modifiers modifiers = {
+        .depressed = depressed, .latched = latched, .locked = locked, .group = group,
+    };
+    wlr_seat_keyboard_notify_modifiers(server->seat, &modifiers);
+}
+
+// KWin's InputMethodEventFilter: a click or touch inside the window being typed into commits a kept preedit.
+static void input_method_press(struct server *server, struct wlr_surface *surface) {
+    if (!surface || !server->input_method_pending || !server->input_method_target) return;
+    struct wlr_surface *focused = server->input_method_target->input->focused_surface;
+    if (focused && wlr_surface_get_root_surface(focused) == wlr_surface_get_root_surface(surface)) {
+        input_method_commit_pending(server);
     }
 }
 
@@ -12206,6 +12340,7 @@ static void input_method_keysym(void *data, uint32_t serial, uint32_t time, uint
 
 static void input_method_context_closed(void *data) {
     struct server *server = data;
+    input_method_forget_pending(server);
     server->input_method_target = NULL;
     server->input_panel_wanted = false;
     update_input_panel(server);
@@ -14531,6 +14666,11 @@ int main(int argc, char *argv[]) {
             .delete_surrounding_text = input_method_delete_surrounding,
             .keysym = input_method_keysym,
             .context_closed = input_method_context_closed,
+            .preedit_cursor = input_method_preedit_cursor,
+            .preedit_styling = input_method_preedit_styling,
+            .keyboard_grabbed = input_method_keyboard_grabbed,
+            .key = input_method_key,
+            .modifiers = input_method_modifiers,
         };
         // Optional, like the other KDE services: without it there is no on-screen keyboard.
         server.input_method = input_method_v1_create(server.display, &input_method_host);
