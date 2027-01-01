@@ -151,8 +151,8 @@ Requires:       powerdevil
 # Built from mytop-containers, not this spec: any release up to the next breaking
 # version (tracker #1035), not only the one built in the same run.
 Requires:       (rainbow-environment-manager >= 0.2.0 with rainbow-environment-manager < 0.3)
-Requires:       (rainbow-virtd >= 0.2 with rainbow-virtd < 0.3)
-Requires:       (rainbow-virtd-vm >= 0.2 with rainbow-virtd-vm < 0.3)
+Requires:       (rainbow-virtd >= 0.3 with rainbow-virtd < 0.4)
+Requires:       (rainbow-virtd-vm >= 0.3 with rainbow-virtd-vm < 0.4)
 Requires:       qemu-kvm
 # The VM RPM only recommends the graphical console dependencies.
 Requires:       gtk3

@@ -46,6 +46,7 @@ jobs:
       fedora: ${{ steps.revisions.outputs.fedora }}
       controls: ${{ steps.revisions.outputs.controls }}
       containers: ${{ steps.revisions.outputs.containers }}
+      virtd: ${{ steps.revisions.outputs.virtd }}
       lavender: ${{ steps.revisions.outputs.lavender }}
       windowcast: ${{ steps.revisions.outputs.windowcast }}
       qt: ${{ steps.revisions.outputs.qt }}
@@ -108,6 +109,7 @@ jobs:
               echo "fedora=[$LAVENDER_FEDORA]"
               echo "qt=$LAVENDER_QT_SERIES"
               echo "containers=$LAVENDER_CONTAINERS_REV"
+              echo "virtd=$LAVENDER_VIRTD_REV"
               echo "controls=$LAVENDER_CONTROLS_REV"
               echo "lavender=$LAVENDER_SESSION_REV"
               echo "windowcast=$LAVENDER_WINDOWCAST_REV"
@@ -122,11 +124,12 @@ jobs:
           . "$GITHUB_WORKSPACE/lockstep/packaging/lavender-lockstep.env"
           [[ $LAVENDER_DESKTOP_MANAGER_REV =~ ^[0-9a-f]{40}$ ]]
           echo "controls=$LAVENDER_DESKTOP_MANAGER_REV" >> "$GITHUB_OUTPUT"
-          for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
+          for rev in "$LAVENDER_DESKTOP_CONTAINERS_REV" "$LAVENDER_VIRTD_REV" "$LAVENDER_DESKTOP_SESSION_REV" "$LAVENDER_DESKTOP_WINDOWCAST_REV"; do
             [[ $rev =~ ^[0-9a-f]{40}$ ]]
           done
           {
             echo "containers=$LAVENDER_DESKTOP_CONTAINERS_REV"
+            echo "virtd=$LAVENDER_VIRTD_REV"
             echo "lavender=$LAVENDER_DESKTOP_SESSION_REV"
             echo "windowcast=$LAVENDER_DESKTOP_WINDOWCAST_REV"
           } >> "$GITHUB_OUTPUT"
@@ -143,7 +146,8 @@ jobs:
       - name: Install Fedora build dependencies
         run: |
           dnf -y install git gcc make meson ninja-build rpm-build createrepo_c curl tar gzip python3 \
-            'java-devel >= 21' systemd-rpm-macros unzip dbus-daemon \
+            cmake systemd-rpm-macros unzip dbus-daemon \
+            'pkgconfig(libvirt)' 'pkgconfig(libcrypto)' 'pkgconfig(json-c)' 'pkgconfig(libxml-2.0)' \
             'pkgconfig(libdrm)' 'pkgconfig(libsystemd)' 'pkgconfig(pixman-1)' 'pkgconfig(pangocairo)' 'pkgconfig(wayland-protocols)' 'pkgconfig(wayland-scanner)' \
             'pkgconfig(wayland-server)' 'pkgconfig(wlroots-0.19)' 'pkgconfig(xcb-icccm)' 'pkgconfig(xcb-ewmh)' 'pkgconfig(xkbcommon)'
       - name: Install Qt for the launch feedback icon helper (Fedora 45 gets the pinned Qt series with the manager)
@@ -160,6 +164,12 @@ jobs:
           ref: ${{ needs.sources.outputs.containers }}
           persist-credentials: false
           path: containers
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: mytop-project/rainbow-virt-daemon
+          ref: ${{ needs.sources.outputs.virtd }}
+          persist-credentials: false
+          path: virtd
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: mytop-project/lavender-session
@@ -257,6 +267,7 @@ jobs:
           BUILD_A4: ${{ needs.sources.outputs.a4 }}
           CONTROLS_REVISION: ${{ needs.sources.outputs.controls }}
           CONTAINERS_REVISION: ${{ needs.sources.outputs.containers }}
+          VIRTD_REVISION: ${{ needs.sources.outputs.virtd }}
           LAVENDER_REVISION: ${{ needs.sources.outputs.lavender }}
           WINDOWCAST_REVISION: ${{ needs.sources.outputs.windowcast }}
           QT_SERIES: ${{ needs.sources.outputs.qt }}
@@ -268,6 +279,7 @@ jobs:
           set -eu
           test "$(git -C compositor rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C containers rev-parse HEAD)" = "$CONTAINERS_REVISION"
+          test "$(git -C virtd rev-parse HEAD)" = "$VIRTD_REVISION"
           test "$(git -C lavender rev-parse HEAD)" = "$LAVENDER_REVISION"
           test "$(git -C windowcast rev-parse HEAD)" = "$WINDOWCAST_REVISION"
           top="$RUNNER_TEMP/mytop-rpmbuild"
@@ -306,35 +318,25 @@ jobs:
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
             --define "with_lavender_session $lavender_session" "${desktop_args[@]}" \
             compositor/packaging/mytop-desktop.spec
-          # mytop-containers 2c3db16 renamed the daemon from mytop-container-agent to rainbow-virtd. Branches
-          # from before the rename still carry the old spec, so the name follows the revision being built.
+          # The native daemon (tracker #1037, J4e) has its own repository; mytop-containers keeps only the desktop side.
           agent=rainbow-virtd
-          if ! test -f "containers/packaging/$agent.spec"; then
-            agent=mytop-container-agent
-          fi
           echo "agent=$agent" >> "$GITHUB_ENV"
-          (cd containers && ./gradlew --no-daemon :container-agent:installDist)
-          dist="containers/container-agent/build/install/$agent"
-          cp containers/LICENSE "$dist/LICENSE"
-          tar -czf "$top/SOURCES/$agent.tar.gz" -C "$(dirname "$dist")" "$agent"
+          virtd_version="$(sed -n 's/^Version:[[:space:]]*//p' virtd/packaging/rainbow-virtd.spec)"
+          git -C virtd archive --prefix="rainbow-virtd-$virtd_version/" -o "$top/SOURCES/rainbow-virtd-$virtd_version.tar.gz" HEAD
           rpmbuild -bb --define "_topdir $top" --define "build_release $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
-            "containers/packaging/$agent.spec"
+            virtd/packaging/rainbow-virtd.spec
           cp "$top"/RPMS/*/onii-carabiner-[0-9]*.rpm "$top"/RPMS/*/mytop-desktop-session-[0-9]*.rpm \
             "$top"/RPMS/*/rainbow-session-common-[0-9]*.rpm \
-            "$top"/RPMS/*/rainbow-environment-tools-[0-9]*.rpm "$top"/RPMS/*/"$agent"-[0-9]*.rpm repository/
-          if ! test -f "$top"/RPMS/noarch/"$agent"-vm-[0-9]*.rpm; then
-            printf 'Container agent revision %s did not produce the optional VM support RPM\n' "$CONTAINERS_REVISION" >&2
-            exit 1
-          fi
-          cp "$top"/RPMS/noarch/"$agent"-vm-[0-9]*.rpm repository/
+            "$top"/RPMS/*/rainbow-environment-tools-[0-9]*.rpm "$top"/RPMS/*/rainbow-virtd-[0-9]*.rpm \
+            "$top"/RPMS/*/rainbow-virtd-vm-[0-9]*.rpm repository/
           if test "$lavender_session" = 1; then
             cp "$top"/RPMS/*/lavender-session-[0-9]*.rpm repository/
             if test "$BUILD_A4" != true; then
               cp "$top"/RPMS/noarch/onii-lavender-desktop-[0-9]*.rpm repository/
             fi
           fi
-          printf 'mytop-compositor %s\nmytop-containers %s\nlavender-session %s\nwindowcast %s\n' "$SOURCE_SHA" \
-            "$CONTAINERS_REVISION" "$LAVENDER_REVISION" "$WINDOWCAST_REVISION" > repository/source-revisions.txt
+          printf 'mytop-compositor %s\nmytop-containers %s\nrainbow-virt-daemon %s\nlavender-session %s\nwindowcast %s\n' "$SOURCE_SHA" \
+            "$CONTAINERS_REVISION" "$VIRTD_REVISION" "$LAVENDER_REVISION" "$WINDOWCAST_REVISION" > repository/source-revisions.txt
           if test "$BUILD_A4" = true; then
             test "$(rpm -E '%fedora')" = 45
             test "$(git -C controls rev-parse HEAD)" = "$CONTROLS_REVISION"
@@ -765,10 +767,10 @@ jobs:
               test -e /usr/share/applications/org.kde.dolphin.desktop
               release="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.unstable.fc45"
               rpm -q "rainbow-environment-manager-0.2.0-$release" "rainbow-environment-tools-0.1-$release" \
-                "rainbow-virtd-0.2-$release" "rainbow-virtd-vm-0.2-$release"
+                "rainbow-virtd-0.3-$release" "rainbow-virtd-vm-0.3-$release"
               # Ranges up to the next breaking version (tracker #1035); the installed builds above are the qualified ones.
               rpm -q --requires "$target" | grep -Fx "(rainbow-environment-manager >= 0.2.0 with rainbow-environment-manager < 0.3)"
-              rpm -q --requires "$target" | grep -Fx "(rainbow-virtd-vm >= 0.2 with rainbow-virtd-vm < 0.3)"
+              rpm -q --requires "$target" | grep -Fx "(rainbow-virtd-vm >= 0.3 with rainbow-virtd-vm < 0.4)"
               rpm -V rainbow-environment-manager
               rpm -q --requires "$target" | grep -Fx "(onii-atl >= $LAVENDER_ATL_VERSION_RELEASE with onii-atl < 0.1)"
               rpm -q "onii-atl-$LAVENDER_ATL_VERSION_RELEASE.x86_64"
@@ -869,7 +871,9 @@ jobs:
           install -d -m 0700 "$runtime/$agent" "$runtime/home"
           export HOME="$runtime/home"
           socket="$runtime/$agent/agent.sock"
-          XDG_RUNTIME_DIR="$runtime" "$agent" --listen "$socket" &
+          # The daemon itself; /usr/bin/rainbow-virtd is its command-line client. No identity helper runs in this
+          # container, and the check below only reads.
+          XDG_RUNTIME_DIR="$runtime" /usr/libexec/rainbow-virtd/rainbow-virt-daemon --listen "$socket" --no-identity-helper &
           agent_pid=$!
           trap 'kill "$agent_pid" 2>/dev/null || true' EXIT
           for attempt in $(seq 1 50); do
