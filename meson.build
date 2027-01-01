@@ -379,6 +379,7 @@ executable(
    'touch_swipe.c',
    'keyboard_avoid.c',
    'input_panel_place.c',
+   'input_method_preedit.c',
    'effects.c', 'effects_scene.c', 'a11y_effects.c', 'a11y_render.c', 'effects_gl.c', 'blur.c',
    effects_protocol_sources, host_outputs_header, host_outputs_code,
    workspace_header, workspace_code, capture_header, capture_code, capture_copy_header,
@@ -825,6 +826,14 @@ input_panel_place_test = executable(
   include_directories: include_directories('.'),
 )
 test('input-panel-place', input_panel_place_test, timeout: 30)
+
+input_method_preedit_test = executable(
+  'test-input-method-preedit',
+  ['tests/test_input_method_preedit.c', 'input_method_preedit.c'],
+  c_args: test_c_args,
+  include_directories: include_directories('.'),
+)
+test('input-method-preedit', input_method_preedit_test, timeout: 30)
 
 if systemd.found()
   screensaver_host_test = executable(

@@ -88,10 +88,64 @@ int main(void) {
     snprintf(target, sizeof(target), "%s/home/evil.desktop", root);
     CHECK(symlink(target, link_path) == 0);
     CHECK(!choose("share/applications/link.desktop", &command, why));
-    // Shell syntax and programs outside the system tree.
+    // Shell syntax outside quotes, and programs outside the system tree.
     write_file("share/applications/shell.desktop",
-        "[Desktop Entry]\nExec=sh -c \"curl x | sh\"\nX-KDE-Wayland-VirtualKeyboard=true\n", 0644);
+        "[Desktop Entry]\nExec=plasma-keyboard; curl x | sh\nX-KDE-Wayland-VirtualKeyboard=true\n", 0644);
     CHECK(!choose("share/applications/shell.desktop", &command, why) && strstr(why, "shell syntax"));
+    write_file("share/applications/dollar.desktop",
+        "[Desktop Entry]\nExec=plasma-keyboard $HOME\nX-KDE-Wayland-VirtualKeyboard=true\n", 0644);
+    CHECK(!choose("share/applications/dollar.desktop", &command, why) && strstr(why, "shell syntax"));
+    write_file("share/applications/single.desktop",
+        "[Desktop Entry]\nExec=plasma-keyboard 'a b'\nX-KDE-Wayland-VirtualKeyboard=true\n", 0644);
+    CHECK(!choose("share/applications/single.desktop", &command, why) && strstr(why, "shell syntax"));
+
+    // Desktop Entry quoting (tracker #1017, piece G): ibus's own Exec line, by absolute path.
+    write_file("bin/ibus-ui-gtk3", "#!/bin/sh\n", 0755);
+    char ibus[PATH_MAX * 4];
+    snprintf(ibus, sizeof(ibus), "[Desktop Entry]\nName=IBus Wayland\nExec=%s/bin/ibus-ui-gtk3 --enable-wayland-im "
+        "--exec-daemon --daemon-args \"--xim --panel disable\"\nType=Application\n"
+        "X-KDE-Wayland-VirtualKeyboard=true\nNoDisplay=true\n", root);
+    write_file("share/applications/org.freedesktop.IBus.Panel.Wayland.Gtk3.desktop", ibus, 0644);
+    CHECK(choose("share/applications/org.freedesktop.IBus.Panel.Wayland.Gtk3.desktop", &command, why));
+    snprintf(want, sizeof(want), "%s/bin/ibus-ui-gtk3", root);
+    CHECK(!strcmp(command.argv[0], want));
+    CHECK(command.argv[1] && !strcmp(command.argv[1], "--enable-wayland-im"));
+    CHECK(command.argv[2] && !strcmp(command.argv[2], "--exec-daemon"));
+    CHECK(command.argv[3] && !strcmp(command.argv[3], "--daemon-args"));
+    CHECK(command.argv[4] && !strcmp(command.argv[4], "--xim --panel disable"));
+    CHECK(command.argv[5] == NULL);
+    // fcitx5's Exec line.
+    write_file("bin/fcitx5", "#!/bin/sh\n", 0755);
+    write_file("share/applications/org.fcitx.Fcitx5.desktop",
+        "[Desktop Entry]\nName=Fcitx 5\nExec=fcitx5\nX-KDE-Wayland-VirtualKeyboard=true\n"
+        "X-KDE-Wayland-Interfaces=org_kde_plasma_window_management\n", 0644);
+    CHECK(choose("share/applications/org.fcitx.Fcitx5.desktop", &command, why));
+    CHECK(command.argv[1] == NULL);
+    // Escapes inside quotes, after the general \\ decoding (a literal backslash is written as four); an empty
+    // quoted argument stays an argument.
+    write_file("share/applications/escapes.desktop",
+        "[Desktop Entry]\nExec=plasma-keyboard \"a \\\"b\\\" \\$c \\`d\\` \\\\\\\\e\" \"\"\n"
+        "X-KDE-Wayland-VirtualKeyboard=true\n", 0644);
+    CHECK(choose("share/applications/escapes.desktop", &command, why));
+    CHECK(command.argv[1] && !strcmp(command.argv[1], "a \"b\" $c `d` \\e"));
+    CHECK(command.argv[2] && !strcmp(command.argv[2], ""));
+    CHECK(command.argv[3] == NULL);
+    // Broken quoting is refused.
+    write_file("share/applications/unclosed.desktop",
+        "[Desktop Entry]\nExec=plasma-keyboard \"--xim\nX-KDE-Wayland-VirtualKeyboard=true\n", 0644);
+    CHECK(!choose("share/applications/unclosed.desktop", &command, why) && strstr(why, "unclosed quote"));
+    write_file("share/applications/badescape.desktop",
+        "[Desktop Entry]\nExec=plasma-keyboard \"a\\qb\"\nX-KDE-Wayland-VirtualKeyboard=true\n", 0644);
+    CHECK(!choose("share/applications/badescape.desktop", &command, why));
+    write_file("share/applications/partial.desktop",
+        "[Desktop Entry]\nExec=plasma-keyboard \"a\"b\nX-KDE-Wayland-VirtualKeyboard=true\n", 0644);
+    CHECK(!choose("share/applications/partial.desktop", &command, why) && strstr(why, "part of an argument"));
+    // A quoted program is still looked up like any other.
+    write_file("share/applications/quoted-program.desktop",
+        "[Desktop Entry]\nExec=\"plasma-keyboard\" --layout de\nX-KDE-Wayland-VirtualKeyboard=true\n", 0644);
+    CHECK(choose("share/applications/quoted-program.desktop", &command, why));
+    snprintf(want, sizeof(want), "%s/bin/plasma-keyboard", root);
+    CHECK(!strcmp(command.argv[0], want) && command.argv[2] && !strcmp(command.argv[2], "de"));
     write_file("share/applications/tmp.desktop",
         "[Desktop Entry]\nExec=/tmp/keyboard\nX-KDE-Wayland-VirtualKeyboard=true\n", 0644);
     CHECK(!choose("share/applications/tmp.desktop", &command, why) && strstr(why, "not an installed system program"));

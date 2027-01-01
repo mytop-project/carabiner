@@ -77,6 +77,96 @@ static bool find_program(const char *name, const char *bin_dirs, const char *pre
     return false;
 }
 
+// Splits an Exec value into arguments as the Desktop Entry spec says: arguments separated by spaces or tabs, a
+// whole argument may be in double quotes, and inside quotes a backslash escapes ", `, $ or \ (ibus's Exec line
+// quotes one argument). No shell is involved; outside quotes the characters the spec reserves are refused, and
+// unquoted field codes (%u ...) are dropped.
+static bool split_exec(const char *raw, struct input_method_command *out, size_t *argc_out, char *why,
+        size_t why_size) {
+    // The general string escapes of a desktop file value come first (\s \n \t \r \\); others stay for the
+    // quoting rules below.
+    char exec[sizeof(out->storage)];
+    size_t length = 0;
+    for (const char *r = raw; *r && length + 1 < sizeof(exec); r++) {
+        if (*r == '\\' && r[1]) {
+            const char next = r[1];
+            const char decoded = next == 's' ? ' ' : next == 'n' ? '\n' : next == 't' ? '\t' : next == 'r' ? '\r'
+                : next == '\\' ? '\\' : 0;
+            if (decoded) {
+                exec[length++] = decoded;
+                r++;
+                continue;
+            }
+        }
+        exec[length++] = *r;
+    }
+    exec[length] = '\0';
+    size_t argc = 0, used = 0;
+    const char *p = exec;
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        char *argument = out->storage + used;
+        bool field_code = false;
+        if (*p == '"') {
+            p++;
+            for (;;) {
+                if (!*p) {
+                    say(why, why_size, "the configured keyboard's Exec line has an unclosed quote");
+                    return false;
+                }
+                if (*p == '"') {
+                    p++;
+                    break;
+                }
+                char c = *p++;
+                if (c == '\\') {
+                    if (*p != '"' && *p != '`' && *p != '$' && *p != '\\') {
+                        say(why, why_size, "the configured keyboard's Exec line has a bad escape in quotes");
+                        return false;
+                    }
+                    c = *p++;
+                }
+                if (used + 1 >= sizeof(out->storage)) {
+                    say(why, why_size, "the configured keyboard's Exec line is too long");
+                    return false;
+                }
+                out->storage[used++] = c;
+            }
+            if (*p && *p != ' ' && *p != '\t') {
+                say(why, why_size, "the configured keyboard's Exec line quotes only part of an argument");
+                return false;
+            }
+        } else {
+            field_code = *p == '%';
+            while (*p && *p != ' ' && *p != '\t') {
+                if (strchr("\"'\\$`;|&<>*?#()~\n\r", *p)) {
+                    say(why, why_size, "the configured keyboard's Exec line uses shell syntax outside quotes");
+                    return false;
+                }
+                if (used + 1 >= sizeof(out->storage)) {
+                    say(why, why_size, "the configured keyboard's Exec line is too long");
+                    return false;
+                }
+                out->storage[used++] = *p++;
+            }
+        }
+        if (used >= sizeof(out->storage)) {
+            say(why, why_size, "the configured keyboard's Exec line is too long");
+            return false;
+        }
+        out->storage[used++] = '\0';
+        if (field_code) continue;   // nothing to fill in here
+        if (argc == INPUT_METHOD_MAX_ARGS) {
+            say(why, why_size, "the configured keyboard's Exec line has too many arguments");
+            return false;
+        }
+        out->argv[argc++] = argument;
+    }
+    *argc_out = argc;
+    return true;
+}
+
 bool input_method_choose(const char *desktop_path, const char *data_dirs, const char *bin_dirs,
         const char *system_prefix, uid_t owner, struct input_method_command *out, char *why, size_t why_size) {
     memset(out, 0, sizeof(*out));
@@ -108,19 +198,9 @@ bool input_method_choose(const char *desktop_path, const char *data_dirs, const 
         say(why, why_size, "the configured keyboard has no Exec line");
         return false;
     }
-    if (strpbrk(exec, "\"'\\$`;|&<>")) {
-        say(why, why_size, "the configured keyboard's Exec line uses quoting or shell syntax");
-        return false;
-    }
-    memcpy(out->storage, exec, sizeof(exec));
     size_t argc = 0;
-    for (char *token = strtok(out->storage, " \t"); token; token = strtok(NULL, " \t")) {
-        if (token[0] == '%') continue;   // field codes such as %u have nothing to fill in here
-        if (argc == INPUT_METHOD_MAX_ARGS) {
-            say(why, why_size, "the configured keyboard's Exec line has too many arguments");
-            return false;
-        }
-        out->argv[argc++] = token;
+    if (!split_exec(exec, out, &argc, why, why_size)) {
+        return false;
     }
     if (argc == 0 || !find_program(out->argv[0], bin_dirs, system_prefix, owner, out->program, sizeof(out->program))) {
         say(why, why_size, "the configured keyboard's program is not an installed system program");

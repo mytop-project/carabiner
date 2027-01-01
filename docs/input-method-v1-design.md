@@ -72,9 +72,30 @@ Not enforceable by the compositor: that the keyboard process is the real
    windows, anchored to the bottom of the focused output, work-area aware).
 4. Run `plasma-keyboard` in the testbed and type into a text field.
 
+## fcitx5 and ibus (tracker #1017, piece G)
+
+KWin 6.8.4 has no input-method v2: fcitx5 and ibus are KWin's input method
+over v1, started from their own desktop files like the on-screen keyboard.
+What that adds here:
+
+- `grab_keyboard`: a `wl_keyboard` owned by the active context. It gets the
+  keymap, repeat info (v4+ only) and modifiers when created, the keymap again
+  after a layout change, and every key that would otherwise go to the focused
+  window (after lock screen, compositor and global shortcuts). The input
+  method's `key` and `modifiers` go to the focused window. KWin:
+  `InputMethod::installKeyboardGrab`, `InputEventFilter::passToInputMethod`.
+- `preedit_cursor` and `preedit_styling` set the text-input-v3 preedit
+  cursor as KWin's `setPreeditString` does (`input_method_preedit.c`).
+- The `commit` text of `preedit_string` is committed when a key goes to the
+  window without a grab or a click or touch lands in it, then the context is
+  reset (KWin's `commitPendingText`).
+- The Exec line may use Desktop Entry quoting (ibus's does).
+- The input method gets XWayland's `DISPLAY`, for XIM.
+
 ## Not covered
 
-`grab_keyboard` (answered with a protocol error), `modifiers_map`, text
-direction and language hints (accepted and ignored), and the input-method
-v2 protocol that wlroots offers (a different client interface, not used by
-`plasma-keyboard`).
+`modifiers_map`, `cursor_position`, text direction and language hints
+(accepted and ignored, as KWin does for text-input-v3), the input-method v2
+protocol that wlroots offers (KWin has none), and the
+`org_kde_plasma_window_management` interface fcitx5's desktop file asks for
+(not granted: it controls every window).

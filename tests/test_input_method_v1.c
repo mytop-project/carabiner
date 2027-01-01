@@ -30,6 +30,10 @@ struct host_seen {
     int deleted_index;
     uint32_t deleted_length, sym;
     int closed;
+    // tracker #1017, piece G
+    int grabbed;
+    int32_t preedit_cursor;
+    uint32_t style_index, style_length, style, key, key_state, mods_depressed, mods_group;
 };
 
 static void on_commit(void *data, uint32_t serial, const char *text) {
@@ -61,6 +65,86 @@ static void on_closed(void *data) {
     struct host_seen *seen = data;
     seen->closed++;
 }
+
+static void on_grabbed(void *data) {
+    struct host_seen *seen = data;
+    seen->grabbed++;
+}
+
+static void on_preedit_cursor(void *data, int32_t index) {
+    struct host_seen *seen = data;
+    seen->preedit_cursor = index;
+}
+
+static void on_preedit_styling(void *data, uint32_t index, uint32_t length, uint32_t style) {
+    struct host_seen *seen = data;
+    seen->style_index = index;
+    seen->style_length = length;
+    seen->style = style;
+}
+
+static void on_key(void *data, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
+    (void)serial; (void)time;
+    struct host_seen *seen = data;
+    seen->key = key;
+    seen->key_state = state;
+}
+
+static void on_modifiers(void *data, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked,
+        uint32_t group) {
+    (void)serial; (void)latched; (void)locked;
+    struct host_seen *seen = data;
+    seen->mods_depressed = depressed;
+    seen->mods_group = group;
+}
+
+// The input method's side of a keyboard grab.
+struct grab_seen {
+    int keymaps, keys, modifiers;
+    uint32_t keymap_size, key, state, depressed;
+};
+
+static void grab_keymap(void *data, struct wl_keyboard *keyboard, uint32_t format, int32_t fd, uint32_t size) {
+    (void)keyboard; (void)format;
+    struct grab_seen *seen = data;
+    seen->keymaps++;
+    seen->keymap_size = size;
+    close(fd);
+}
+
+static void grab_enter(void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface,
+        struct wl_array *keys) {
+    (void)data; (void)keyboard; (void)serial; (void)surface; (void)keys;
+}
+
+static void grab_leave(void *data, struct wl_keyboard *keyboard, uint32_t serial, struct wl_surface *surface) {
+    (void)data; (void)keyboard; (void)serial; (void)surface;
+}
+
+static void grab_key(void *data, struct wl_keyboard *keyboard, uint32_t serial, uint32_t time, uint32_t key,
+        uint32_t state) {
+    (void)keyboard; (void)serial; (void)time;
+    struct grab_seen *seen = data;
+    seen->keys++;
+    seen->key = key;
+    seen->state = state;
+}
+
+static void grab_modifiers(void *data, struct wl_keyboard *keyboard, uint32_t serial, uint32_t depressed,
+        uint32_t latched, uint32_t locked, uint32_t group) {
+    (void)keyboard; (void)serial; (void)latched; (void)locked; (void)group;
+    struct grab_seen *seen = data;
+    seen->modifiers++;
+    seen->depressed = depressed;
+}
+
+static const struct wl_keyboard_listener grab_listener = {
+    .keymap = grab_keymap,
+    .enter = grab_enter,
+    .leave = grab_leave,
+    .key = grab_key,
+    .modifiers = grab_modifiers,
+};
 
 struct client_seen {
     struct zwp_input_method_context_v1 *context;
@@ -145,6 +229,11 @@ int main(void) {
         .delete_surrounding_text = on_delete,
         .keysym = on_keysym,
         .context_closed = on_closed,
+        .preedit_cursor = on_preedit_cursor,
+        .preedit_styling = on_preedit_styling,
+        .keyboard_grabbed = on_grabbed,
+        .key = on_key,
+        .modifiers = on_modifiers,
     };
     module = input_method_v1_create(harness_display, &host);
     REQUIRE(module != NULL);
@@ -185,19 +274,72 @@ int main(void) {
     CHECK(!strcmp(host_seen.preedit, "pre"));
     CHECK(host_seen.deleted_index == -2 && host_seen.deleted_length == 2 && host_seen.sym == 0xff0d);
 
+    // fcitx5 and ibus (tracker #1017, piece G): preedit cursor and styling reach the host.
+    zwp_input_method_context_v1_preedit_cursor(seen.context, 2);
+    zwp_input_method_context_v1_preedit_styling(seen.context, 2, 3, 4);
+    harness_pump();
+    CHECK(host_seen.preedit_cursor == 2 && host_seen.style_index == 2 && host_seen.style_length == 3
+        && host_seen.style == 4);
+
+    // The keyboard grab: nothing goes anywhere before it exists.
+    CHECK(!input_method_v1_grabbing(module));
+    input_method_v1_grab_key(module, 1, 1, 30, 1);
+    struct grab_seen grab_seen = {0};
+    struct wl_keyboard *grab = zwp_input_method_context_v1_grab_keyboard(seen.context);
+    REQUIRE(grab != NULL);
+    wl_keyboard_add_listener(grab, &grab_listener, &grab_seen);
+    harness_pump();
+    CHECK(host_seen.grabbed == 1 && input_method_v1_grabbing(module));
+    // The host sends the keymap, modifiers and keys; repeat info needs wl_keyboard v4, the grab is v1.
+    int keymap_fds[2];
+    REQUIRE(pipe(keymap_fds) == 0);
+    input_method_v1_grab_keymap(module, keymap_fds[0], 1234);
+    input_method_v1_grab_repeat_info(module, 25, 600);
+    input_method_v1_grab_modifiers(module, 2, 0x1, 0, 0, 0);
+    input_method_v1_grab_key(module, 3, 10, 30, 1);
+    harness_pump();
+    close(keymap_fds[0]);
+    close(keymap_fds[1]);
+    CHECK(grab_seen.keymaps == 1 && grab_seen.keymap_size == 1234);
+    CHECK(grab_seen.modifiers == 1 && grab_seen.depressed == 0x1);
+    CHECK(grab_seen.keys == 1 && grab_seen.key == 30 && grab_seen.state == 1);
+    // What the input method passes on reaches the host.
+    zwp_input_method_context_v1_key(seen.context, 9, 11, 31, 0);
+    zwp_input_method_context_v1_modifiers(seen.context, 9, 0x4, 0, 0, 1);
+    harness_pump();
+    CHECK(host_seen.key == 31 && host_seen.key_state == 0 && host_seen.mods_depressed == 0x4
+        && host_seen.mods_group == 1);
+    // Reset goes to the context.
+    input_method_v1_reset(module);
+    harness_pump();
+
     // The compositor ends the activation; that is not reported as the client closing it.
     input_method_v1_deactivate(module);
     harness_pump();
     CHECK(seen.deactivated == 1 && !input_method_v1_active(module) && host_seen.closed == 0);
+    // The grab went with its context: keys stop reaching it.
+    CHECK(!input_method_v1_grabbing(module));
+    input_method_v1_grab_key(module, 4, 12, 32, 1);
+    harness_pump();
+    CHECK(grab_seen.keys == 1);
+    // A v1 wl_keyboard has no release request; the proxy just goes.
+    wl_keyboard_destroy(grab);
 
     // A new activation, closed by the input method itself.
     CHECK(input_method_v1_activate(module, 0, 0, 10));
     harness_pump();
     CHECK(seen.activated == 2 && seen.context != NULL);
+    // A grab of the new context; a second grab_keyboard replaces it.
+    struct wl_keyboard *second = zwp_input_method_context_v1_grab_keyboard(seen.context);
+    struct wl_keyboard *third = zwp_input_method_context_v1_grab_keyboard(seen.context);
+    harness_pump();
+    CHECK(host_seen.grabbed == 3 && input_method_v1_grabbing(module));
     zwp_input_method_context_v1_destroy(seen.context);
     seen.context = NULL;
     harness_pump();
-    CHECK(host_seen.closed == 1 && !input_method_v1_active(module));
+    CHECK(host_seen.closed == 1 && !input_method_v1_active(module) && !input_method_v1_grabbing(module));
+    wl_keyboard_destroy(second);
+    wl_keyboard_destroy(third);
 
     const int result = harness_finish("input-method-v1");
     input_method_v1_destroy(module);
