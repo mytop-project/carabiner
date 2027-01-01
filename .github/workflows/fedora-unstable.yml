@@ -600,7 +600,7 @@ jobs:
             bash compositor/packaging/check-kde-name-overlap.sh "$tmp/other" "$tmp/stock" ||
               echo '::warning::Lavender Settings shares a name with KDE; report it on its repository (tracker #1013).'
           fi
-      - name: Include the verified Pythia RPM
+      - name: Include the verified Pythia RPM and its libraries
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
         shell: bash
         env:
@@ -624,8 +624,33 @@ jobs:
           cp "$tmp/pythia.rpm" repository/pythia-$PYTHIA_RELEASE_TAG.x86_64.rpm
           printf 'pythia %s\npythia-release %s\npythia-rpm-sha256 %s\n' \
             "$PYTHIA_SOURCE" "$PYTHIA_RELEASE_TAG" "$PYTHIA_RPM_SHA256" >> repository/source-revisions.txt
+          # The shared libraries Pythia's rpm depends on (libonii-windowcast, libonii-sync, libonii-net; tracker #1035),
+          # from the same release, each checked against its recorded digest and its pin, and kept under its package
+          # file name. With them here, dnf resolves and updates Pythia's dependencies (the owner, 2027-01-01).
+          get "$api/releases/tags/$PYTHIA_RELEASE_TAG" > "$tmp/release.json"
+          libraries=0
+          for pin in $PYTHIA_LIBRARY_RPMS; do
+            asset=${pin%%=*}
+            sum=${pin#*=}
+            [[ $asset =~ ^libonii-[a-z]+-linux-x86_64\.rpm$ && $sum =~ ^[0-9a-f]{64}$ ]]
+            id=$(jq -er --arg name "$asset" --arg digest "sha256:$sum" \
+              '[.assets[] | select(.name == $name and .digest == $digest) | .id] | if length == 1 then .[0] else error("no single asset") end' \
+              "$tmp/release.json")
+            get -H 'Accept: application/octet-stream' -o "$tmp/$asset" "$api/releases/assets/$id"
+            printf '%s  %s\n' "$sum" "$tmp/$asset" | sha256sum -c
+            name=$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$tmp/$asset")
+            [[ $name =~ ^libonii-[a-z]+[0-9.]+-[0-9][^/]*\.x86_64\.rpm$ ]]
+            cp "$tmp/$asset" "repository/$name"
+            printf 'pythia-library-rpm %s %s\n' "$name" "$sum" >> repository/source-revisions.txt
+            libraries=$((libraries + 1))
+          done
+          test "$libraries" = 3
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
+          # Pythia and its three libraries resolve against this repo and Fedora (test transaction only).
+          dnf -y --repofrompath="pythia-check,file://$PWD/repository" --setopt=pythia-check.gpgcheck=0 \
+            --setopt=tsflags=test install pythia | tee "$tmp/resolve.log"
+          for library in libonii-windowcast libonii-sync libonii-net; do grep -q "$library" "$tmp/resolve.log"; done
       - name: Include the verified Benzaiten RPMs
         if: matrix.fedora == 45 && needs.sources.outputs.a4 != 'true'
         shell: bash
