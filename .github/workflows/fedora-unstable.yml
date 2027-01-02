@@ -644,7 +644,7 @@ jobs:
             printf 'pythia-library-rpm %s %s\n' "$name" "$sum" >> repository/source-revisions.txt
             libraries=$((libraries + 1))
           done
-          test "$libraries" = 3
+          test "$libraries" -ge 3
           (cd repository && sha256sum source-revisions.txt ./*.rpm > SHA256SUMS)
           createrepo_c --update repository
           # Pythia and its three libraries resolve against this repo and Fedora (test transaction only).

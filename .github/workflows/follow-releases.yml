@@ -1,0 +1,75 @@
+# Moves the Pythia and Benzaiten pins (packaging/lavender-lockstep.env) to their newest passing releases and publishes
+# them in the Fedora repository. The owner, 2027-01-01: "Automate the pin" (tracker #1035). The pins stay exact; the
+# Fedora build still checks every file against them.
+#
+# A moved pin is committed to develop. When unstable is develop's parent, or the only commits between them are this
+# workflow's own, unstable moves to it and fedora-unstable.yml runs on unstable, which publishes the repository if it
+# passes. Other sessions' work on develop that is not yet on unstable is never shipped from here: the pin then reaches
+# the repository with their next promotion.
+name: Follow Pythia and Benzaiten releases
+
+on:
+  schedule:
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report what would move, change nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: follow-releases
+  cancel-in-progress: false
+
+env:
+  FOLLOWER: carabiner-follow-releases
+
+jobs:
+  follow:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: develop
+          fetch-depth: 100
+      - name: Test the follower
+        run: python3 packaging/test-follow-releases.py
+      - name: Find newer releases
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: |
+          python3 packaging/follow-releases.py $DRY_RUN
+          bash -n packaging/lavender-lockstep.env
+          (set -e; . packaging/lavender-lockstep.env; test -n "$PYTHIA_RELEASE_TAG" && test -n "$BENZAITEN_RELEASE_TAG")
+      - name: Commit to develop and publish
+        if: steps.find.outputs.changed == 'true' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUMMARY: ${{ steps.find.outputs.summary }}
+        run: |
+          set -euo pipefail
+          git config user.name "$FOLLOWER"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch -q origin +refs/heads/unstable:refs/remotes/origin/unstable
+          git commit -q -am "Follow newer releases: $SUMMARY" \
+            -m "Pins moved by follow-releases.yml (the owner, 2027-01-01: \"Automate the pin\"; tracker #1035)."
+          # Another push to develop since checkout: leave it to the next run, which starts from the new develop.
+          git push origin HEAD:develop
+          sha=$(git rev-parse HEAD)
+          echo "Committed $sha to develop: $SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+          others=$(git log --format=%an origin/unstable..HEAD | grep -vxF "$FOLLOWER" | sort -u || true)
+          if git merge-base --is-ancestor origin/unstable HEAD && [ -z "$others" ]; then
+            git push origin HEAD:unstable
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/fedora-unstable.yml/dispatches" \
+              -f ref=unstable -f "inputs[source_ref]=unstable" -f "inputs[source_sha]=$sha"
+            echo "Moved unstable to $sha and started the Fedora build there, which publishes the repository if it passes." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "develop holds work by others ($others) that is not on unstable yet: the pin reaches the repository with its next promotion." >> "$GITHUB_STEP_SUMMARY"
+          fi
