@@ -2,9 +2,11 @@
 """Tests for packaging/follow-releases.py with releases written out here (no network)."""
 
 import importlib.util
+import sys
 import os
 import unittest
 
+sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("follow", os.path.join(HERE, "follow-releases.py"))
 follow = importlib.util.module_from_spec(spec)
